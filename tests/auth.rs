@@ -6,6 +6,7 @@ use laravel::db::{self, col, values};
 use laravel::event;
 use laravel::model::create;
 use laravel::rate_limit::TooManyAttempts;
+use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 
 // The seeded test user, mirroring database/seeders/mod.rs: the person row
@@ -159,6 +160,196 @@ async fn there_is_no_public_registration_route(app: Application) {
         .form([("n_code", "0012345679"), ("password", "password")])
         .await
         .assert_not_found();
+}
+
+/// Log in and return the response, so its session cookie can be
+/// carried into later requests as a second device would carry it.
+async fn login_as(app: &Application, n_code: &str, password: &str) -> TestResponse {
+    app.post("/login")
+        .form([("n_code", n_code), ("password", password)])
+        .await
+}
+
+/// How many activity rows of one type exist for a user.
+async fn activity_count(user_id: i64, activity_type: &str) -> laravel::Result<u64> {
+    db::table("activity_logs")
+        .filter(col("user_id").eq(user_id))
+        .filter(col("type").eq(activity_type))
+        .count()
+        .await
+}
+
+/// Submit the change-password form as a signed-in user.
+async fn change_password_as(
+    app: &Application,
+    session: &TestResponse,
+    current_password: &str,
+    new_password: &str,
+) -> TestResponse {
+    app.post("/change-password")
+        .with_cookies_from(session)
+        .from("/change-password")
+        .form([
+            ("current_password", current_password),
+            ("password", new_password),
+            ("password_confirmation", new_password),
+        ])
+        .await
+}
+
+#[laravel::test]
+async fn login_records_an_activity_log_entry(app: Application) -> laravel::Result<()> {
+    let user = seed_user().await?;
+
+    login_as(&app, "0012345679", "password").await.assert_redirect_to("/");
+
+    assert_eq!(activity_count(user.id, "login").await?, 1);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn users_can_log_out(app: Application) -> laravel::Result<()> {
+    let user = seed_user().await?;
+    let login = login_as(&app, "0012345679", "password").await;
+    login.assert_redirect_to("/");
+
+    let logout = app.post("/logout").with_cookies_from(&login).await;
+    logout.assert_redirect_to("/");
+
+    // The old session cookie no longer signs the user in: the login
+    // page renders instead of redirecting away from it.
+    app.get("/login")
+        .with_cookies_from(&logout)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("auth/Login");
+
+    assert_eq!(activity_count(user.id, "logout").await?, 1);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn guests_cannot_log_out(app: Application) {
+    app.post("/logout").await.assert_redirect_to("/login");
+}
+
+#[laravel::test]
+async fn signed_in_users_see_the_change_password_page(app: Application) -> laravel::Result<()> {
+    let user = seed_user().await?;
+
+    app.get("/change-password")
+        .acting_as(&user)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("auth/ChangePassword");
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn guests_cannot_change_password(app: Application) {
+    app.get("/change-password").await.assert_redirect_to("/login");
+    app.post("/change-password")
+        .form([
+            ("current_password", "password"),
+            ("password", "new-password-123"),
+            ("password_confirmation", "new-password-123"),
+        ])
+        .await
+        .assert_redirect_to("/login");
+}
+
+#[laravel::test]
+async fn password_change_with_wrong_current_password_is_rejected(app: Application) -> laravel::Result<()> {
+    let user = seed_user().await?;
+    let login = login_as(&app, "0012345679", "password").await;
+
+    change_password_as(&app, &login, "wrong-password", "new-password-123")
+        .await
+        .assert_redirect_back_with_errors(&["current_password"]);
+
+    // The old password still works: nothing changed.
+    login_as(&app, "0012345679", "password")
+        .await
+        .assert_redirect_to("/")
+        .assert_authenticated_as(&user);
+
+    assert_eq!(activity_count(user.id, "password_change").await?, 0);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn password_change_invalidates_other_sessions(app: Application) -> laravel::Result<()> {
+    let user = seed_user().await?;
+
+    // Two devices sign in.
+    let first_device = login_as(&app, "0012345679", "password").await;
+    let second_device = login_as(&app, "0012345679", "password").await;
+
+    // The second device changes the password.
+    let changed = change_password_as(&app, &second_device, "password", "new-password-123").await;
+    changed.assert_redirect_to("/change-password");
+
+    // The first device's session no longer works.
+    app.get("/change-password")
+        .with_cookies_from(&first_device)
+        .await
+        .assert_redirect_to("/login");
+
+    // The device that changed the password stays signed in.
+    app.get("/change-password")
+        .with_cookies_from(&changed)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("auth/ChangePassword");
+
+    // The new password signs in; the old one does not.
+    login_as(&app, "0012345679", "new-password-123")
+        .await
+        .assert_redirect_to("/")
+        .assert_authenticated_as(&user);
+    app.post("/login")
+        .from("/login")
+        .form([("n_code", "0012345679"), ("password", "password")])
+        .await
+        .assert_redirect_back_with_errors(&["n_code"])
+        .assert_guest();
+
+    assert_eq!(activity_count(user.id, "login").await?, 3);
+    assert_eq!(activity_count(user.id, "password_change").await?, 1);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn five_wrong_current_passwords_lock_the_action(app: Application) -> laravel::Result<()> {
+    let user = seed_user().await?;
+    let login = login_as(&app, "0012345679", "password").await;
+
+    for _ in 0..5 {
+        change_password_as(&app, &login, "wrong-password", "new-password-123")
+            .await
+            .assert_redirect_back_with_errors(&["current_password"]);
+    }
+
+    // Even the correct current password is refused while locked out.
+    change_password_as(&app, &login, "password", "new-password-123")
+        .await
+        .assert_redirect_back_with_errors(&["current_password"]);
+
+    // The password never changed.
+    login_as(&app, "0012345679", "password")
+        .await
+        .assert_redirect_to("/")
+        .assert_authenticated_as(&user);
+
+    Ok(())
 }
 
 /// One failed login attempt from the default test IP (127.0.0.1).

@@ -1,4 +1,4 @@
-use laravel::auth::RedirectIfAuthenticated;
+use laravel::auth::{Authenticate, RedirectIfAuthenticated};
 use laravel::prelude::*;
 
 use crate::http::handlers::{auth, welcome};
@@ -12,6 +12,13 @@ pub fn routes(route: &mut Router) {
     route.middleware(RedirectIfAuthenticated).group(|route| {
         route.get("/login", auth::show_login);
         route.post("/login", auth::login);
+    });
+
+    // Logout and password change need a signed-in user.
+    route.middleware(Authenticate).group(|route| {
+        route.post("/logout", auth::logout);
+        route.get("/change-password", auth::show_change_password);
+        route.post("/change-password", auth::change_password);
     });
 
     route.fallback(async || laravel::abort(404));

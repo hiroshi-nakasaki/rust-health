@@ -15,14 +15,15 @@
 
 use std::net::IpAddr;
 
-use laravel::auth::Auth;
+use laravel::auth::{Auth, Authenticated};
 use laravel::hash::Password;
-use laravel::inertia::{self, Page, props};
+use laravel::inertia::{self, Inertia, Page, props};
 use laravel::prelude::*;
 use laravel::rate_limit::{self, Limit};
+use laravel::time::ToSpan;
 use laravel::validation::{Field, RuleError, ValidRequest, ValidationRule, invalid};
 
-use crate::events::LoginLockout;
+use crate::events::{LoginLockout, PasswordChanged, UserLoggedIn, UserLoggedOut};
 use crate::http::handlers::welcome;
 use crate::models::User;
 use crate::support::national_code;
@@ -99,10 +100,131 @@ pub async fn login(auth: Auth<User>, form: ValidRequest<Login>) -> laravel::Resu
     // and, with `remember`, issues the 400-day remember-me cookie.
     auth.login(&user).remember(form.remember).await?;
 
+    // Record the sign-in, mirroring h-dashboard's
+    // `ActivityLogService::login()`. A failing listener must not turn
+    // a successful login into a 500, so its error is reported, not
+    // propagated.
+    let logged_in = UserLoggedIn {
+        user_id: user.id,
+        ip,
+        user_agent: form.request().header("user-agent").map(str::to_string),
+    };
+    if let Err(error) = logged_in.dispatch().await {
+        laravel::report(error);
+    }
+
     // No dashboard exists yet: after login the user lands on `/` until a
     // later task adds one. `intended` sends them back to the page they
     // originally tried to visit when there is one.
     Ok(Redirect::intended(welcome::show, ()))
+}
+
+/// Sign the user out, mirroring h-dashboard's `POST /logout` route:
+/// the activity is logged first (`ActivityLogService::logout()`),
+/// then `auth.logout()` clears the session, regenerates the session
+/// ID and CSRF token, and invalidates the remember-me cookies on
+/// every device. Clearing the Inertia history keeps the back button
+/// from showing pages the user saw while signed in.
+///
+/// The shared props carry no user name (see
+/// `HandleInertiaRequests`), so ending the session is what clears
+/// the displayed name — there is no cached `user_*_display_name`
+/// session key to forget, unlike h-dashboard.
+pub async fn logout(
+    Authenticated(user): Authenticated<User>,
+    auth: Auth<User>,
+    inertia: Inertia,
+    request: Request,
+) -> laravel::Result<Redirect> {
+    let logged_out = UserLoggedOut {
+        user_id: user.id,
+        ip: request.ip(),
+        user_agent: request.header("user-agent").map(str::to_string),
+    };
+    if let Err(error) = logged_out.dispatch().await {
+        laravel::report(error);
+    }
+
+    auth.logout().await?;
+    inertia.clear_history();
+
+    Ok(Redirect::to("/"))
+}
+
+/// Five wrong current-password guesses in 15 minutes, per account —
+/// h-dashboard's change-password throttle (#1719).
+fn change_password_limit() -> Limit {
+    Limit::per(5, 15.minutes())
+}
+
+#[laravel::input]
+#[validate(authenticated)]
+pub struct ChangePassword {
+    #[validate(required)]
+    pub current_password: Password,
+    /// h-dashboard: at least 8 characters, different from the
+    /// current password, confirmed. The `password` rule already
+    /// requires 8 characters by default; `min = 8` states it.
+    #[validate(required, password(min = 8), confirmed, different(current_password))]
+    pub password: Password,
+}
+
+/// The change-password form.
+pub async fn show_change_password() -> Page {
+    inertia::render("auth/ChangePassword", props! {})
+}
+
+/// Change the signed-in user's password, mirroring h-dashboard's
+/// change-password flow: verify the current password under a
+/// per-account throttle, then `update_password` stores the new hash,
+/// keeps this device signed in with a fresh session ID, and ends
+/// every other session and remember-me cookie — the database and
+/// memory session drivers delete the user's other stored sessions,
+/// and any surviving session fails the password-fingerprint check on
+/// its next request. There is no Sanctum/API token system in this
+/// codebase, so there are no tokens to delete, unlike h-dashboard's
+/// `$user->tokens()->delete()`.
+pub async fn change_password(
+    Authenticated(user): Authenticated<User>,
+    auth: Auth<User>,
+    form: ValidRequest<ChangePassword>,
+) -> laravel::Result<Redirect> {
+    let limit = change_password_limit();
+    let key = format!("change-password:account:{}", user.id);
+    let ip = form.request().ip();
+
+    // The per-account budget is checked before the current password,
+    // so a locked-out account cannot burn guesses probing it.
+    if let Err(too_many) = rate_limit::check(&key, limit).await? {
+        let minutes = too_many.retry_after().as_secs().div_ceil(60).max(1);
+        let message = format!("تلاش‌های زیادی برای تغییر رمز انجام شده است. لطفاً {minutes} دقیقه دیگر دوباره تلاش کنید.");
+        invalid!(current_password => message);
+    }
+
+    // `current_password` is deliberately NOT a validation rule here:
+    // a failed guess must burn the budget above, and validation runs
+    // before this handler. `check_password` verifies it instead.
+    if !auth.check_password(&form.current_password).await? {
+        rate_limit::hit(&key, limit).await?;
+        invalid!(current_password => "رمز فعلی اشتباه است.");
+    }
+
+    // A successful change clears the account's budget (#1719).
+    rate_limit::clear(&key).await?;
+
+    auth.update_password(&form.password).await?;
+
+    let changed = PasswordChanged {
+        user_id: user.id,
+        ip,
+        user_agent: form.request().header("user-agent").map(str::to_string),
+    };
+    if let Err(error) = changed.dispatch().await {
+        laravel::report(error);
+    }
+
+    inertia::flash("status", "رمز عبور با موفقیت تغییر کرد.")?;
+    Ok(Redirect::back())
 }
 
 /// Refuse the attempt with a 429 when a login budget is exhausted, and
