@@ -18,7 +18,7 @@
 ### وضعیت
 
 - [x] ارزیابی Laravel Rust — مناسب است (`laravel-rust 0.1.4` بتا)
-- [ ] اسکلت پروژه و ساخت ریپو
+- [x] اسکلت پروژه و ساخت ریپو
 - [ ] مدل داده با کد ملی
 - [ ] لاگین با کد ملی + رمز عبور
 - [ ] Rate limiting و امنیت لاگین
@@ -42,10 +42,198 @@ laravel migrate
 laravel dev   # اپ + queue worker + Vite روی http://127.0.0.1:8000
 ```
 
-### نصب (Docker)
+### نصب با Docker (PostGIS + Nginx)
 
-راهنمای نصب کامل با PostGIS + Docker + Nginx روی Docker در دست تهیه است و به
-همین README اضافه می‌شود.
+راهنمای کامل نصب **rust-health** روی سرور اوبونتو با
+[PostGIS](https://postgis.net/) و Redis و Nginx — **همه در Docker**.
+بر اساس
+[راهنمای نصب h-dashboard (`install-guid.md`)](https://github.com/hiroshi-nakasaki/h-dashboard/blob/beta/install-guid.md)
+و
+[`docker-compose-pgsql-.yml`](https://github.com/hiroshi-nakasaki/h-dashboard/blob/beta/docker-compose-pgsql-.yml)
+همان ریپو، با یک تفاوت مهم: در پروژه‌ی قبلی Nginx و PHP-FPM روی هاست
+اوبونتو بودند و فقط PostGIS و Redis در Docker بودند؛ در rust-health چون
+PHP-FPM نیست، **Nginx هم در Docker است و reverse proxy به اپ Rust
+(باینری کامپایل‌شده، نه fastcgi) می‌کند**، و خود اپ هم یک کانتینر است.
+
+تست‌شده روی: Ubuntu 22.04 / 24.04 با Docker Engine و Compose v2.
+
+#### ۱. پیش‌نیازها
+
+| جزء | نسخه |
+|---|---|
+| Docker Engine + Compose | v2 |
+| Git | — |
+| PostgreSQL | 16 **با PostGIS 3.4** (در Docker، ایمیج `postgis/postgis:16-3.4`) |
+| Redis | 8.12.0 (در Docker، با رمز) |
+
+روی هاست نیازی به Rust، Node یا PHP نیست — بیلد داخل Docker انجام
+می‌شود.
+
+#### ۲. دریافت کد
+
+```shell
+sudo adduser --disabled-password --gecos "" dashboard
+sudo usermod -aG docker dashboard   # تا کاربر سرویس compose را مدیریت کند
+sudo su - dashboard
+git clone https://github.com/hiroshi-nakasaki/rust-health.git rust-health
+cd rust-health
+```
+
+#### ۳. تنظیم محیط (`.env`)
+
+```shell
+cp .env.example .env
+nano .env
+```
+
+مقادیر کلیدی:
+
+```ini
+APP_NAME=rust-health
+APP_ENV=local            # برای نصب واقعی: production
+APP_DEBUG=false          # در production حتماً false
+APP_URL=http://127.0.0.1
+APP_KEY=                 # در مرحله‌ی ۴ ساخته می‌شود
+
+DB_DATABASE=rust_health
+DB_USERNAME=rust_health
+DB_PASSWORD=<redacted>
+
+REDIS_PASSWORD=<redacted>
+```
+
+> **رمزها را قبل از اولین `up` عوض کنید.** `.env.example` یک قالب
+> است: `DB_PASSWORD` و `REDIS_PASSWORD` با مقدار جای‌دار
+> `change-me-before-first-up` در این ریپوی عمومی کامیت شده‌اند — آن‌ها
+> را عمومی بدانید، نه رمز. هر دو را با مقدار خودتان جایگزین کنید.
+>
+> **دام Postgres:** مقدار `POSTGRES_PASSWORD` (همان `DB_PASSWORD`)
+> فقط در **اولین init** والیوم `postgis_data` اعمال می‌شود. برای عوض
+> کردن رمز روی والیوم موجود:
+>
+> ```shell
+> docker compose exec postgis psql -U <user> -d <db> \
+>   -c "ALTER USER <user> WITH PASSWORD '<new>';"
+> ```
+>
+> همه‌ی پورت‌ها فقط روی **127.0.0.1** منتشر می‌شوند: Postgres،
+> Redis، pgAdmin و خود Nginx از همین هاست در دسترس‌اند، نه از LAN.
+> برای expose کردن عمدی یکی از آن‌ها، مپینگ را در کپی محلی خودتان به
+> `0.0.0.0:<host>:<container>` تغییر دهید — آن تغییر را کامیت نکنید.
+
+#### ۴. ساخت ایمیج و ساخت `APP_KEY`
+
+```shell
+docker compose build
+docker compose run --rm --no-deps app ./rust-health key:generate --show
+```
+
+خروجی (`base64:...`) را در `.env` جلوی `APP_KEY` بگذارید. بدون کلید،
+سشن و کوکی رمزگذاری‌شده کار نمی‌کنند.
+
+#### ۵. بالا آوردن سرویس‌ها
+
+```shell
+docker compose up -d
+docker compose ps   # صبر کنید تا rust-health-postgis بشود (healthy)
+```
+
+سرویس‌ها (`docker-compose.yml`):
+
+| سرویس | چیست | پورت (فقط 127.0.0.1) |
+|---|---|---|
+| `app` | باینری Rust (`./rust-health`، روی `:8000`) | — (فقط Nginx به آن می‌رسد) |
+| `nginx` | reverse proxy به `app:8000` (پیکربندی در `nginx.conf`) | `80` |
+| `postgis` | `postgis/postgis:16-3.4` با healthcheck با `pg_isready` | `5432` |
+| `redis` | `redis:8.12.0` با رمز | `6379` |
+| `worker` | اختیاری (`--profile worker`) — `queue:work` | — |
+| `pgadmin` | اختیاری (`--profile tools`) | `8082` |
+
+#### ۶. مایگریشن و سید کاربر تستی
+
+```shell
+docker compose exec app ./rust-health migrate --force
+docker compose exec app ./rust-health db:seed --force
+```
+
+`migrate --force` اگر دیتابیس `DB_DATABASE` هنوز ساخته نشده باشد،
+خودش آن را می‌سازد. سیدر (`database/seeders/mod.rs`) یک شخص و یک کاربر
+تستی می‌سازد:
+
+| فیلد | مقدار |
+|---|---|
+| کد ملی (`n_code`) | `0012345679` |
+| رمز عبور | `password` |
+
+> این‌ها **فقط برای نصب غیر production** هستند و مقدارشان در ریپوی
+> عمومی آمده است — هرگز با آن‌ها production را سید نکنید و آن رمز را
+> جای دیگری استفاده نکنید. در نصب production (`APP_ENV=production`)
+> سید را اجرا نکنید؛ مدیر سیستم را از قبل، خارج از باند، بسازید.
+
+#### ۷. بررسی
+
+```shell
+curl -I http://127.0.0.1/login   # انتظار 200 — صفحه‌ی لاگین
+curl -I http://127.0.0.1/up      # انتظار 200 — health check اپ
+curl -I http://127.0.0.1/        # انتظار 200 — صفحه‌ی عمومی Welcome
+docker compose ps                # postgis باید healthy باشد، redis بالا باشد
+docker compose logs -f app       # لاگ را هنگام لاگین از مرورگر ببینید
+```
+
+بعد با مرورگر به `http://127.0.0.1/login` بروید و با کد ملی تستی
+(`0012345679`) و رمز `password` وارد شوید. فرم لاگین کد ملی می‌خواهد،
+نه ایمیل: جدول `users` ستون ایمیل ندارد و لاگین با `n_code` + رمز عبور
+است.
+
+> نکته: در h-dashboard مسیر `/` مهمان را به `/login` می‌فرستاد
+> (302)، اما در اسکلت فعلی rust-health مسیر `/` صفحه‌ی عمومی Welcome
+> است و بعد از لاگین کاربر به `/` می‌رسد. پس در این نصب `/` باید 200
+> بدهد، نه 302؛ وقتی داشبورد اضافه شد، این رفتار دوباره بررسی می‌شود.
+
+#### ۸. Queue worker و زمان‌بند (اختیاری در فاز ۱)
+
+در فاز ۱ جاب صف‌شده‌ای نیست — لیسنر قفل لاگین فقط لاگ می‌نویسد — پس
+worker به‌صورت پیش‌فرض خاموش است. وقتی فاز بعدی جاب صف کرد:
+
+```shell
+docker compose --profile worker up -d
+```
+
+زمان‌بند (در حال حاضر فقط `inspire` ساعتی) با یک کرون روی هاست:
+
+```cron
+* * * * * cd /home/dashboard/rust-health && docker compose exec -T app ./rust-health schedule:run >> /dev/null 2>&1
+```
+
+#### ۹. پیش از production
+
+- `APP_ENV=production` و `APP_DEBUG=false` را در `.env` تأیید کنید —
+  با debug روشن، خطاهای سرور جزئیاتشان را به همه نشان می‌دهند.
+- رمزها (`DB_PASSWORD`، `REDIS_PASSWORD`، `APP_KEY`) را از مقدار
+  قالب عوض کنید (مرحله‌ی ۳).
+- **Trust proxies:** پشت Nginx، آدرس IP کلاینت که لاگین می‌بیند فعلاً
+  IP کانتینر Nginx است، نه کاربر واقعی — پس محدودیت ۵ تلاش ناموفق در
+  دقیقه، به‌جای هر IP، روی یک IP مشترک حساب می‌شود. پیش از production
+  در `src/app.rs` این را اضافه کنید (شبکه‌ی Docker معمولاً
+  `172.16.0.0/12` است):
+  ```rust
+  .with_middleware(|middleware, _| {
+      middleware.trust_proxies(["172.16.0.0/12"]);
+  })
+  ```
+- این راهنما TLS ندارد: پیش از expose کردن اپ به بیرون از localhost،
+  TLS را جلوی این سرور terminate کنید (یا یک بلاک 443 به `nginx.conf`
+  اضافه کنید).
+
+#### عیب‌یابی
+
+| علامت | علت | راه‌حل |
+|---|---|---|
+| `postgis` هیچ‌وقت healthy نمی‌شود | رمز یا والیوم خراب | `docker compose logs postgis`؛ اگر رمز را بعد از اولین init عوض کرده‌اید، `ALTER USER` مرحله‌ی ۳ را بزنید |
+| خطای سشن/رمزگذاری بعد از لاگین | `APP_KEY` خالی یا اشتباه | مرحله‌ی ۴ را دوباره انجام دهید و `docker compose restart app` بزنید |
+| `Vite manifest not found` | فرانت بیلد نشده | `docker compose build --no-cache app` و سپس `up -d` |
+| خطای اتصال به دیتابیس | PostGIS هنوز بالا نیامده | صبر کنید تا healthy شود؛ `DATABASE_URL` در compose از روی `postgis` ساخته می‌شود |
+| پورت 80 اشغال است | سرویس دیگری روی 80 است | مپینگ nginx را در کپی محلی به `127.0.0.1:<port>:80` تغییر دهید |
 
 ---
 
@@ -65,7 +253,7 @@ scope for this phase and come later (see the
 ### Status
 
 - [x] Laravel Rust evaluation — suitable (`laravel-rust 0.1.4` beta)
-- [ ] Project skeleton and repository setup
+- [x] Project skeleton and repository setup
 - [ ] Data model with national code
 - [ ] Login with national code + password
 - [ ] Login rate limiting and security
@@ -89,7 +277,198 @@ laravel migrate
 laravel dev   # app + queue worker + Vite on http://127.0.0.1:8000
 ```
 
-### Installation (Docker)
+### Installation with Docker (PostGIS + Nginx)
 
-A full install guide with PostGIS + Docker + Nginx on Docker is being prepared
-and will be added to this README.
+Full install guide for **rust-health** on an Ubuntu server with
+[PostGIS](https://postgis.net/), Redis and Nginx — **all in Docker**.
+Based on
+[h-dashboard's install guide (`install-guid.md`)](https://github.com/hiroshi-nakasaki/h-dashboard/blob/beta/install-guid.md)
+and its
+[`docker-compose-pgsql-.yml`](https://github.com/hiroshi-nakasaki/h-dashboard/blob/beta/docker-compose-pgsql-.yml),
+with one important difference: in the previous project Nginx and PHP-FPM
+ran on the Ubuntu host and only PostGIS and Redis were in Docker; in
+rust-health, because there is no PHP-FPM, **Nginx also runs in Docker
+as a reverse proxy to the Rust app (the compiled binary, not fastcgi)**,
+and the app itself is a container too.
+
+Tested on: Ubuntu 22.04 / 24.04 with Docker Engine and Compose v2.
+
+#### 1. Requirements
+
+| Component | Version |
+|---|---|
+| Docker Engine + Compose | v2 |
+| Git | — |
+| PostgreSQL | 16 **with PostGIS 3.4** (in Docker, image `postgis/postgis:16-3.4`) |
+| Redis | 8.12.0 (in Docker, password-protected) |
+
+The host needs no Rust, Node or PHP — the build happens inside Docker.
+
+#### 2. Get the code
+
+```shell
+sudo adduser --disabled-password --gecos "" dashboard
+sudo usermod -aG docker dashboard   # so the service user can manage compose
+sudo su - dashboard
+git clone https://github.com/hiroshi-nakasaki/rust-health.git rust-health
+cd rust-health
+```
+
+#### 3. Configure the environment (`.env`)
+
+```shell
+cp .env.example .env
+nano .env
+```
+
+Key values:
+
+```ini
+APP_NAME=rust-health
+APP_ENV=local            # for a real install: production
+APP_DEBUG=false          # must be false in production
+APP_URL=http://127.0.0.1
+APP_KEY=                 # generated in step 4
+
+DB_DATABASE=rust_health
+DB_USERNAME=rust_health
+DB_PASSWORD=<redacted>
+
+REDIS_PASSWORD=<redacted>
+```
+
+> **Change the passwords before the first `up`.** `.env.example` is a
+> template: `DB_PASSWORD` and `REDIS_PASSWORD` ship with the
+> placeholder `change-me-before-first-up`, committed to this public
+> repository — treat them as public, not as secrets. Replace both with
+> values of your own.
+>
+> **Postgres password gotcha:** `POSTGRES_PASSWORD` (the same
+> `DB_PASSWORD`) only applies on the **first init** of the
+> `postgis_data` volume. To change it on an existing volume:
+>
+> ```shell
+> docker compose exec postgis psql -U <user> -d <db> \
+>   -c "ALTER USER <user> WITH PASSWORD '<new>';"
+> ```
+>
+> Every port is published on **127.0.0.1 only**: Postgres, Redis,
+> pgAdmin and Nginx itself are reachable from this host, not from the
+> LAN. To expose one on purpose, change its mapping in your local copy
+> to `0.0.0.0:<host>:<container>` — do not commit that change.
+
+#### 4. Build the image and generate `APP_KEY`
+
+```shell
+docker compose build
+docker compose run --rm --no-deps app ./rust-health key:generate --show
+```
+
+Put the printed value (`base64:...`) in `.env` as `APP_KEY`. Without a
+key, sessions and encrypted cookies do not work.
+
+#### 5. Start the services
+
+```shell
+docker compose up -d
+docker compose ps   # wait until rust-health-postgis shows (healthy)
+```
+
+Services (`docker-compose.yml`):
+
+| Service | What it is | Port (127.0.0.1 only) |
+|---|---|---|
+| `app` | Rust binary (`./rust-health`, on `:8000`) | — (only Nginx reaches it) |
+| `nginx` | reverse proxy to `app:8000` (config in `nginx.conf`) | `80` |
+| `postgis` | `postgis/postgis:16-3.4` with a `pg_isready` healthcheck | `5432` |
+| `redis` | `redis:8.12.0` with a password | `6379` |
+| `worker` | opt-in (`--profile worker`) — `queue:work` | — |
+| `pgadmin` | opt-in (`--profile tools`) | `8082` |
+
+#### 6. Migrate and seed the test user
+
+```shell
+docker compose exec app ./rust-health migrate --force
+docker compose exec app ./rust-health db:seed --force
+```
+
+`migrate --force` creates the `DB_DATABASE` database itself if it does
+not exist yet. The seeder (`database/seeders/mod.rs`) creates one person
+and one test user:
+
+| Field | Value |
+|---|---|
+| National code (`n_code`) | `0012345679` |
+| Password | `password` |
+
+> These are **for non-production installs only**, and their values are
+> in the public repository — never seed a production database with
+> them, and never reuse that password elsewhere. On a production install
+> (`APP_ENV=production`) do not run the seed; provision the
+> administrator out of band beforehand.
+
+#### 7. Verify
+
+```shell
+curl -I http://127.0.0.1/login   # expect 200 — the login page
+curl -I http://127.0.0.1/up      # expect 200 — the app health check
+curl -I http://127.0.0.1/        # expect 200 — the public Welcome page
+docker compose ps                # postgis must be healthy, redis up
+docker compose logs -f app       # watch the log while you log in via browser
+```
+
+Then open `http://127.0.0.1/login` in a browser and sign in with the
+test national code (`0012345679`) and password `password`. The login
+form asks for the national code, not an email address: the `users` table
+has no email column, and login uses `n_code` + password.
+
+> Note: in h-dashboard `/` redirected guests to `/login` (302), but in
+> the current rust-health skeleton `/` is the public Welcome page, and
+> after login the user lands on `/`. So on this install `/` must return
+> 200, not 302; this will be revisited once a dashboard is added.
+
+#### 8. Queue worker and scheduler (optional in phase 1)
+
+Phase 1 has no queued jobs — the login-lockout listener only logs — so
+the worker is off by default. When a later phase queues jobs:
+
+```shell
+docker compose --profile worker up -d
+```
+
+The scheduler (currently only the hourly `inspire`) runs from a host
+cron entry:
+
+```cron
+* * * * * cd /home/dashboard/rust-health && docker compose exec -T app ./rust-health schedule:run >> /dev/null 2>&1
+```
+
+#### 9. Before production
+
+- Confirm `APP_ENV=production` and `APP_DEBUG=false` in `.env` — with
+  debug on, server errors show their details to everyone.
+- Change the passwords (`DB_PASSWORD`, `REDIS_PASSWORD`, `APP_KEY`)
+  away from the template values (step 3).
+- **Trust proxies:** behind Nginx, the client IP login sees is
+  currently the Nginx container's IP, not the real user — so the
+  5-failed-attempts-per-minute limit is counted on one shared IP
+  instead of per IP. Before production, add this in `src/app.rs`
+  (the Docker network is usually `172.16.0.0/12`):
+  ```rust
+  .with_middleware(|middleware, _| {
+      middleware.trust_proxies(["172.16.0.0/12"]);
+  })
+  ```
+- This guide has no TLS: before exposing the app beyond localhost,
+  terminate TLS in front of this server (or add a 443 block to
+  `nginx.conf`).
+
+#### Troubleshooting
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `postgis` never becomes healthy | Bad password or volume | `docker compose logs postgis`; if you changed the password after the first init, use the `ALTER USER` from step 3 |
+| Session/encryption errors after login | `APP_KEY` missing or wrong | Redo step 4, then `docker compose restart app` |
+| `Vite manifest not found` | Frontend not built | `docker compose build --no-cache app`, then `up -d` |
+| Database connection errors | PostGIS not up yet | Wait until it is healthy; `DATABASE_URL` in compose is built from `postgis` |
+| Port 80 already in use | Another service on 80 | Change the nginx mapping in your local copy to `127.0.0.1:<port>:80` |

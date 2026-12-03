@@ -1,0 +1,12 @@
+# Never bake build output, dependencies or secrets into the image.
+# (.env is mounted into the app container by docker-compose.yml, not copied.)
+/target
+/node_modules
+/.vite
+/public/build
+/public/hot
+/bootstrap/ssr
+/.git
+/.env
+/storage/logs/*
+!/storage/logs/.gitignore
