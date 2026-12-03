@@ -3,7 +3,9 @@ use laravel::time::Timestamp;
 
 use crate::support::national_code;
 
-#[model]
+/// The table is `persons`, as in h-dashboard — the default plural of
+/// `Person` would be `people`, which does not exist.
+#[model(table = "persons")]
 pub struct Person {
     pub id: i64,
     pub n_code: String,
