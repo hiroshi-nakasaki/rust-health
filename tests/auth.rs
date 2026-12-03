@@ -4,6 +4,7 @@ use app::events::LoginLockout;
 use app::models::{Person, User};
 use laravel::db::{self, col, values};
 use laravel::event;
+use laravel::hash::PasswordHash;
 use laravel::model::create;
 use laravel::rate_limit::TooManyAttempts;
 use laravel::testing::TestResponse;
@@ -483,6 +484,112 @@ async fn a_successful_login_clears_the_account_budget(app: Application) -> larav
         .await
         .assert_status(429)
         .assert_error::<TooManyAttempts>();
+
+    Ok(())
+}
+
+// ── PHP hash compatibility (h-dashboard migration) ──────────────────────
+// h-dashboard hashes with Laravel PHP's `Hash::make()` — bcrypt `$2y$`,
+// cost 12 (the Laravel 13 default; the repo sets no `HASH_DRIVER` or
+// `BCRYPT_ROUNDS`). The checks below prove a user migrated with their
+// existing hash can log in here without a password reset.
+
+// A `$2y$` cost-12 bcrypt hash of `12345678`, the shared password of
+// h-dashboard's `UsersTableSeeder` demo accounts. Produced with an
+// independent bcrypt implementation (Python `bcrypt`, whose generator only
+// emits `$2b$`; the salt and body are identical for ASCII passwords, so
+// only the version marker was re-marked `$2y$`) and verified there before
+// it was pasted here.
+const PHP_BCRYPT_HASH_OF_12345678: &str =
+    "$2y$12$WTzIrXg4OTFeT/y7ZwW34OZEqecA2g9FDDdXMWrol1RPTvaVBd.LO";
+
+// Laravel's own PHP-generated factory hash for `password`
+// (`database/factories/UserFactory.php` in the Laravel skeleton).
+const LARAVEL_FACTORY_PHP_HASH_OF_PASSWORD: &str =
+    "$2y$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi";
+
+/// Seed one of h-dashboard's `UsersTableSeeder` demo accounts — same
+/// national code, same password, same `$2y$` hash format — with the hash
+/// stored verbatim, exactly as a migrated row would arrive.
+async fn seed_php_hashed_user(n_code: &str, hash: &str) -> laravel::Result<User> {
+    let person = create!(Person::factory() {
+        n_code: n_code,
+        f_name: "کاربر",
+        l_name: "تستی",
+    })
+    .await?;
+
+    create!(User::factory() {
+        n_code: person.n_code,
+        password: PasswordHash::from(hash),
+    })
+    .await
+}
+
+#[laravel::test]
+async fn php_bcrypt_hash_allows_login(app: Application) -> laravel::Result<()> {
+    // First `UsersTableSeeder` account: n_code 4411015056, password 12345678.
+    let user = seed_php_hashed_user("4411015056", PHP_BCRYPT_HASH_OF_12345678).await?;
+
+    app.post("/login")
+        .form([("n_code", "4411015056"), ("password", "12345678")])
+        .await
+        .assert_redirect_to("/")
+        .assert_authenticated_as(&user);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn laravel_factory_php_hash_allows_login(app: Application) -> laravel::Result<()> {
+    // Second `UsersTableSeeder` account with Laravel's PHP-made `$2y$10$`
+    // factory hash for `password` — a lower cost than the app's 12, which
+    // must still verify (cost only matters when hashing, not checking).
+    let user =
+        seed_php_hashed_user("4400176134", LARAVEL_FACTORY_PHP_HASH_OF_PASSWORD).await?;
+
+    app.post("/login")
+        .form([("n_code", "4400176134"), ("password", "password")])
+        .await
+        .assert_redirect_to("/")
+        .assert_authenticated_as(&user);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn wrong_password_is_rejected_for_a_php_hashed_user(
+    app: Application,
+) -> laravel::Result<()> {
+    seed_php_hashed_user("4411015056", PHP_BCRYPT_HASH_OF_12345678).await?;
+
+    app.post("/login")
+        .from("/login")
+        .form([("n_code", "4411015056"), ("password", "87654321")])
+        .await
+        .assert_redirect_back_with_errors(&["n_code"])
+        .assert_guest();
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn argon2_hash_never_verifies(app: Application) -> laravel::Result<()> {
+    // h-dashboard uses bcrypt, but if a row ever carried an Argon2 hash
+    // (e.g. after `HASH_DRIVER=argon` was set in its `.env`), the Rust
+    // checker only accepts bcrypt — login must fail closed, not error.
+    seed_php_hashed_user(
+        "4411015056",
+        "$argon2id$v=19$m=65536,t=3,p=4$c29tZXNhbHQ$RdescudvJCsgt3ub+b+dWRWJTmaaJObG",
+    )
+    .await?;
+
+    app.post("/login")
+        .from("/login")
+        .form([("n_code", "4411015056"), ("password", "12345678")])
+        .await
+        .assert_redirect_back_with_errors(&["n_code"])
+        .assert_guest();
 
     Ok(())
 }
