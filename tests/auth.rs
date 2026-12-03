@@ -1,6 +1,11 @@
+use std::net::IpAddr;
+
+use app::events::LoginLockout;
 use app::models::{Person, User};
 use laravel::db::{self, col, values};
+use laravel::event;
 use laravel::model::create;
+use laravel::rate_limit::TooManyAttempts;
 use laravel::testing::prelude::*;
 
 // The seeded test user, mirroring database/seeders/mod.rs: the person row
@@ -154,4 +159,139 @@ async fn there_is_no_public_registration_route(app: Application) {
         .form([("n_code", "0012345679"), ("password", "password")])
         .await
         .assert_not_found();
+}
+
+/// One failed login attempt from the default test IP (127.0.0.1).
+async fn failed_login(app: &Application, n_code: &str) {
+    app.post("/login")
+        .from("/login")
+        .form([("n_code", n_code), ("password", "wrong-password")])
+        .await
+        .assert_redirect_back_with_errors(&["n_code"])
+        .assert_guest();
+}
+
+#[laravel::test]
+async fn five_failed_logins_from_one_ip_lock_it_out(app: Application) -> laravel::Result<()> {
+    seed_user().await?;
+
+    for _ in 0..5 {
+        failed_login(&app, "0012345679").await;
+    }
+
+    app.post("/login")
+        .from("/login")
+        .form([("n_code", "0012345679"), ("password", "wrong-password")])
+        .await
+        .assert_status(429)
+        .assert_error::<TooManyAttempts>();
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn the_account_limit_follows_the_account_across_ips(app: Application) -> laravel::Result<()> {
+    seed_user().await?;
+
+    // Five failures for the same account, each from a different IP:
+    // rotating addresses must not reset the account's budget.
+    for i in 1..=5 {
+        app.post("/login")
+            .with_ip([203, 0, 113, i])
+            .from("/login")
+            .form([("n_code", "0012345679"), ("password", "wrong-password")])
+            .await
+            .assert_redirect_back_with_errors(&["n_code"])
+            .assert_guest();
+    }
+
+    // A sixth attempt from yet another IP is still locked out.
+    app.post("/login")
+        .with_ip([203, 0, 113, 6])
+        .from("/login")
+        .form([("n_code", "0012345679"), ("password", "wrong-password")])
+        .await
+        .assert_status(429)
+        .assert_error::<TooManyAttempts>();
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn the_ip_limit_covers_every_account_behind_it(app: Application) -> laravel::Result<()> {
+    seed_user().await?;
+
+    // Five failures from one IP, spread over two accounts.
+    for n_code in ["0012345679", "0499370899", "0012345679", "0499370899", "0012345679"] {
+        failed_login(&app, n_code).await;
+    }
+
+    // The next attempt from the same IP is locked out, whichever
+    // account it tries.
+    app.post("/login")
+        .from("/login")
+        .form([("n_code", "0499370899"), ("password", "password")])
+        .await
+        .assert_status(429)
+        .assert_error::<TooManyAttempts>();
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_lockout_dispatches_the_lockout_event(app: Application) -> laravel::Result<()> {
+    seed_user().await?;
+
+    let events = event::fake();
+
+    for _ in 0..5 {
+        failed_login(&app, "0012345679").await;
+    }
+
+    app.post("/login")
+        .from("/login")
+        .form([("n_code", "0012345679"), ("password", "wrong-password")])
+        .await
+        .assert_status(429);
+
+    events.assert_dispatched_times::<LoginLockout>(1);
+    events.assert_dispatched_where::<LoginLockout>(|event| {
+        event.ip == IpAddr::from([127, 0, 0, 1]) && !event.account_limited && event.retry_after_secs > 0
+    });
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_successful_login_clears_the_account_budget(app: Application) -> laravel::Result<()> {
+    let user = seed_user().await?;
+
+    for _ in 0..4 {
+        failed_login(&app, "0012345679").await;
+    }
+
+    // The successful login clears the account's budget...
+    app.post("/login")
+        .form([("n_code", "0012345679"), ("password", "password")])
+        .await
+        .assert_redirect_to("/")
+        .assert_authenticated_as(&user);
+
+    // ...but the per-IP budget is shared, so it only refills with time.
+    app.travel(2.minutes());
+
+    // Five more failures are allowed before the account locks again —
+    // without the clear, the second one would already be a 429.
+    for _ in 0..5 {
+        failed_login(&app, "0012345679").await;
+    }
+
+    app.post("/login")
+        .from("/login")
+        .form([("n_code", "0012345679"), ("password", "wrong-password")])
+        .await
+        .assert_status(429)
+        .assert_error::<TooManyAttempts>();
+
+    Ok(())
 }
