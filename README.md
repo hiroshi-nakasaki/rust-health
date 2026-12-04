@@ -189,7 +189,7 @@ docker compose exec app ./rust-health db:seed --force
 ```shell
 curl -I http://127.0.0.1/login   # انتظار 200 — صفحه‌ی لاگین
 curl -I http://127.0.0.1/up      # انتظار 200 — health check اپ
-curl -I http://127.0.0.1/        # انتظار 200 — صفحه‌ی عمومی Welcome
+curl -I http://127.0.0.1/        # انتظار 302 به /login — مهمان به لاگین می‌رود
 docker compose ps                # postgis باید healthy باشد، redis بالا باشد
 docker compose logs -f app       # لاگ را هنگام لاگین از مرورگر ببینید
 ```
@@ -199,10 +199,10 @@ docker compose logs -f app       # لاگ را هنگام لاگین از مرو
 نه ایمیل: جدول `users` ستون ایمیل ندارد و لاگین با `n_code` + رمز عبور
 است.
 
-> نکته: در h-dashboard مسیر `/` مهمان را به `/login` می‌فرستاد
-> (302)، اما در اسکلت فعلی rust-health مسیر `/` صفحه‌ی عمومی Welcome
-> است و بعد از لاگین کاربر به `/` می‌رسد. پس در این نصب `/` باید 200
-> بدهد، نه 302؛ وقتی داشبورد اضافه شد، این رفتار دوباره بررسی می‌شود.
+> نکته: مثل h-dashboard مسیر `/` پشت `auth` است: مهمان ۳۰۲ به
+> `/login` می‌گیرد و کاربر لاگین‌شده صفحه‌ی Welcome را می‌بیند (مقصد
+> بعد از لاگین). در h-dashboard کاربر لاگین‌شده از `/` به `/dashboard`
+> می‌رود؛ وقتی داشبورد اضافه شد، این ریدایرکت هم اضافه می‌شود.
 
 #### ۸. Queue worker و زمان‌بند (اختیاری در فاز ۱)
 
@@ -442,7 +442,7 @@ and one test user:
 ```shell
 curl -I http://127.0.0.1/login   # expect 200 — the login page
 curl -I http://127.0.0.1/up      # expect 200 — the app health check
-curl -I http://127.0.0.1/        # expect 200 — the public Welcome page
+curl -I http://127.0.0.1/        # expect 302 to /login — guests go to login
 docker compose ps                # postgis must be healthy, redis up
 docker compose logs -f app       # watch the log while you log in via browser
 ```
@@ -452,10 +452,11 @@ test national code (`0012345679`) and password `password`. The login
 form asks for the national code, not an email address: the `users` table
 has no email column, and login uses `n_code` + password.
 
-> Note: in h-dashboard `/` redirected guests to `/login` (302), but in
-> the current rust-health skeleton `/` is the public Welcome page, and
-> after login the user lands on `/`. So on this install `/` must return
-> 200, not 302; this will be revisited once a dashboard is added.
+> Note: like h-dashboard, `/` sits behind `auth`: a guest gets a 302
+> to `/login`, and a signed-in user sees the Welcome page (the
+> post-login landing). In h-dashboard a signed-in user is redirected
+> from `/` on to `/dashboard`; that redirect is added once a dashboard
+> exists.
 
 #### 8. Queue worker and scheduler (optional in phase 1)
 
