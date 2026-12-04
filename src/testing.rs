@@ -26,4 +26,8 @@ pub fn configure() -> ApplicationBuilder {
             ("WORKFLOW_STORE", "memory"),
         ])
         .refresh_database()
+        // Baseline roles/permissions (spatie/laravel-permission-rust),
+        // seeded once per test database so every test sees the same
+        // authorization vocabulary as a fresh `laravel db:seed`.
+        .seed_once(crate::seeders::permissions)
 }

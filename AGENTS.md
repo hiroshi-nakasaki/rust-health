@@ -43,11 +43,24 @@ Status checklists in `README.md`.
 
 - Run it: dev — `laravel dev` (see README quick start); Docker —
   `docker compose up -d` (see README install guide).
-- Out of scope for this phase: roles/permissions, units, Sanctum /
-  mobile API, and all other modules. Those are later phases, per the
-  gradual migration RFC (Discussion #2069,
+- Out of scope for this phase: units, Sanctum / mobile API, and all other
+  modules. Those are later phases, per the gradual migration RFC
+  (Discussion #2069,
   https://github.com/asgarimehdi/h-dashboard/discussions/2069).
   Do not add them here without a new task.
+
+## Post-auth phase: roles and permissions (done)
+
+Implemented with `spatie-laravel-permission` 0.1.2 (guard `web`, teams
+off), mapping h-dashboard's PHP seeders 1:1 — 18 permissions, 4 roles
+(`database/seeders/permissions.rs`, run with
+`laravel db:seed --seeder=permissions`). Helpers in
+`src/support/authorization.rs` (fail-closed `has_permission` /
+`has_role`, subject morph `App\Models\User`); `UserPolicy` lives beside
+`User` in `src/models/user.rs`; `/admin` is guarded by
+`PermissionMiddleware` requiring `manage_users`. Tests in
+`tests/permissions.rs` (mapping, idempotency, fail-closed, morph
+interop, 401/403/200 on `/admin`).
 
 ## Skills
 

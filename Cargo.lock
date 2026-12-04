@@ -3391,6 +3391,7 @@ dependencies = [
  "mimalloc",
  "serde",
  "serde_json",
+ "spatie-laravel-permission",
  "thiserror",
  "tokio",
  "tracing",
@@ -3759,6 +3760,27 @@ checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "spatie-laravel-package-tools"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d8f2d93616b47ccb76ab6898e10ba9b7284c40b1b6d681f695851c83ee223f9a"
+dependencies = [
+ "laravel-rust",
+]
+
+[[package]]
+name = "spatie-laravel-permission"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b2e441d6d899a6678bf5dd213dabf099340871254085dd251cfb7869f9486976"
+dependencies = [
+ "laravel-rust",
+ "serde",
+ "spatie-laravel-package-tools",
+ "thiserror",
 ]
 
 [[package]]

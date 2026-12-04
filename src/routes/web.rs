@@ -1,7 +1,9 @@
 use laravel::auth::{Authenticate, RedirectIfAuthenticated};
 use laravel::prelude::*;
+use spatie_permission::{MiddlewareKind, PermissionMiddleware, PermissionRegistrar};
 
-use crate::http::handlers::{auth, welcome};
+use crate::http::handlers::{admin, auth, welcome};
+use crate::models::User;
 
 pub fn routes(route: &mut Router) {
     route.get("/", welcome::show);
@@ -19,6 +21,18 @@ pub fn routes(route: &mut Router) {
         route.post("/logout", auth::logout);
         route.get("/change-password", auth::show_change_password);
         route.post("/change-password", auth::change_password);
+
+        // Admin area: the first section is user management, so it
+        // requires `manage_users` — the same grant h-dashboard checks
+        // in PHP. Guests are redirected to /login by `Authenticate`;
+        // signed-in users without the grant get 403.
+        route
+            .get("/admin", admin::index)
+            .middleware(PermissionMiddleware::<User>::new(
+                PermissionRegistrar::default(),
+                MiddlewareKind::Permission,
+                ["manage_users"],
+            ));
     });
 
     route.fallback(async || laravel::abort(404));

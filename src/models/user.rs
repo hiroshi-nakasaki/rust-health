@@ -1,12 +1,13 @@
-use laravel::auth::{Authenticatable, RememberToken};
+use laravel::auth::{Authenticatable, RememberToken, policy};
 use laravel::hash::PasswordHash;
 use laravel::model::{BelongsTo, Faker, IntoCreate, create, factory, model};
 use laravel::time::Timestamp;
 
 use crate::models::Person;
+use crate::support::authorization;
 use crate::support::national_code;
 
-#[model]
+#[model(table = "users", morph = "App\\Models\\User")]
 #[derive(Authenticatable)]
 pub struct User {
     pub id: i64,
@@ -68,5 +69,27 @@ impl UserFactory {
             n_code: national_code::with_check_digit(fake.number(100_000_000..1_000_000_000) as u32),
             password: "password",
         })
+    }
+}
+
+/// Authorization for user and role administration, backed by Spatie
+/// permissions.
+///
+/// h-dashboard gates its user/role administration behind `manage_users`
+/// and `manage_roles`; these abilities check the same grants in Rust.
+/// There is deliberately no super-admin bypass here: the permission
+/// middleware and the policies both fail closed, and an unknown
+/// permission denies instead of erroring (see
+/// `crate::support::authorization`).
+pub struct UserPolicy;
+
+#[policy]
+impl UserPolicy {
+    pub async fn manage_users(user: &User) -> laravel::Result<bool> {
+        authorization::has_permission(user, "manage_users").await
+    }
+
+    pub async fn manage_roles(user: &User) -> laravel::Result<bool> {
+        authorization::has_permission(user, "manage_roles").await
     }
 }

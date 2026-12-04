@@ -11,9 +11,11 @@
 
 **محدوده‌ی فاز اول: فقط احراز هویت با کد ملی (کد ملی).**
 ورود با `n_code` ده‌رقمی + رمز عبور انجام می‌شود؛ ثبت‌نام عمومی ندارد.
-نقش‌ها و مجوزها، واحدها، API موبایل و بقیه‌ی ماژول‌ها خارج از این فاز هستند
+واحدها، API موبایل و بقیه‌ی ماژول‌ها خارج از این فاز هستند
 و بعداً اضافه می‌شوند (طبق
 [RFC مهاجرت تدریجی، Discussion #2069](https://github.com/asgarimehdi/h-dashboard/discussions/2069)).
+
+**فاز بعد — نقش‌ها و مجوزها — هم انجام شد** (بخش «نقش‌ها و مجوزها» پایین).
 
 ### وضعیت
 
@@ -26,6 +28,18 @@
 - [x] سازگاری هش رمز با کاربران فعلی h-dashboard
 - [x] صفحه‌ی لاگین فارسی RTL
 - [x] تست‌ها + مستندسازی
+- [x] نقش‌ها و مجوزها با spatie/laravel-permission-rust (فاز بعد از احراز هویت)
+
+### نقش‌ها و مجوزها
+
+با [`spatie-laravel-permission`](https://github.com/spatie/laravel-permission-rust)
+(نسخه‌ی 0.1.2)؛ همان ۱۸ مجوز و ۴ نقش h-dashboard
+(`PermissionSeeder.php` و `RoleSeeder.php`) با guard ‏`web` و بدون تیم.
+سیدر: `laravel db:seed --seeder=permissions` (یا همراه `laravel db:seed`)؛
+اجرای دوباره امن است. کاربرِ سیدرِ تستی هیچ نقشی ندارد (fail-closed).
+روت `/admin` پشت مجوز `manage_users` است؛ مجوز ناشناس رد می‌شود، نه خطا.
+جدول‌ها با PHP سازگارند (`label` و `created_at`/`updated_at` هم ساخته می‌شوند)
+و `model_type` برابر `App\Models\User` است، پس PHP و Rust گرنت‌های هم را می‌خوانند.
 
 ### پیش‌نیازها
 
@@ -246,9 +260,12 @@ built with [Laravel Rust](https://laravel.com/rust).
 
 **Phase 1 scope: authentication with national code (کد ملی) only.**
 Login uses a 10-digit `n_code` + password; there is no public registration.
-Roles and permissions, units, the mobile API and all other modules are out of
-scope for this phase and come later (see the
+Units, the mobile API and all other modules are out of scope for this
+phase and come later (see the
 [gradual migration RFC, Discussion #2069](https://github.com/asgarimehdi/h-dashboard/discussions/2069)).
+
+**The next phase — roles and permissions — is done too** (see "Roles and
+permissions" below).
 
 ### Status
 
@@ -261,6 +278,19 @@ scope for this phase and come later (see the
 - [x] Password-hash compatibility with existing h-dashboard users
 - [x] Persian RTL login page
 - [x] Tests + documentation
+- [x] Roles and permissions with spatie/laravel-permission-rust (post-auth phase)
+
+### Roles and permissions
+
+With [`spatie-laravel-permission`](https://github.com/spatie/laravel-permission-rust)
+(version 0.1.2): the same 18 permissions and 4 roles as h-dashboard
+(`PermissionSeeder.php` and `RoleSeeder.php`), guard `web`, no teams.
+Seed with `laravel db:seed --seeder=permissions` (or with `laravel db:seed`);
+re-running is safe. The seeded test user has no role (fail-closed).
+The `/admin` route requires `manage_users`; an unknown permission denies
+instead of erroring. Tables are PHP-compatible (`label` and
+`created_at`/`updated_at` are created too) and `model_type` is
+`App\Models\User`, so PHP and Rust read each other's grants.
 
 ### Requirements
 

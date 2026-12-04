@@ -3,8 +3,16 @@ use laravel::model::create;
 
 use crate::models::{Person, User};
 
+mod permissions;
+
+pub use permissions::{PERMISSIONS, ROLES, permissions};
+
 #[seeder(default, without_events)]
 pub async fn database() -> laravel::Result<()> {
+    // Roles/permissions first, like PHP's DatabaseSeeder: the test user
+    // itself gets no role (fail-closed); roles are assigned by an admin.
+    permissions().await?;
+
     // A user cannot exist without its person row (`users.n_code` is a
     // foreign key to `persons.n_code`), so seed the person first.
     let person = create!(Person::factory() {

@@ -1,5 +1,6 @@
 use laravel::foundation::ApplicationBuilder;
 use laravel::{Application, inertia, model};
+use spatie_permission::{Role, service_provider};
 
 use crate::http::middleware::{HandleInertiaRequests, example_middleware};
 use crate::models::User;
@@ -9,6 +10,12 @@ pub fn configure() -> ApplicationBuilder {
     Application::configure()
         .with_migrations(laravel::db::migrations!("database/migrations"))
         .with_schema(laravel::db::schema!("database/schema"))
+        .with_providers(|providers| {
+            // Spatie roles/permissions (guard `web`, teams off — like
+            // h-dashboard). Registers the `PermissionRegistrar`
+            // singleton and the permission commands.
+            providers.add(service_provider::<User, Role>());
+        })
         .with_auth(|auth, _| {
             auth.session::<model::Users<User>>();
         })
