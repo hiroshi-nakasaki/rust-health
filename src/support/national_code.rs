@@ -25,10 +25,8 @@ pub fn normalize_national_code(input: &str) -> String {
         .trim()
         .chars()
         .map(|c| match c {
-            '۰'..='۹' => char::from_u32('0' as u32 + (c as u32 - '۰' as u32))
-                .unwrap_or(c),
-            '٠'..='٩' => char::from_u32('0' as u32 + (c as u32 - '٠' as u32))
-                .unwrap_or(c),
+            '۰'..='۹' => char::from_u32('0' as u32 + (c as u32 - '۰' as u32)).unwrap_or(c),
+            '٠'..='٩' => char::from_u32('0' as u32 + (c as u32 - '٠' as u32)).unwrap_or(c),
             other => other,
         })
         .collect()
@@ -42,11 +40,7 @@ fn expected_check_digit(first_nine: &[u32; 9]) -> u32 {
         .map(|(i, digit)| digit * (10 - i as u32))
         .sum();
     let remainder = sum % 11;
-    if remainder < 2 {
-        remainder
-    } else {
-        11 - remainder
-    }
+    if remainder < 2 { remainder } else { 11 - remainder }
 }
 
 /// Whether `input` is a valid national code after normalization.

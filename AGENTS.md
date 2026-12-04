@@ -34,6 +34,21 @@ This is a full-stack Laravel for Rust application with an Inertia + React + Type
 - Write expressive, direct, idiomatic Rust. Favor clear domain names, short cohesive functions, and shallow structure over layers of indirection (no speculative repositories or abstract wrappers). Use comments sparingly—only for a non-obvious *why*, never to narrate what the code does.
 - Keep tests straightforward and focused on app behavior. Write HTTP feature tests (`app.get`, `app.post`, etc.) with subsystem fakes (`queue::fake`, `mail::fake`, etc.), and test jobs, listeners, and scheduled logic directly in their own test files. Verify changes with real tests rather than throwaway scripts, and do not test framework behavior itself.
 
+## Phase 1 scope
+
+Phase 1 is authentication with national code (کد ملی) only — login,
+rate limiting, session/logout/password change, PHP bcrypt-hash
+compatibility, and the Persian RTL login page. It is done; see the
+Status checklists in `README.md`.
+
+- Run it: dev — `laravel dev` (see README quick start); Docker —
+  `docker compose up -d` (see README install guide).
+- Out of scope for this phase: roles/permissions, units, Sanctum /
+  mobile API, and all other modules. Those are later phases, per the
+  gradual migration RFC (Discussion #2069,
+  https://github.com/asgarimehdi/h-dashboard/discussions/2069).
+  Do not add them here without a new task.
+
 ## Skills
 
 Load the relevant skill under `.agents/skills/` when working on these areas:

@@ -30,9 +30,7 @@ impl PersonFactory {
         create!(Person {
             // A factory national code must pass the check-digit rule, so
             // the check digit is computed from nine random digits.
-            n_code: national_code::with_check_digit(
-                fake.number(100_000_000..1_000_000_000) as u32
-            ),
+            n_code: national_code::with_check_digit(fake.number(100_000_000..1_000_000_000) as u32),
             f_name: fake.first_name(),
             l_name: fake.last_name(),
         })

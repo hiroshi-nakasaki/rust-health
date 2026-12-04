@@ -125,6 +125,25 @@ async fn a_code_with_a_wrong_check_digit_fails_validation(app: Application) -> l
 }
 
 #[laravel::test]
+async fn a_malformed_national_code_fails_validation(app: Application) -> laravel::Result<()> {
+    seed_user().await?;
+
+    // 9 digits (no zero-padding) and a non-numeric code both fail
+    // validation with the same field error, without touching the
+    // rate limiter or revealing anything about the account.
+    for code in ["123456789", "001234567a"] {
+        app.post("/login")
+            .from("/login")
+            .form([("n_code", code), ("password", "password")])
+            .await
+            .assert_redirect_back_with_errors(&["n_code"])
+            .assert_guest();
+    }
+
+    Ok(())
+}
+
+#[laravel::test]
 async fn soft_deleted_users_cannot_log_in(app: Application) -> laravel::Result<()> {
     let user = seed_user().await?;
 
@@ -280,6 +299,32 @@ async fn password_change_with_wrong_current_password_is_rejected(app: Applicatio
         .assert_authenticated_as(&user);
 
     assert_eq!(activity_count(user.id, "password_change").await?, 0);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn users_can_change_their_password(app: Application) -> laravel::Result<()> {
+    let user = seed_user().await?;
+    let login = login_as(&app, "0012345679", "password").await;
+
+    change_password_as(&app, &login, "password", "new-password-123")
+        .await
+        .assert_redirect_to("/change-password");
+
+    // The new password signs in; the old one no longer does.
+    login_as(&app, "0012345679", "new-password-123")
+        .await
+        .assert_redirect_to("/")
+        .assert_authenticated_as(&user);
+    app.post("/login")
+        .from("/login")
+        .form([("n_code", "0012345679"), ("password", "password")])
+        .await
+        .assert_redirect_back_with_errors(&["n_code"])
+        .assert_guest();
+
+    assert_eq!(activity_count(user.id, "password_change").await?, 1);
 
     Ok(())
 }
@@ -500,13 +545,11 @@ async fn a_successful_login_clears_the_account_budget(app: Application) -> larav
 // emits `$2b$`; the salt and body are identical for ASCII passwords, so
 // only the version marker was re-marked `$2y$`) and verified there before
 // it was pasted here.
-const PHP_BCRYPT_HASH_OF_12345678: &str =
-    "$2y$12$WTzIrXg4OTFeT/y7ZwW34OZEqecA2g9FDDdXMWrol1RPTvaVBd.LO";
+const PHP_BCRYPT_HASH_OF_12345678: &str = "$2y$12$WTzIrXg4OTFeT/y7ZwW34OZEqecA2g9FDDdXMWrol1RPTvaVBd.LO";
 
 // Laravel's own PHP-generated factory hash for `password`
 // (`database/factories/UserFactory.php` in the Laravel skeleton).
-const LARAVEL_FACTORY_PHP_HASH_OF_PASSWORD: &str =
-    "$2y$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi";
+const LARAVEL_FACTORY_PHP_HASH_OF_PASSWORD: &str = "$2y$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi";
 
 /// Seed one of h-dashboard's `UsersTableSeeder` demo accounts — same
 /// national code, same password, same `$2y$` hash format — with the hash
@@ -545,8 +588,7 @@ async fn laravel_factory_php_hash_allows_login(app: Application) -> laravel::Res
     // Second `UsersTableSeeder` account with Laravel's PHP-made `$2y$10$`
     // factory hash for `password` — a lower cost than the app's 12, which
     // must still verify (cost only matters when hashing, not checking).
-    let user =
-        seed_php_hashed_user("4400176134", LARAVEL_FACTORY_PHP_HASH_OF_PASSWORD).await?;
+    let user = seed_php_hashed_user("4400176134", LARAVEL_FACTORY_PHP_HASH_OF_PASSWORD).await?;
 
     app.post("/login")
         .form([("n_code", "4400176134"), ("password", "password")])
@@ -558,9 +600,7 @@ async fn laravel_factory_php_hash_allows_login(app: Application) -> laravel::Res
 }
 
 #[laravel::test]
-async fn wrong_password_is_rejected_for_a_php_hashed_user(
-    app: Application,
-) -> laravel::Result<()> {
+async fn wrong_password_is_rejected_for_a_php_hashed_user(app: Application) -> laravel::Result<()> {
     seed_php_hashed_user("4411015056", PHP_BCRYPT_HASH_OF_12345678).await?;
 
     app.post("/login")

@@ -65,9 +65,7 @@ impl UserFactory {
             // code passes `national_code::is_valid_national_code`.
             // Tests that need a matching person row must create the
             // Person first and override `n_code` with its code.
-            n_code: national_code::with_check_digit(
-                fake.number(100_000_000..1_000_000_000) as u32
-            ),
+            n_code: national_code::with_check_digit(fake.number(100_000_000..1_000_000_000) as u32),
             password: "password",
         })
     }

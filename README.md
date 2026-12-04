@@ -19,13 +19,13 @@
 
 - [x] ارزیابی Laravel Rust — مناسب است (`laravel-rust 0.1.4` بتا)
 - [x] اسکلت پروژه و ساخت ریپو
-- [ ] مدل داده با کد ملی
-- [ ] لاگین با کد ملی + رمز عبور
-- [ ] Rate limiting و امنیت لاگین
-- [ ] سشن، لاگ‌اوت و تغییر رمز عبور
-- [ ] سازگاری هش رمز با کاربران فعلی h-dashboard
-- [ ] صفحه‌ی لاگین فارسی RTL
-- [ ] تست‌ها + مستندسازی
+- [x] مدل داده با کد ملی
+- [x] لاگین با کد ملی + رمز عبور
+- [x] Rate limiting و امنیت لاگین
+- [x] سشن، لاگ‌اوت و تغییر رمز عبور
+- [x] سازگاری هش رمز با کاربران فعلی h-dashboard
+- [x] صفحه‌ی لاگین فارسی RTL
+- [x] تست‌ها + مستندسازی
 
 ### پیش‌نیازها
 
@@ -254,13 +254,13 @@ scope for this phase and come later (see the
 
 - [x] Laravel Rust evaluation — suitable (`laravel-rust 0.1.4` beta)
 - [x] Project skeleton and repository setup
-- [ ] Data model with national code
-- [ ] Login with national code + password
-- [ ] Login rate limiting and security
-- [ ] Session, logout and password change
-- [ ] Password-hash compatibility with existing h-dashboard users
-- [ ] Persian RTL login page
-- [ ] Tests + documentation
+- [x] Data model with national code
+- [x] Login with national code + password
+- [x] Login rate limiting and security
+- [x] Session, logout and password change
+- [x] Password-hash compatibility with existing h-dashboard users
+- [x] Persian RTL login page
+- [x] Tests + documentation
 
 ### Requirements
 
