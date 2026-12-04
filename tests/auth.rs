@@ -584,6 +584,24 @@ async fn php_bcrypt_hash_allows_login(app: Application) -> laravel::Result<()> {
 }
 
 #[laravel::test]
+async fn corrected_third_seeder_code_allows_login(app: Application) -> laravel::Result<()> {
+    // Third `UsersTableSeeder` account, with the corrected code: the seeder
+    // used to carry 4400176143, whose check digit is wrong (weighted sum
+    // 152, 152 % 11 = 9, so the check digit must be 2, not 3) — the login
+    // form rejected it before ever checking the password. The corrected
+    // code 4400176142 must pass validation and log in like the other two.
+    let user = seed_php_hashed_user("4400176142", PHP_BCRYPT_HASH_OF_12345678).await?;
+
+    app.post("/login")
+        .form([("n_code", "4400176142"), ("password", "12345678")])
+        .await
+        .assert_redirect_to("/")
+        .assert_authenticated_as(&user);
+
+    Ok(())
+}
+
+#[laravel::test]
 async fn laravel_factory_php_hash_allows_login(app: Application) -> laravel::Result<()> {
     // Second `UsersTableSeeder` account with Laravel's PHP-made `$2y$10$`
     // factory hash for `password` — a lower cost than the app's 12, which

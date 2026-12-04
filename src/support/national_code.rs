@@ -82,6 +82,11 @@ mod tests {
         assert!(is_valid_national_code("7731689956"));
         // 0499370899: weighted sum 266, 266 % 11 = 2, check digit 9.
         assert!(is_valid_national_code("0499370899"));
+        // 4400176142: third h-dashboard `UsersTableSeeder` account (شهاب
+        // عباسی). Weighted sum 152, 152 % 11 = 9, check digit 11 - 9 = 2.
+        // The seeder used to carry 4400176143 (wrong check digit); it was
+        // corrected to this code in h-dashboard.
+        assert!(is_valid_national_code("4400176142"));
     }
 
     #[test]
@@ -96,6 +101,9 @@ mod tests {
         assert!(!is_valid_national_code("1111111111"));
         assert!(!is_valid_national_code("0000000000"));
         assert!(!is_valid_national_code("0012345678")); // wrong check digit
+        // 4400176143: the old third h-dashboard seeder code — weighted sum
+        // 152, 152 % 11 = 9, so the check digit must be 2, not 3.
+        assert!(!is_valid_national_code("4400176143"));
         assert!(!is_valid_national_code("123456789")); // 9 digits, no padding
         assert!(!is_valid_national_code("001234567")); // 9 digits
         assert!(!is_valid_national_code("00123456790")); // 11 digits
