@@ -1,9 +1,11 @@
-use app::models::{Person, User};
+use app::models::{Person, PersonPolicy, User};
 use app::support::national_code;
 use laravel::db::{self, col, values};
 use laravel::model::create;
+use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use laravel::time::civil::Date;
+use spatie_permission::PermissionRegistrar;
 
 // Personnel section, step 3 of 10: the expanded `Person` model — new
 // fields, the four reference relationships, the `user` has-one, and
@@ -130,6 +132,185 @@ async fn soft_deleted_user_needs_an_explicit_deleted_at_check(_app: Application)
         .first()
         .await?;
     assert!(active.is_none());
+
+    Ok(())
+}
+
+// Step 4 of 10: `PersonPolicy` + personnel routes. The seeded test user,
+// mirroring database/seeders/mod.rs: the person row must exist first
+// because users.n_code references persons.n_code.
+async fn seed_user() -> laravel::Result<User> {
+    let person = create!(Person::factory() {
+        n_code: "0012345679",
+        f_name: "کاربر",
+        l_name: "تستی",
+    })
+    .await?;
+
+    create!(User::factory() {
+        n_code: person.n_code,
+        password: "password"
+    })
+    .await
+}
+
+async fn login(app: &Application) -> laravel::Result<TestResponse> {
+    Ok(app
+        .post("/login")
+        .form([("n_code", "0012345679"), ("password", "password")])
+        .await)
+}
+
+async fn grant(user: &User, permission: &str) -> laravel::Result<()> {
+    let registrar = laravel::resolve::<PermissionRegistrar>().await?;
+    registrar.for_model(user)?.give_permission_to(permission).await?;
+    Ok(())
+}
+
+async fn assign_role(user: &User, role: &str) -> laravel::Result<()> {
+    let registrar = laravel::resolve::<PermissionRegistrar>().await?;
+    let role = registrar.find_role(role, "web", None).await?;
+    registrar.for_model(user)?.assign_role(&role).await?;
+    Ok(())
+}
+
+#[laravel::test]
+async fn person_policy_read_needs_kargozini_or_manage_personnel(_app: Application) -> laravel::Result<()> {
+    let user = seed_user().await?;
+
+    assert!(!user.can(PersonPolicy::view_personnel, ()).await?);
+    assert!(!user.can(PersonPolicy::manage_personnel, ()).await?);
+
+    grant(&user, "kargozini").await?;
+    assert!(user.can(PersonPolicy::view_personnel, ()).await?);
+    assert!(!user.can(PersonPolicy::manage_personnel, ()).await?);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn person_policy_write_needs_manage_personnel(_app: Application) -> laravel::Result<()> {
+    let user = seed_user().await?;
+
+    grant(&user, "manage_personnel").await?;
+    assert!(user.can(PersonPolicy::view_personnel, ()).await?);
+    assert!(user.can(PersonPolicy::manage_personnel, ()).await?);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn person_policy_unit_manager_can_read_and_write(_app: Application) -> laravel::Result<()> {
+    // `unit_manager` holds `manage_personnel` but not `kargozini`
+    // (see the permissions seeder), so both abilities come from the
+    // one grant.
+    let user = seed_user().await?;
+    assign_role(&user, "unit_manager").await?;
+
+    assert!(user.can(PersonPolicy::view_personnel, ()).await?);
+    assert!(user.can(PersonPolicy::manage_personnel, ()).await?);
+
+    Ok(())
+}
+
+// Like h-dashboard, where the personnel routes live inside the `auth`
+// group, a guest hitting any of them is sent to the login page.
+#[laravel::test]
+async fn guests_are_redirected_from_personnel_routes(app: Application) {
+    app.get("/kargozini/persons").await.assert_redirect_to("/login");
+    app.get("/kargozini/persons/create").await.assert_redirect_to("/login");
+    app.get("/kargozini/persons/1/edit").await.assert_redirect_to("/login");
+    app.post("/kargozini/persons").await.assert_redirect_to("/login");
+    app.put("/kargozini/persons/1").await.assert_redirect_to("/login");
+    app.delete("/kargozini/persons/1").await.assert_redirect_to("/login");
+}
+
+#[laravel::test]
+async fn users_without_personnel_permissions_get_403(app: Application) -> laravel::Result<()> {
+    seed_user().await?;
+    let response = login(&app).await?;
+    response.assert_redirect_to("/");
+
+    app.get("/kargozini/persons")
+        .with_cookies_from(&response)
+        .await
+        .assert_forbidden();
+    app.post("/kargozini/persons")
+        .with_cookies_from(&response)
+        .await
+        .assert_forbidden();
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn kargozini_users_can_read_but_not_write(app: Application) -> laravel::Result<()> {
+    let user = seed_user().await?;
+    grant(&user, "kargozini").await?;
+    let response = login(&app).await?;
+    response.assert_redirect_to("/");
+
+    app.get("/kargozini/persons")
+        .with_cookies_from(&response)
+        .await
+        .assert_ok();
+    app.get("/kargozini/persons/create")
+        .with_cookies_from(&response)
+        .await
+        .assert_ok();
+    app.get("/kargozini/persons/1/edit")
+        .with_cookies_from(&response)
+        .await
+        .assert_ok();
+    app.post("/kargozini/persons")
+        .with_cookies_from(&response)
+        .await
+        .assert_forbidden();
+    app.put("/kargozini/persons/1")
+        .with_cookies_from(&response)
+        .await
+        .assert_forbidden();
+    app.delete("/kargozini/persons/1")
+        .with_cookies_from(&response)
+        .await
+        .assert_forbidden();
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn unit_managers_reach_all_personnel_routes(app: Application) -> laravel::Result<()> {
+    let user = seed_user().await?;
+    assign_role(&user, "unit_manager").await?;
+    let response = login(&app).await?;
+    response.assert_redirect_to("/");
+
+    // The handlers are stubs in this step, so reaching them is a 200
+    // with the placeholder body — the real pages land in steps 5–7.
+    app.get("/kargozini/persons")
+        .with_cookies_from(&response)
+        .await
+        .assert_ok();
+    app.get("/kargozini/persons/create")
+        .with_cookies_from(&response)
+        .await
+        .assert_ok();
+    app.get("/kargozini/persons/1/edit")
+        .with_cookies_from(&response)
+        .await
+        .assert_ok();
+    app.post("/kargozini/persons")
+        .with_cookies_from(&response)
+        .await
+        .assert_ok();
+    app.put("/kargozini/persons/1")
+        .with_cookies_from(&response)
+        .await
+        .assert_ok();
+    app.delete("/kargozini/persons/1")
+        .with_cookies_from(&response)
+        .await
+        .assert_ok();
 
     Ok(())
 }

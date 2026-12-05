@@ -8,7 +8,7 @@ mod user;
 
 pub use activity_log::ActivityLog;
 pub use estekhdam::{Estekhdam, EstekhdamFactory};
-pub use person::{Person, PersonFactory};
+pub use person::{Person, PersonFactory, PersonPolicy};
 pub use radif::{Radif, RadifFactory};
 pub use semat::{Semat, SematFactory};
 pub use tahsil::{Tahsil, TahsilFactory};

@@ -2,7 +2,7 @@ use laravel::auth::{Authenticate, RedirectIfAuthenticated};
 use laravel::prelude::*;
 use spatie_permission::{MiddlewareKind, PermissionMiddleware, PermissionRegistrar};
 
-use crate::http::handlers::{admin, auth, welcome};
+use crate::http::handlers::{admin, auth, personnel, welcome};
 use crate::models::User;
 
 pub fn routes(route: &mut Router) {
@@ -37,6 +37,39 @@ pub fn routes(route: &mut Router) {
                 MiddlewareKind::Permission,
                 ["manage_users"],
             ));
+
+        // Personnel section (step 4 of 10): reading (list, create form,
+        // edit form) needs `kargozini` or `manage_personnel` — the same
+        // `role_or_permission:kargozini|manage_personnel` gate
+        // h-dashboard checks in PHP. Names in one predicate are ORed,
+        // so either grant opens the read routes.
+        route
+            .middleware(PermissionMiddleware::<User>::new(
+                PermissionRegistrar::default(),
+                MiddlewareKind::Permission,
+                ["kargozini", "manage_personnel"],
+            ))
+            .group(|route| {
+                route.get("/kargozini/persons", personnel::index);
+                route.get("/kargozini/persons/create", personnel::create);
+                route.get("/kargozini/persons/{id}/edit", personnel::edit);
+            });
+
+        // Writing (create / update / delete) needs `manage_personnel`
+        // only — h-dashboard checks it separately inside the component
+        // (issue #805), because the route gate is read-only. The
+        // handlers are stubs in this step; steps 5–7 fill them in.
+        route
+            .middleware(PermissionMiddleware::<User>::new(
+                PermissionRegistrar::default(),
+                MiddlewareKind::Permission,
+                ["manage_personnel"],
+            ))
+            .group(|route| {
+                route.post("/kargozini/persons", personnel::store);
+                route.put("/kargozini/persons/{id}", personnel::update);
+                route.delete("/kargozini/persons/{id}", personnel::destroy);
+            });
     });
 
     route.fallback(async || laravel::abort(404));

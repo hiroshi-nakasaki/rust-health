@@ -1,8 +1,9 @@
+use laravel::auth::policy;
 use laravel::model::{BelongsTo, Faker, HasOne, IntoCreate, create, factory, model};
 use laravel::time::{Timestamp, ToSpan, civil::Date};
 
 use crate::models::{Estekhdam, Radif, Semat, Tahsil, User};
-use crate::support::national_code;
+use crate::support::{authorization, national_code};
 
 /// The table is `persons`, as in h-dashboard — the default plural of
 /// `Person` would be `people`, which does not exist.
@@ -65,6 +66,33 @@ impl Person {
     /// Display name, exactly as h-dashboard builds it: first + last name.
     pub fn full_name(&self) -> String {
         format!("{} {}", self.f_name, self.l_name)
+    }
+}
+
+/// Authorization for the personnel section, backed by Spatie permissions.
+///
+/// h-dashboard gates reading the personnel list on
+/// `role_or_permission:kargozini|manage_personnel` and writing
+/// (create/edit/delete) on `manage_personnel` — the gate is read-only, so
+/// writes are checked separately inside the component (issue #805).
+/// These abilities check the same grants in Rust. Fail-closed, like
+/// `UserPolicy`: no permission, no access. There is deliberately no
+/// organizational scope yet — `units` and `user_units` do not exist, so
+/// every holder of `kargozini|manage_personnel` sees every person until
+/// the units module adds the scope (see the personnel plan).
+pub struct PersonPolicy;
+
+#[policy]
+impl PersonPolicy {
+    /// Read personnel (list / show): `kargozini` or `manage_personnel`.
+    pub async fn view_personnel(user: &User) -> laravel::Result<bool> {
+        Ok(authorization::has_permission(user, "kargozini").await?
+            || authorization::has_permission(user, "manage_personnel").await?)
+    }
+
+    /// Write personnel (create / edit / delete): `manage_personnel` only.
+    pub async fn manage_personnel(user: &User) -> laravel::Result<bool> {
+        authorization::has_permission(user, "manage_personnel").await
     }
 }
 
