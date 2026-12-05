@@ -4,14 +4,20 @@ use laravel::model::create;
 use crate::models::{Person, User};
 
 mod permissions;
+mod personnel;
 
 pub use permissions::{PERMISSIONS, ROLES, permissions};
+pub use personnel::{ESTEKHDAMS, RADIFS, SEMATS, TAHSILS, personnel};
 
 #[seeder(default, without_events)]
 pub async fn database() -> laravel::Result<()> {
     // Roles/permissions first, like PHP's DatabaseSeeder: the test user
     // itself gets no role (fail-closed); roles are assigned by an admin.
     permissions().await?;
+
+    // Reference data first, like PHP's DatabaseSeeder: the personnel
+    // reference tables seed before any person row is created.
+    personnel().await?;
 
     // A user cannot exist without its person row (`users.n_code` is a
     // foreign key to `persons.n_code`), so seed the person first.
