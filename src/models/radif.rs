@@ -1,4 +1,4 @@
-use laravel::model::model;
+use laravel::model::{Faker, IntoCreate, create, factory, model};
 use laravel::time::Timestamp;
 
 /// Organizational row (ردیف سازمانی), a reference value for `persons.r_id`.
@@ -11,4 +11,15 @@ pub struct Radif {
     pub name: String,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
+}
+
+/// The factory only exists so `PersonFactory` can give each test person
+/// its own organizational row; real rows come from the personnel seeder.
+#[factory(Radif)]
+pub struct RadifFactory;
+
+impl RadifFactory {
+    fn definition(fake: &mut Faker) -> impl IntoCreate<Radif> {
+        create!(Radif { name: fake.word() })
+    }
 }
