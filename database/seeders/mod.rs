@@ -7,7 +7,7 @@ mod permissions;
 mod personnel;
 
 pub use permissions::{PERMISSIONS, ROLES, permissions};
-pub use personnel::{ESTEKHDAMS, RADIFS, SEMATS, TAHSILS, personnel};
+pub use personnel::{ESTEKHDAMS, RADIFS, SAMPLE_PERSONS, SEMATS, SamplePerson, TAHSILS, personnel, sample_persons};
 
 #[seeder(default, without_events)]
 pub async fn database() -> laravel::Result<()> {

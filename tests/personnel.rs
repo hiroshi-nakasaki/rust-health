@@ -1,4 +1,5 @@
 use app::models::{Estekhdam, Person, PersonPolicy, Radif, Semat, Tahsil, User};
+use app::seeders;
 use app::support::national_code;
 use laravel::db::{self, col, values};
 use laravel::model::create;
@@ -1194,6 +1195,120 @@ async fn edit_page_shows_account_status_read_only(app: Application) -> laravel::
         .assert_inertia()
         .component("personnel/Edit")
         .satisfies("has_account", |has_account: bool| !has_account);
+
+    Ok(())
+}
+
+// Step 9 of 10: the sample-persons seeder — six people with valid
+// national codes and a spread of reference values, phones, dates and
+// statuses, runnable with `laravel db:seed --seeder=sample_persons`.
+#[laravel::test]
+async fn sample_persons_seeder_creates_six_people_with_valid_codes(_app: Application) -> laravel::Result<()> {
+    seeders::sample_persons().await?;
+
+    // Exactly the six sample people, no more — the test database is
+    // fresh, and the seeder is the only thing that wrote persons.
+    let people = Person::query().get().await?;
+    assert_eq!(people.len(), seeders::SAMPLE_PERSONS.len());
+
+    for sample in seeders::SAMPLE_PERSONS {
+        let code = national_code::with_check_digit(sample.code_prefix);
+        assert!(national_code::is_valid_national_code(&code), "{code}");
+
+        let person = Person::query()
+            .with((Person::tahsil, Person::estekhdam, Person::semat, Person::radif))
+            .filter(Person::n_code.eq(code))
+            .first()
+            .await?
+            .expect("the sample person was seeded");
+        assert_eq!(person.f_name, sample.f_name);
+        assert_eq!(person.l_name, sample.l_name);
+        assert_eq!(
+            person.tahsil.as_ref().map(|tahsil| tahsil.name.as_str()),
+            Some(sample.tahsil)
+        );
+        assert_eq!(
+            person.estekhdam.as_ref().map(|estekhdam| estekhdam.name.as_str()),
+            Some(sample.estekhdam)
+        );
+        assert_eq!(
+            person.semat.as_ref().map(|semat| semat.name.as_str()),
+            Some(sample.semat)
+        );
+        assert_eq!(
+            person.radif.as_ref().map(|radif| radif.name.as_str()),
+            Some(sample.radif)
+        );
+        assert_eq!(person.phone.as_deref(), sample.phone);
+        assert_eq!(person.birth_date, Some(sample.birth_date.parse::<Date>().unwrap()));
+        assert_eq!(person.hire_date, Some(sample.hire_date.parse::<Date>().unwrap()));
+        assert_eq!(person.status, sample.status);
+    }
+
+    // All three statuses are represented in the sample data.
+    let statuses: Vec<&str> = people.iter().map(|person| person.status.as_str()).collect();
+    assert!(statuses.contains(&"active"));
+    assert!(statuses.contains(&"inactive"));
+    assert!(statuses.contains(&"retired"));
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn sample_persons_seeder_is_idempotent(_app: Application) -> laravel::Result<()> {
+    seeders::sample_persons().await?;
+    seeders::sample_persons().await?;
+
+    // Re-running finds each person by `n_code` instead of creating a
+    // second row — still exactly six people.
+    let people = Person::query().get().await?;
+    assert_eq!(people.len(), seeders::SAMPLE_PERSONS.len());
+    for sample in seeders::SAMPLE_PERSONS {
+        let code = national_code::with_check_digit(sample.code_prefix);
+        let matches = Person::query().filter(Person::n_code.eq(code)).get().await?;
+        assert_eq!(matches.len(), 1);
+    }
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn sample_persons_appear_in_the_list(app: Application) -> laravel::Result<()> {
+    let user = list_user().await?;
+    seeders::sample_persons().await?;
+
+    // The seeded test user's person is the only other row; searching a
+    // sample last name narrows the list to that one person, with its
+    // reference names and no login account.
+    app.get(format!("/kargozini/persons?search={}", encode("احمدی")))
+        .acting_as(&user)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("personnel/Index")
+        .satisfies("persons.total", |total: u64| total == 1)
+        .first("persons.data", |row| {
+            row.equals("f_name", "سارا")
+                .equals("l_name", "احمدی")
+                .equals("tahsil_name", "لیسانس")
+                .equals("estekhdam_name", "رسمی")
+                .equals("semat_name", "کارشناس آی تی")
+                .equals("radif_name", "فناوری")
+                .etc()
+        })
+        .satisfies("persons.data", |rows: Vec<serde_json::Value>| {
+            // The sample person has no login account.
+            rows.iter()
+                .all(|row| row.get("has_account").and_then(serde_json::Value::as_bool) == Some(false))
+        });
+
+    // Searching the same national code in Persian digits finds her too.
+    app.get(format!("/kargozini/persons?search={}", encode("۱۲۳۴۵۶۷۸۹۱")))
+        .acting_as(&user)
+        .await
+        .assert_inertia()
+        .satisfies("persons.total", |total: u64| total == 1)
+        .first("persons.data", |row| row.equals("l_name", "احمدی").etc());
 
     Ok(())
 }
