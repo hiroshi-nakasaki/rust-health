@@ -1,15 +1,233 @@
-//! Personnel section handlers — stubs (step 4 of 10).
+//! Personnel section handlers.
 //!
-//! The routes and the `PersonPolicy` gate land in this step; the real
-//! handlers come in steps 5–7 (list, create/edit, delete). Until then
-//! each route answers with a placeholder so the route table and the
-//! permission middleware are exercised end to end.
+//! Step 5 of 10 fills in `index` — the personnel list with search,
+//! filters, allowlisted sorting and pagination. `create`/`store`/
+//! `edit`/`update` land in step 6 and `destroy` in step 7.
 
+use laravel::db::{self, Order, col};
+use laravel::inertia::{self, Page, props};
 use laravel::prelude::*;
+use serde::Serialize;
 
-/// The personnel list (step 5 fills this in).
-pub async fn index() -> &'static str {
-    "لیست پرسنل"
+use crate::models::Person;
+use crate::support::national_code;
+
+/// Query-string filters for the personnel list.
+///
+/// Every field has a fallback, so a bad or blank parameter (a stale
+/// bookmark, an empty search form) falls back cleanly instead of
+/// failing the page — `#[laravel::query]` leniency.
+#[laravel::query]
+#[derive(Serialize)]
+pub struct PersonFilters {
+    /// Free-text search: every word must match `n_code`, `f_name` or
+    /// `l_name` (LIKE). Persian/Arabic digits are normalized to ASCII
+    /// before matching, so a national-code search works either way.
+    #[validate(max_length(100))]
+    pub search: Option<String>,
+    /// Exact-match filters on the four reference tables.
+    pub filter_t_id: Option<i64>,
+    pub filter_e_id: Option<i64>,
+    pub filter_s_id: Option<i64>,
+    pub filter_r_id: Option<i64>,
+    /// Sort column — the h-dashboard allowlist (issue #914), minus
+    /// `unit_name`: there is no units module yet. Anything else falls
+    /// back to `id`.
+    #[validate(one_of(
+        "id",
+        "n_code",
+        "f_name",
+        "l_name",
+        "tahsil_name",
+        "estekhdam_name",
+        "semat_name",
+        "radif_name"
+    ))]
+    pub sort: Option<String>,
+    #[validate(one_of("asc", "desc"))]
+    pub direction: Option<String>,
+    /// Page size; only 10 / 20 / 50 are honored, anything else is 20.
+    pub per_page: Option<u64>,
+}
+
+/// One row of the personnel list, as the Inertia page receives it.
+/// `n_code` stays a string so leading zeros survive the round trip
+/// (h-dashboard issue #936).
+#[derive(Serialize)]
+pub struct PersonRow {
+    pub id: i64,
+    pub n_code: String,
+    pub f_name: String,
+    pub l_name: String,
+    pub tahsil_name: Option<String>,
+    pub estekhdam_name: Option<String>,
+    pub semat_name: Option<String>,
+    pub radif_name: Option<String>,
+}
+
+/// One option of a reference filter dropdown.
+#[derive(db::FromRow, Serialize)]
+pub struct ReferenceOption {
+    pub id: i64,
+    pub name: String,
+}
+
+/// The filters as the page receives them — resolved defaults included,
+/// so the form and the sort headers always reflect the effective state.
+#[derive(Serialize)]
+pub struct AppliedFilters {
+    pub search: Option<String>,
+    pub filter_t_id: Option<i64>,
+    pub filter_e_id: Option<i64>,
+    pub filter_s_id: Option<i64>,
+    pub filter_r_id: Option<i64>,
+    pub sort: String,
+    pub direction: String,
+    pub per_page: u64,
+}
+
+/// The personnel list (step 5 of 10).
+///
+/// Search, the four reference filters, allowlisted sorting and
+/// pagination all run in the database; the page gets one page of rows
+/// plus the reference values for the filter dropdowns. There is
+/// deliberately no organizational scope yet — `units` and `user_units`
+/// do not exist, so every holder of `kargozini|manage_personnel` sees
+/// every person until the units module adds the scope (see the
+/// personnel plan).
+pub async fn index(Query(filters): Query<PersonFilters>) -> laravel::Result<Page> {
+    let per_page = match filters.per_page {
+        Some(10) | Some(50) => filters.per_page.unwrap(),
+        _ => 20,
+    };
+    let sort = filters.sort.as_deref().unwrap_or("id");
+    let descending = filters.direction.as_deref() == Some("desc");
+
+    let normalized_search = filters.search.as_deref().map(national_code::normalize_national_code);
+    let words: Vec<&str> = normalized_search
+        .as_deref()
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect();
+
+    let mut query = Person::query()
+        .with((Person::tahsil, Person::estekhdam, Person::semat, Person::radif))
+        .filter(filters.filter_t_id.map(|id| Person::t_id.eq(id)))
+        .filter(filters.filter_e_id.map(|id| Person::e_id.eq(id)))
+        .filter(filters.filter_s_id.map(|id| Person::s_id.eq(id)))
+        .filter(filters.filter_r_id.map(|id| Person::r_id.eq(id)));
+
+    if !words.is_empty() {
+        query = query.filter(db::all(words.into_iter().map(|word| {
+            db::any([
+                Person::n_code.contains(word),
+                Person::f_name.contains(word),
+                Person::l_name.contains(word),
+            ])
+        })));
+    }
+
+    query = query.order_by(sort_order(sort, descending));
+    if sort != "id" {
+        // Deterministic pages: the sort column alone may tie.
+        query = query.order_by(Person::id.asc());
+    }
+
+    let persons = query
+        .paginate(per_page)
+        .await?
+        .appends(&filters)
+        .map(|person| PersonRow {
+            id: person.id,
+            n_code: person.n_code,
+            f_name: person.f_name,
+            l_name: person.l_name,
+            tahsil_name: person.tahsil.as_ref().map(|tahsil| tahsil.name.clone()),
+            estekhdam_name: person.estekhdam.as_ref().map(|estekhdam| estekhdam.name.clone()),
+            semat_name: person.semat.as_ref().map(|semat| semat.name.clone()),
+            radif_name: person.radif.as_ref().map(|radif| radif.name.clone()),
+        });
+
+    let tahsils = reference_options("tahsils").await?;
+    let estekhdams = reference_options("estekhdams").await?;
+    let semats = reference_options("semats").await?;
+    let radifs = reference_options("radifs").await?;
+
+    Ok(inertia::render(
+        "personnel/Index",
+        props! {
+            persons,
+            filters => AppliedFilters {
+                search: filters.search,
+                filter_t_id: filters.filter_t_id,
+                filter_e_id: filters.filter_e_id,
+                filter_s_id: filters.filter_s_id,
+                filter_r_id: filters.filter_r_id,
+                sort: sort.to_string(),
+                direction: if descending { "desc".to_string() } else { "asc".to_string() },
+                per_page,
+            },
+            tahsils,
+            estekhdams,
+            semats,
+            radifs,
+        },
+    ))
+}
+
+/// The ordering for a sort key. User input never reaches SQL here: the
+/// key comes from the allowlisted `sort` field and each branch builds a
+/// fixed expression.
+fn sort_order(sort: &str, descending: bool) -> Order {
+    match sort {
+        "n_code" => {
+            if descending {
+                Person::n_code.desc()
+            } else {
+                Person::n_code.asc()
+            }
+        }
+        "f_name" => {
+            if descending {
+                Person::f_name.desc()
+            } else {
+                Person::f_name.asc()
+            }
+        }
+        "l_name" => {
+            if descending {
+                Person::l_name.desc()
+            } else {
+                Person::l_name.asc()
+            }
+        }
+        "tahsil_name" => reference_name_order("tahsils", "t_id", descending),
+        "estekhdam_name" => reference_name_order("estekhdams", "e_id", descending),
+        "semat_name" => reference_name_order("semats", "s_id", descending),
+        "radif_name" => reference_name_order("radifs", "r_id", descending),
+        _ => {
+            if descending {
+                Person::id.desc()
+            } else {
+                Person::id.asc()
+            }
+        }
+    }
+}
+
+/// Order by a reference table's `name` for the persons whose foreign key
+/// points at it, via a correlated subquery — no join, so the model query
+/// still selects only `persons.*`.
+fn reference_name_order(table: &str, foreign_key: &str, descending: bool) -> Order {
+    let name = db::table(table)
+        .select([col("name")])
+        .filter(col(format!("{table}.id")).eq(col(format!("persons.{foreign_key}"))));
+    if descending { name.desc() } else { name.asc() }
+}
+
+/// The reference values for one filter dropdown, ordered by name.
+async fn reference_options(table: &str) -> laravel::Result<Vec<ReferenceOption>> {
+    db::table(table).order_by("name").get().await
 }
 
 /// The create-person form (step 6 fills this in).

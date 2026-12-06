@@ -1,4 +1,4 @@
-use app::models::{Person, PersonPolicy, User};
+use app::models::{Estekhdam, Person, PersonPolicy, Radif, Semat, Tahsil, User};
 use app::support::national_code;
 use laravel::db::{self, col, values};
 use laravel::model::create;
@@ -311,6 +311,329 @@ async fn unit_managers_reach_all_personnel_routes(app: Application) -> laravel::
         .with_cookies_from(&response)
         .await
         .assert_ok();
+
+    Ok(())
+}
+
+// Step 5 of 10: the personnel list — search, filters, sorting,
+// pagination, and the `personnel/Index` page.
+
+/// A signed-in user who can read the personnel list.
+async fn list_user() -> laravel::Result<User> {
+    let user = seed_user().await?;
+    grant(&user, "kargozini").await?;
+    Ok(user)
+}
+
+/// Percent-encode a query value: the test client's `http::Uri` needs
+/// ASCII, so Persian text goes in encoded.
+fn encode(value: &str) -> String {
+    let mut encoded = String::new();
+    for byte in value.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => encoded.push(*byte as char),
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
+}
+
+async fn create_person(
+    n_code: &str,
+    f_name: &str,
+    l_name: &str,
+    t_id: Option<i64>,
+    e_id: Option<i64>,
+    s_id: Option<i64>,
+    r_id: Option<i64>,
+) -> laravel::Result<Person> {
+    create!(Person {
+        n_code: n_code.to_string(),
+        f_name: f_name.to_string(),
+        l_name: l_name.to_string(),
+        t_id,
+        e_id,
+        s_id,
+        r_id,
+    })
+    .await
+}
+
+async fn create_reference_rows() -> laravel::Result<(Tahsil, Estekhdam, Semat, Radif)> {
+    let tahsil = create!(Tahsil {
+        name: "کارشناسی".to_string()
+    })
+    .await?;
+    let estekhdam = create!(Estekhdam {
+        name: "رسمی".to_string()
+    })
+    .await?;
+    let semat = create!(Semat {
+        name: "کارشناس".to_string()
+    })
+    .await?;
+    let radif = create!(Radif {
+        name: "ردیف یک".to_string()
+    })
+    .await?;
+    Ok((tahsil, estekhdam, semat, radif))
+}
+
+#[laravel::test]
+async fn personnel_list_shows_reference_names(app: Application) -> laravel::Result<()> {
+    let user = list_user().await?;
+    let (tahsil, estekhdam, semat, radif) = create_reference_rows().await?;
+    create_person(
+        &national_code::with_check_digit(123_456_789),
+        "سارا",
+        "احمدی",
+        Some(tahsil.id),
+        Some(estekhdam.id),
+        Some(semat.id),
+        Some(radif.id),
+    )
+    .await?;
+
+    app.get(format!("/kargozini/persons?search={}", encode("سارا")))
+        .acting_as(&user)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("personnel/Index")
+        .satisfies("persons.total", |total: u64| total == 1)
+        .first("persons.data", |row| {
+            row.equals("f_name", "سارا")
+                .equals("l_name", "احمدی")
+                .equals("tahsil_name", "کارشناسی")
+                .equals("estekhdam_name", "رسمی")
+                .equals("semat_name", "کارشناس")
+                .equals("radif_name", "ردیف یک")
+                .etc()
+        });
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn persian_digits_search_the_national_code(app: Application) -> laravel::Result<()> {
+    let user = list_user().await?;
+
+    // The seeded test user carries 0012345679; searching it in Persian
+    // digits must find the same person.
+    app.get(format!("/kargozini/persons?search={}", encode("۰۰۱۲۳۴۵۶۷۹")))
+        .acting_as(&user)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .satisfies("persons.total", |total: u64| total == 1)
+        .first("persons.data", |row| row.equals("n_code", "0012345679").etc());
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn search_words_combine_with_and(app: Application) -> laravel::Result<()> {
+    let user = list_user().await?;
+    create_person(
+        &national_code::with_check_digit(123_456_789),
+        "سارا",
+        "احمدی",
+        None,
+        None,
+        None,
+        None,
+    )
+    .await?;
+    create_person(
+        &national_code::with_check_digit(234_567_890),
+        "سارا",
+        "محمدی",
+        None,
+        None,
+        None,
+        None,
+    )
+    .await?;
+
+    let search = |query: &str| {
+        app.get(format!("/kargozini/persons?search={}", encode(query)))
+            .acting_as(&user)
+    };
+
+    search("سارا")
+        .await
+        .assert_inertia()
+        .satisfies("persons.total", |total: u64| total == 2);
+
+    // Both words must match the same row, in either order.
+    search("سارا احمدی")
+        .await
+        .assert_inertia()
+        .satisfies("persons.total", |total: u64| total == 1)
+        .first("persons.data", |row| row.equals("l_name", "احمدی").etc());
+
+    search("احمدی سارا")
+        .await
+        .assert_inertia()
+        .satisfies("persons.total", |total: u64| total == 1);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn reference_filters_narrow_the_list(app: Application) -> laravel::Result<()> {
+    let user = list_user().await?;
+    let (tahsil_a, estekhdam_a, semat_a, radif_a) = create_reference_rows().await?;
+    let code_a = national_code::with_check_digit(123_456_789);
+    create_person(
+        &code_a,
+        "سارا",
+        "احمدی",
+        Some(tahsil_a.id),
+        Some(estekhdam_a.id),
+        Some(semat_a.id),
+        Some(radif_a.id),
+    )
+    .await?;
+    // A second person with its own reference rows, so each filter can
+    // only match the first one.
+    create_person(
+        &national_code::with_check_digit(234_567_890),
+        "علی",
+        "محمدی",
+        None,
+        None,
+        None,
+        None,
+    )
+    .await?;
+
+    for (param, id) in [
+        ("filter_t_id", tahsil_a.id),
+        ("filter_e_id", estekhdam_a.id),
+        ("filter_s_id", semat_a.id),
+        ("filter_r_id", radif_a.id),
+    ] {
+        app.get(format!("/kargozini/persons?{param}={id}"))
+            .acting_as(&user)
+            .await
+            .assert_ok()
+            .assert_inertia()
+            .satisfies("persons.total", |total: u64| total == 1)
+            .first("persons.data", |row| row.equals("n_code", code_a.as_str()).etc());
+    }
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn sorting_uses_the_allowlist(app: Application) -> laravel::Result<()> {
+    let user = list_user().await?;
+    let tahsil_alef = create!(Tahsil {
+        name: "الف".to_string()
+    })
+    .await?;
+    let tahsil_beh = create!(Tahsil { name: "ب".to_string() }).await?;
+    let code_a = national_code::with_check_digit(123_456_789);
+    let code_b = national_code::with_check_digit(234_567_890);
+    create_person(&code_a, "مرتب", "اول", Some(tahsil_alef.id), None, None, None).await?;
+    create_person(&code_b, "مرتب", "دوم", Some(tahsil_beh.id), None, None, None).await?;
+
+    // The shared first name narrows the list to these two rows.
+    let list = |query: &str| {
+        app.get(format!("/kargozini/persons?search={}&{query}", encode("مرتب")))
+            .acting_as(&user)
+    };
+
+    list("sort=n_code&direction=desc")
+        .await
+        .assert_inertia()
+        .first("persons.data", |row| row.equals("n_code", code_b.as_str()).etc());
+
+    list("sort=n_code&direction=asc")
+        .await
+        .assert_inertia()
+        .first("persons.data", |row| row.equals("n_code", code_a.as_str()).etc());
+
+    list("sort=tahsil_name&direction=asc")
+        .await
+        .assert_inertia()
+        .first("persons.data", |row| row.equals("n_code", code_a.as_str()).etc());
+
+    list("sort=tahsil_name&direction=desc")
+        .await
+        .assert_inertia()
+        .first("persons.data", |row| row.equals("n_code", code_b.as_str()).etc());
+
+    // An unknown column falls back to `id` ascending — the first-created
+    // row comes first — and an unknown direction falls back to `asc`.
+    list("sort=bogus")
+        .await
+        .assert_inertia()
+        .first("persons.data", |row| row.equals("n_code", code_a.as_str()).etc())
+        .equals("filters.sort", "id");
+
+    list("sort=n_code&direction=bogus")
+        .await
+        .assert_inertia()
+        .first("persons.data", |row| row.equals("n_code", code_a.as_str()).etc())
+        .equals("filters.direction", "asc");
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn pagination_defaults_to_twenty_and_honors_per_page(app: Application) -> laravel::Result<()> {
+    let user = list_user().await?;
+    for _ in 0..25 {
+        Person::factory().create().await?;
+    }
+    // 25 factory persons + the seeded test user's person.
+    let list = |query: &str| app.get(format!("/kargozini/persons{query}")).acting_as(&user);
+
+    list("")
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .satisfies("persons.total", |total: u64| total == 26)
+        .has_count("persons.data", 20)
+        .satisfies("persons.last_page", |page: u64| page == 2)
+        .satisfies("persons.current_page", |page: u64| page == 1)
+        .equals("filters.per_page", 20)
+        .equals("filters.sort", "id")
+        .equals("filters.direction", "asc");
+
+    list("?per_page=10")
+        .await
+        .assert_inertia()
+        .has_count("persons.data", 10)
+        .satisfies("persons.last_page", |page: u64| page == 3);
+
+    list("?per_page=50")
+        .await
+        .assert_inertia()
+        .has_count("persons.data", 26)
+        .satisfies("persons.last_page", |page: u64| page == 1);
+
+    // Outside 10 / 20 / 50, or not a number at all, the page size falls
+    // back to 20 instead of failing the page.
+    list("?per_page=99")
+        .await
+        .assert_inertia()
+        .has_count("persons.data", 20)
+        .equals("filters.per_page", 20);
+
+    list("?per_page=abc")
+        .await
+        .assert_inertia()
+        .has_count("persons.data", 20)
+        .equals("filters.per_page", 20);
+
+    list("?page=2")
+        .await
+        .assert_inertia()
+        .has_count("persons.data", 6)
+        .satisfies("persons.current_page", |page: u64| page == 2);
 
     Ok(())
 }
