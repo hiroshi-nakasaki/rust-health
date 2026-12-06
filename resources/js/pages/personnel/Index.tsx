@@ -21,6 +21,9 @@ interface PersonRow {
     estekhdam_name: string | null;
     semat_name: string | null;
     radif_name: string | null;
+    // True only for an active login account; a soft-deleted account
+    // counts as no account (the handler checks deleted_at explicitly).
+    has_account: boolean;
 }
 
 interface ReferenceOption {
@@ -210,6 +213,12 @@ export default function Index({ persons, filters, tahsils, estekhdams, semats, r
                                             </Link>
                                         </th>
                                     ))}
+                                    {/* The account column is not
+                                        sortable — it is a derived flag,
+                                        not a column (see sortColumns). */}
+                                    <th scope="col" className="px-4 py-3 text-right font-medium whitespace-nowrap">
+                                        حساب کاربری
+                                    </th>
                                     <th scope="col" className="px-4 py-3 text-right font-medium whitespace-nowrap">
                                         عملیات
                                     </th>
@@ -231,6 +240,17 @@ export default function Index({ persons, filters, tahsils, estekhdams, semats, r
                                         <td className="px-4 py-3 whitespace-nowrap">{person.estekhdam_name ?? '—'}</td>
                                         <td className="px-4 py-3 whitespace-nowrap">{person.semat_name ?? '—'}</td>
                                         <td className="px-4 py-3 whitespace-nowrap">{person.radif_name ?? '—'}</td>
+                                        <td className="px-4 py-3 whitespace-nowrap">
+                                            {person.has_account ? (
+                                                <span className="rounded-full bg-green-50 px-2.5 py-1 text-xs font-medium text-green-700">
+                                                    دارد
+                                                </span>
+                                            ) : (
+                                                <span className="rounded-full bg-zinc-100 px-2.5 py-1 text-xs font-medium text-zinc-500">
+                                                    ندارد
+                                                </span>
+                                            )}
+                                        </td>
                                         <td className="px-4 py-3 whitespace-nowrap">
                                             <div className="flex gap-2">
                                                 <Link

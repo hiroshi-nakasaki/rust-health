@@ -1112,3 +1112,88 @@ async fn pagination_defaults_to_twenty_and_honors_per_page(app: Application) -> 
 
     Ok(())
 }
+
+// Step 8 of 10: the account-link indicator in the list.
+#[laravel::test]
+async fn personnel_list_shows_whether_each_person_has_an_active_account(app: Application) -> laravel::Result<()> {
+    let user = list_user().await?;
+    // A shared distinctive first name narrows the search to these three.
+    let code_active = national_code::with_check_digit(123_456_789);
+    let code_soft_deleted = national_code::with_check_digit(234_567_890);
+    let code_none = national_code::with_check_digit(345_678_901);
+    create_person(&code_active, "پیوند", "فعال", None, None, None, None).await?;
+    create_person(&code_soft_deleted, "پیوند", "حذف‌شده", None, None, None, None).await?;
+    create_person(&code_none, "پیوند", "بدون‌حساب", None, None, None, None).await?;
+
+    create!(User::factory() {
+        n_code: code_active.clone(),
+        password: "password",
+    })
+    .await?;
+    let soft_deleted = create!(User::factory() {
+        n_code: code_soft_deleted.clone(),
+        password: "password",
+    })
+    .await?;
+    db::table("users")
+        .filter(col("id").eq(soft_deleted.id))
+        .update(values! { deleted_at: laravel::now() })
+        .await?;
+
+    app.get(format!("/kargozini/persons?search={}", encode("پیوند")))
+        .acting_as(&user)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .satisfies("persons.total", |total: u64| total == 3)
+        .satisfies("persons.data", |rows: Vec<serde_json::Value>| {
+            let flag = |code: &str| {
+                rows.iter()
+                    .find(|row| row.get("n_code").and_then(serde_json::Value::as_str) == Some(code))
+                    .and_then(|row| row.get("has_account"))
+                    .and_then(serde_json::Value::as_bool)
+            };
+            // Active account: yes. Soft-deleted account: no — the
+            // relation returns it, so only the explicit deleted_at
+            // check keeps it from showing as "has account". No
+            // account at all: no.
+            flag(code_active.as_str()) == Some(true)
+                && flag(code_soft_deleted.as_str()) == Some(false)
+                && flag(code_none.as_str()) == Some(false)
+        });
+
+    Ok(())
+}
+
+// Step 8 of 10: the account status on the edit page, read-only.
+#[laravel::test]
+async fn edit_page_shows_account_status_read_only(app: Application) -> laravel::Result<()> {
+    let user = write_user().await?;
+    let code_with = national_code::with_check_digit(123_456_789);
+    let person_with = create_person(&code_with, "سارا", "احمدی", None, None, None, None).await?;
+    create!(User::factory() {
+        n_code: code_with.clone(),
+        password: "password",
+    })
+    .await?;
+    let code_without = national_code::with_check_digit(234_567_890);
+    let person_without = create_person(&code_without, "علی", "محمدی", None, None, None, None).await?;
+
+    app.get(format!("/kargozini/persons/{}/edit", person_with.id))
+        .acting_as(&user)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("personnel/Edit")
+        .satisfies("has_account", |has_account: bool| has_account);
+
+    app.get(format!("/kargozini/persons/{}/edit", person_without.id))
+        .acting_as(&user)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("personnel/Edit")
+        .satisfies("has_account", |has_account: bool| !has_account);
+
+    Ok(())
+}

@@ -5,7 +5,9 @@
 //! `create`/`store`/`edit`/`update` — the create/edit form with
 //! validation mirroring `PersonRules::webRules` in h-dashboard. Step 7
 //! fills in `destroy` — hard delete with the `manage_personnel` gate
-//! and the FK-restrict guard for accounts.
+//! and the FK-restrict guard for accounts. Step 8 adds the account-link
+//! indicator — whether each person has an active login account — to the
+//! list and, read-only, to the edit form.
 
 use laravel::db::{self, Order, col};
 use laravel::inertia::{self, Page, props};
@@ -59,7 +61,11 @@ pub struct PersonFilters {
 
 /// One row of the personnel list, as the Inertia page receives it.
 /// `n_code` stays a string so leading zeros survive the round trip
-/// (h-dashboard issue #936).
+/// (h-dashboard issue #936). `has_account` is true only for an *active*
+/// account — a soft-deleted one (`deleted_at` set) does not count, and
+/// the `user` relation itself has no automatic soft-delete filtering
+/// (laravel-rust 0.1.4), so the check is explicit, like the login
+/// handler (`auth.rs`) and `destroy` below.
 #[derive(Serialize)]
 pub struct PersonRow {
     pub id: i64,
@@ -70,6 +76,7 @@ pub struct PersonRow {
     pub estekhdam_name: Option<String>,
     pub semat_name: Option<String>,
     pub radif_name: Option<String>,
+    pub has_account: bool,
 }
 
 /// One option of a reference filter dropdown.
@@ -118,7 +125,13 @@ pub async fn index(Query(filters): Query<PersonFilters>) -> laravel::Result<Page
         .collect();
 
     let mut query = Person::query()
-        .with((Person::tahsil, Person::estekhdam, Person::semat, Person::radif))
+        .with((
+            Person::tahsil,
+            Person::estekhdam,
+            Person::semat,
+            Person::radif,
+            Person::user,
+        ))
         .filter(filters.filter_t_id.map(|id| Person::t_id.eq(id)))
         .filter(filters.filter_e_id.map(|id| Person::e_id.eq(id)))
         .filter(filters.filter_s_id.map(|id| Person::s_id.eq(id)))
@@ -153,6 +166,10 @@ pub async fn index(Query(filters): Query<PersonFilters>) -> laravel::Result<Page
             estekhdam_name: person.estekhdam.as_ref().map(|estekhdam| estekhdam.name.clone()),
             semat_name: person.semat.as_ref().map(|semat| semat.name.clone()),
             radif_name: person.radif.as_ref().map(|radif| radif.name.clone()),
+            // Eager-loaded above, so one query serves the whole page —
+            // no N+1 — and the explicit `deleted_at` check keeps a
+            // soft-deleted account from showing as "has account".
+            has_account: person.user.as_ref().is_some_and(|user| user.deleted_at.is_none()),
         });
 
     let tahsils = reference_options("tahsils").await?;
@@ -386,9 +403,13 @@ pub async fn store(Valid(mut form): Valid<StorePerson>) -> laravel::Result<Redir
     Ok(Redirect::to("/kargozini/persons"))
 }
 
-/// The edit-person form (step 6 of 10).
+/// The edit-person form (step 6 of 10). Step 8 adds the account-link
+/// status as a read-only prop: creating accounts is not done from this
+/// page — user administration is a separate admin phase — so the form
+/// only shows whether an active account exists for this `n_code`.
 pub async fn edit(Params(id): Params<i64>) -> laravel::Result<Page> {
-    let person = Person::query().find_or_fail(id).await?;
+    let person = Person::query().with(Person::user).find_or_fail(id).await?;
+    let has_account = person.user.as_ref().is_some_and(|user| user.deleted_at.is_none());
     let tahsils = reference_options("tahsils").await?;
     let estekhdams = reference_options("estekhdams").await?;
     let semats = reference_options("semats").await?;
@@ -398,6 +419,7 @@ pub async fn edit(Params(id): Params<i64>) -> laravel::Result<Page> {
         "personnel/Edit",
         props! {
             person => PersonFormData::from(&person),
+            has_account,
             tahsils,
             estekhdams,
             semats,
