@@ -3,8 +3,9 @@
 //! Step 5 of 10 fills in `index` — the personnel list with search,
 //! filters, allowlisted sorting and pagination. Step 6 fills in
 //! `create`/`store`/`edit`/`update` — the create/edit form with
-//! validation mirroring `PersonRules::webRules` in h-dashboard — and
-//! `destroy` lands in step 7.
+//! validation mirroring `PersonRules::webRules` in h-dashboard. Step 7
+//! fills in `destroy` — hard delete with the `manage_personnel` gate
+//! and the FK-restrict guard for accounts.
 
 use laravel::db::{self, Order, col};
 use laravel::inertia::{self, Page, props};
@@ -15,7 +16,7 @@ use laravel::validation::invalid;
 use serde::Serialize;
 
 use crate::http::handlers::auth::NationalCode;
-use crate::models::{Estekhdam, Person, Radif, Semat, Tahsil};
+use crate::models::{Estekhdam, Person, Radif, Semat, Tahsil, User};
 use crate::support::national_code;
 
 /// Query-string filters for the personnel list.
@@ -416,7 +417,55 @@ pub async fn update(Params(id): Params<i64>, Valid(form): Valid<UpdatePerson>) -
     Ok(Redirect::to("/kargozini/persons"))
 }
 
-/// Delete a person (step 7 fills this in).
-pub async fn destroy(Params(id): Params<i64>) -> String {
-    format!("حذف شخص {id}")
+/// Delete a person (step 7 of 10). Hard delete — `persons` has no soft
+/// delete in either app — by numeric `id`, never by `n_code`
+/// (h-dashboard issue #936). The route already gates on
+/// `manage_personnel` (like `store`/`update`); a `kargozini`-only user
+/// never reaches here.
+pub async fn destroy(Params(id): Params<i64>) -> laravel::Result<Redirect> {
+    let person = Person::query().find_or_fail(id).await?;
+
+    // A person with an active login account cannot be deleted: FK
+    // `users.n_code` is `restrict` (h-dashboard issue #959). The check
+    // must be explicit about `deleted_at IS NULL` — laravel-rust 0.1.4
+    // has no automatic soft-delete filtering, so a soft-deleted account
+    // must not block the delete (the login handler already checks the
+    // same way, `auth.rs`).
+    let has_active_account = User::query()
+        .filter(User::n_code.eq(person.n_code.clone()))
+        .filter(User::deleted_at.is_null())
+        .first()
+        .await?
+        .is_some();
+    if has_active_account {
+        inertia::flash("error", "امکان حذف وجود ندارد زیرا این شخص حساب کاربری دارد.")?;
+        return Ok(Redirect::to("/kargozini/persons"));
+    }
+
+    // A soft-deleted account is already gone from the app's point of
+    // view (login rejects it), but its row still references the person,
+    // so the FK would block the delete anyway. Remove those rows first
+    // — the audit trail survives (`activity_logs.user_id` is ON DELETE
+    // SET NULL) — so a soft-deleted account never blocks the delete.
+    User::query()
+        .filter(User::n_code.eq(person.n_code.clone()))
+        .filter(User::deleted_at.is_not_null())
+        .delete()
+        .await?;
+
+    // The FK is the backstop for the race between the check above and
+    // the delete (and for any other table referencing the person): a
+    // violation surfaces as a friendly error, not a 500, mirroring
+    // h-dashboard's catch-all in `Person::delete()`.
+    let name = person.full_name();
+    if let Err(error) = person.delete().await {
+        if db::is_foreign_key_violation(&error) {
+            inertia::flash("error", "امکان حذف وجود ندارد زیرا در جدول دیگری استفاده شده است.")?;
+            return Ok(Redirect::to("/kargozini/persons"));
+        }
+        return Err(error);
+    }
+
+    inertia::flash("status", format!("{name} حذف شد."))?;
+    Ok(Redirect::to("/kargozini/persons"))
 }

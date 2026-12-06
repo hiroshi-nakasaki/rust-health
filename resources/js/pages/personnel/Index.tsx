@@ -8,8 +8,7 @@ import { Form, Head, Link, usePage } from '@inertiajs/react';
 // pagination. Differences from PHP, all deliberate: no unit column or
 // unit filter (the units module is separate and comes later), no
 // organizational scope yet (every holder of kargozini|manage_personnel
-// sees every person until the units module adds it), and the delete
-// button stays disabled until step 7 wires the destroy handler.
+// sees every person until the units module adds it).
 //
 // `n_code` always travels as a string so leading zeros survive
 // (h-dashboard issue #936); edit/delete work on the numeric `id`.
@@ -79,7 +78,7 @@ const sortColumns: { key: string; label: string }[] = [
 ];
 
 export default function Index({ persons, filters, tahsils, estekhdams, semats, radifs }: Props) {
-    const { flash } = usePage<{ flash?: { status?: string } }>().props;
+    const { flash } = usePage<{ flash?: { status?: string; error?: string } }>().props;
 
     // A sort header keeps the active search and filters and flips the
     // direction when the same column is clicked again.
@@ -104,9 +103,12 @@ export default function Index({ persons, filters, tahsils, estekhdams, semats, r
             <Head title="لیست پرسنل" />
 
             <div className="mx-auto max-w-6xl px-4 py-8 sm:px-6">
-                {/* One-time message flashed by the create/update handlers. */}
+                {/* One-time messages flashed by the create/update/delete handlers. */}
                 {flash?.status && (
                     <p className="mb-4 rounded-xl bg-green-50 px-4 py-3 text-sm text-green-700">{flash.status}</p>
+                )}
+                {flash?.error && (
+                    <p className="mb-4 rounded-xl bg-red-50 px-4 py-3 text-sm text-red-700">{flash.error}</p>
                 )}
 
                 <div className="mb-6 flex flex-wrap items-center justify-between gap-4">
@@ -237,15 +239,24 @@ export default function Index({ persons, filters, tahsils, estekhdams, semats, r
                                                 >
                                                     ویرایش
                                                 </Link>
-                                                {/* Delete lands in step 7, with the destroy handler. */}
-                                                <button
-                                                    type="button"
-                                                    disabled
-                                                    title="حذف در مرحله بعد اضافه می‌شود"
-                                                    className="cursor-not-allowed rounded-lg border border-zinc-200 px-3 py-1.5 text-xs font-medium text-zinc-400"
+                                                {/* Delete asks first: returning false from
+                                                    `onBefore` cancels the request. */}
+                                                <Form
+                                                    action={`/kargozini/persons/${person.id}`}
+                                                    method="delete"
+                                                    onBefore={() =>
+                                                        window.confirm(
+                                                            `آیا از حذف ${person.f_name} ${person.l_name} (${person.n_code}) مطمئن هستید؟`,
+                                                        )
+                                                    }
                                                 >
-                                                    حذف
-                                                </button>
+                                                    <button
+                                                        type="submit"
+                                                        className="rounded-lg border border-red-300 px-3 py-1.5 text-xs font-medium text-red-600 transition hover:border-red-500 hover:text-red-700"
+                                                    >
+                                                        حذف
+                                                    </button>
+                                                </Form>
                                             </div>
                                         </td>
                                     </tr>

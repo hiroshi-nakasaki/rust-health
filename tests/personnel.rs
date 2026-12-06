@@ -646,6 +646,150 @@ async fn update_rejects_invalid_values(app: Application) -> laravel::Result<()> 
     Ok(())
 }
 
+// Step 7 of 10: delete personnel — the `destroy` handler (hard
+// delete), the delete button on the list, and the FK-restrict guard
+// for accounts.
+
+#[laravel::test]
+async fn destroy_deletes_a_person_without_an_account(app: Application) -> laravel::Result<()> {
+    write_user().await?;
+    let (tahsil, estekhdam, semat, radif) = create_reference_rows().await?;
+    let code = national_code::with_check_digit(123_456_789);
+    let person = create_person(
+        &code,
+        "سارا",
+        "احمدی",
+        Some(tahsil.id),
+        Some(estekhdam.id),
+        Some(semat.id),
+        Some(radif.id),
+    )
+    .await?;
+
+    let login_response = login(&app).await?;
+    login_response.assert_redirect_to("/");
+
+    // The redirect lands back on the list, carrying the success flash.
+    app.delete(format!("/kargozini/persons/{}", person.id))
+        .with_cookies_from(&login_response)
+        .follow_redirects()
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("personnel/Index")
+        .flash("status", "سارا احمدی حذف شد.");
+
+    let gone = Person::query().filter(Person::id.eq(person.id)).first().await?;
+    assert!(gone.is_none());
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn destroy_refuses_a_person_with_an_active_account(app: Application) -> laravel::Result<()> {
+    write_user().await?;
+    let (tahsil, estekhdam, semat, radif) = create_reference_rows().await?;
+    let code = national_code::with_check_digit(123_456_789);
+    let person = create_person(
+        &code,
+        "سارا",
+        "احمدی",
+        Some(tahsil.id),
+        Some(estekhdam.id),
+        Some(semat.id),
+        Some(radif.id),
+    )
+    .await?;
+    create!(User::factory() {
+        n_code: person.n_code.clone(),
+        password: "password",
+    })
+    .await?;
+
+    let login_response = login(&app).await?;
+    login_response.assert_redirect_to("/");
+
+    // The FK `restrict` on `users.n_code` blocks the delete; the page
+    // shows a friendly error instead of a 500, and the row stays.
+    app.delete(format!("/kargozini/persons/{}", person.id))
+        .with_cookies_from(&login_response)
+        .follow_redirects()
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("personnel/Index")
+        .flash("error", "امکان حذف وجود ندارد زیرا این شخص حساب کاربری دارد.");
+
+    let still_there = Person::query().filter(Person::id.eq(person.id)).first().await?;
+    assert!(still_there.is_some());
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn destroy_allows_deleting_a_person_whose_account_is_soft_deleted(app: Application) -> laravel::Result<()> {
+    write_user().await?;
+    let (tahsil, estekhdam, semat, radif) = create_reference_rows().await?;
+    let code = national_code::with_check_digit(123_456_789);
+    let person = create_person(
+        &code,
+        "سارا",
+        "احمدی",
+        Some(tahsil.id),
+        Some(estekhdam.id),
+        Some(semat.id),
+        Some(radif.id),
+    )
+    .await?;
+    let user = create!(User::factory() {
+        n_code: person.n_code.clone(),
+        password: "password",
+    })
+    .await?;
+
+    // A soft-deleted account must not block the delete: `deleted_at`
+    // is only a column in laravel-rust 0.1.4, so the handler checks
+    // `deleted_at IS NULL` explicitly.
+    db::table("users")
+        .filter(col("id").eq(user.id))
+        .update(values! { deleted_at: laravel::now() })
+        .await?;
+
+    let login_response = login(&app).await?;
+    login_response.assert_redirect_to("/");
+
+    app.delete(format!("/kargozini/persons/{}", person.id))
+        .with_cookies_from(&login_response)
+        .follow_redirects()
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("personnel/Index")
+        .flash("status", "سارا احمدی حذف شد.");
+
+    let gone = Person::query().filter(Person::id.eq(person.id)).first().await?;
+    assert!(gone.is_none());
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn destroy_forbidden_for_kargozini_only_users(app: Application) -> laravel::Result<()> {
+    let user = list_user().await?;
+    let person = Person::factory().create().await?;
+
+    app.delete(format!("/kargozini/persons/{}", person.id))
+        .acting_as(&user)
+        .await
+        .assert_forbidden();
+
+    // The row is untouched.
+    let still_there = Person::query().filter(Person::id.eq(person.id)).first().await?;
+    assert!(still_there.is_some());
+
+    Ok(())
+}
+
 // Step 5 of 10: the personnel list — search, filters, sorting,
 // pagination, and the `personnel/Index` page.
 
