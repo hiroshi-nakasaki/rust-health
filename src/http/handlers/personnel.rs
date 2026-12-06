@@ -1,15 +1,21 @@
 //! Personnel section handlers.
 //!
 //! Step 5 of 10 fills in `index` — the personnel list with search,
-//! filters, allowlisted sorting and pagination. `create`/`store`/
-//! `edit`/`update` land in step 6 and `destroy` in step 7.
+//! filters, allowlisted sorting and pagination. Step 6 fills in
+//! `create`/`store`/`edit`/`update` — the create/edit form with
+//! validation mirroring `PersonRules::webRules` in h-dashboard — and
+//! `destroy` lands in step 7.
 
 use laravel::db::{self, Order, col};
 use laravel::inertia::{self, Page, props};
+use laravel::model::{create, update};
 use laravel::prelude::*;
+use laravel::time::civil::Date;
+use laravel::validation::invalid;
 use serde::Serialize;
 
-use crate::models::Person;
+use crate::http::handlers::auth::NationalCode;
+use crate::models::{Estekhdam, Person, Radif, Semat, Tahsil};
 use crate::support::national_code;
 
 /// Query-string filters for the personnel list.
@@ -230,24 +236,184 @@ async fn reference_options(table: &str) -> laravel::Result<Vec<ReferenceOption>>
     db::table(table).order_by("name").get().await
 }
 
-/// The create-person form (step 6 fills this in).
-pub async fn create() -> &'static str {
-    "ایجاد شخص جدید"
+/// The create-person form (step 6 of 10).
+///
+/// Validation mirrors `PersonRules::webRules` in h-dashboard (see the
+/// personnel plan): `n_code` exactly 10 characters and unique, `f_name`
+/// / `l_name` required, the four reference IDs required and existing,
+/// `phone` at most 20 characters, `birth_date` / `hire_date` valid
+/// dates, `status` one of `active | inactive | retired`. Two deliberate
+/// deviations from PHP, both recorded in the plan: the check digit of
+/// the national code IS validated (`NationalCode`), so a person is
+/// never registered with a code whose owner could never log in; and
+/// `birth_date` / `hire_date` / `status` are in the form, where
+/// h-dashboard leaves the dates out of its form.
+#[laravel::input(fills = Person)]
+#[validate(authenticated)]
+pub struct StorePerson {
+    #[validate(required, min_length(10), max_length(10), NationalCode)]
+    pub n_code: String,
+    #[validate(required, max_length(255))]
+    pub f_name: String,
+    #[validate(required, max_length(255))]
+    pub l_name: String,
+    #[validate(required, exists(Tahsil::id))]
+    pub t_id: i64,
+    #[validate(required, exists(Estekhdam::id))]
+    pub e_id: i64,
+    #[validate(required, exists(Semat::id))]
+    pub s_id: i64,
+    #[validate(required, exists(Radif::id))]
+    pub r_id: i64,
+    #[validate(max_length(20))]
+    pub phone: Option<String>,
+    #[validate(date)]
+    pub birth_date: Option<Date>,
+    #[validate(date)]
+    pub hire_date: Option<Date>,
+    #[validate(required, one_of("active", "inactive", "retired"))]
+    pub status: String,
 }
 
-/// Store a new person (step 6 fills this in).
-pub async fn store() -> &'static str {
-    "ایجاد شخص جدید"
+/// The edit-person form: the same rules as `StorePerson`, minus
+/// `n_code` — the national code is immutable, so a submitted value is
+/// ignored rather than written (h-dashboard issue #936: edit by numeric
+/// `id`, never by `n_code`).
+#[laravel::input(fills = Person)]
+#[validate(authenticated)]
+pub struct UpdatePerson {
+    #[validate(required, max_length(255))]
+    pub f_name: String,
+    #[validate(required, max_length(255))]
+    pub l_name: String,
+    #[validate(required, exists(Tahsil::id))]
+    pub t_id: i64,
+    #[validate(required, exists(Estekhdam::id))]
+    pub e_id: i64,
+    #[validate(required, exists(Semat::id))]
+    pub s_id: i64,
+    #[validate(required, exists(Radif::id))]
+    pub r_id: i64,
+    #[validate(max_length(20))]
+    pub phone: Option<String>,
+    #[validate(date)]
+    pub birth_date: Option<Date>,
+    #[validate(date)]
+    pub hire_date: Option<Date>,
+    #[validate(required, one_of("active", "inactive", "retired"))]
+    pub status: String,
 }
 
-/// The edit-person form (step 6 fills this in).
-pub async fn edit(Params(id): Params<i64>) -> String {
-    format!("ویرایش شخص {id}")
+/// One person as the edit form receives it. Dates travel as ISO
+/// strings (`YYYY-MM-DD`) for `<input type="date">`, and `n_code`
+/// stays a string so leading zeros survive.
+#[derive(Serialize)]
+pub struct PersonFormData {
+    pub id: i64,
+    pub n_code: String,
+    pub f_name: String,
+    pub l_name: String,
+    pub t_id: Option<i64>,
+    pub e_id: Option<i64>,
+    pub s_id: Option<i64>,
+    pub r_id: Option<i64>,
+    pub phone: Option<String>,
+    pub birth_date: Option<String>,
+    pub hire_date: Option<String>,
+    pub status: String,
 }
 
-/// Update a person (step 6 fills this in).
-pub async fn update(Params(id): Params<i64>) -> String {
-    format!("ویرایش شخص {id}")
+impl From<&Person> for PersonFormData {
+    fn from(person: &Person) -> Self {
+        Self {
+            id: person.id,
+            n_code: person.n_code.clone(),
+            f_name: person.f_name.clone(),
+            l_name: person.l_name.clone(),
+            t_id: person.t_id,
+            e_id: person.e_id,
+            s_id: person.s_id,
+            r_id: person.r_id,
+            phone: person.phone.clone(),
+            birth_date: person.birth_date.map(|date| date.to_string()),
+            hire_date: person.hire_date.map(|date| date.to_string()),
+            status: person.status.clone(),
+        }
+    }
+}
+
+/// The create-person form (step 6 of 10).
+pub async fn create() -> laravel::Result<Page> {
+    let tahsils = reference_options("tahsils").await?;
+    let estekhdams = reference_options("estekhdams").await?;
+    let semats = reference_options("semats").await?;
+    let radifs = reference_options("radifs").await?;
+
+    Ok(inertia::render(
+        "personnel/Create",
+        props! {
+            tahsils,
+            estekhdams,
+            semats,
+            radifs,
+        },
+    ))
+}
+
+/// Store a new person (step 6 of 10).
+pub async fn store(Valid(mut form): Valid<StorePerson>) -> laravel::Result<Redirect> {
+    // Normalize Persian/Arabic digits before the uniqueness check and
+    // the insert, so `۰۰۱۲۳۴۵۶۷۹` and `0012345679` are the same code.
+    // The `unique` rule cannot do this — it queries with the raw
+    // submitted value — so uniqueness is checked here, after
+    // normalization, and a duplicate is a validation error, not a 500
+    // from the database's unique index.
+    let n_code = national_code::normalize_national_code(&form.n_code);
+    if Person::query()
+        .filter(Person::n_code.eq(n_code.clone()))
+        .first()
+        .await?
+        .is_some()
+    {
+        invalid!(n_code => "این کد ملی قبلاً ثبت شده است.");
+    }
+    form.n_code = n_code;
+
+    create!(Person { ..form }).await?;
+
+    inertia::flash("status", "شخص جدید با موفقیت ایجاد شد.")?;
+    Ok(Redirect::to("/kargozini/persons"))
+}
+
+/// The edit-person form (step 6 of 10).
+pub async fn edit(Params(id): Params<i64>) -> laravel::Result<Page> {
+    let person = Person::query().find_or_fail(id).await?;
+    let tahsils = reference_options("tahsils").await?;
+    let estekhdams = reference_options("estekhdams").await?;
+    let semats = reference_options("semats").await?;
+    let radifs = reference_options("radifs").await?;
+
+    Ok(inertia::render(
+        "personnel/Edit",
+        props! {
+            person => PersonFormData::from(&person),
+            tahsils,
+            estekhdams,
+            semats,
+            radifs,
+        },
+    ))
+}
+
+/// Update a person (step 6 of 10). `n_code` is not part of
+/// `UpdatePerson`, so even a submitted value is ignored — the national
+/// code never changes on edit.
+pub async fn update(Params(id): Params<i64>, Valid(form): Valid<UpdatePerson>) -> laravel::Result<Redirect> {
+    let mut person = Person::query().find_or_fail(id).await?;
+    update!(person { ..form }).await?;
+
+    inertia::flash("status", "تغییرات شخص با موفقیت ذخیره شد.")?;
+    Ok(Redirect::to("/kargozini/persons"))
 }
 
 /// Delete a person (step 7 fills this in).

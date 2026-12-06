@@ -250,6 +250,14 @@ async fn kargozini_users_can_read_but_not_write(app: Application) -> laravel::Re
     let response = login(&app).await?;
     response.assert_redirect_to("/");
 
+    // The seeded test user's person — its id is not hardcoded, because
+    // transaction rollbacks do not reset the sequence.
+    let person = Person::query()
+        .filter(Person::n_code.eq("0012345679"))
+        .first()
+        .await?
+        .expect("the seeded test user has a person row");
+
     app.get("/kargozini/persons")
         .with_cookies_from(&response)
         .await
@@ -258,7 +266,7 @@ async fn kargozini_users_can_read_but_not_write(app: Application) -> laravel::Re
         .with_cookies_from(&response)
         .await
         .assert_ok();
-    app.get("/kargozini/persons/1/edit")
+    app.get(format!("/kargozini/persons/{}/edit", person.id))
         .with_cookies_from(&response)
         .await
         .assert_ok();
@@ -266,11 +274,11 @@ async fn kargozini_users_can_read_but_not_write(app: Application) -> laravel::Re
         .with_cookies_from(&response)
         .await
         .assert_forbidden();
-    app.put("/kargozini/persons/1")
+    app.put(format!("/kargozini/persons/{}", person.id))
         .with_cookies_from(&response)
         .await
         .assert_forbidden();
-    app.delete("/kargozini/persons/1")
+    app.delete(format!("/kargozini/persons/{}", person.id))
         .with_cookies_from(&response)
         .await
         .assert_forbidden();
@@ -285,8 +293,21 @@ async fn unit_managers_reach_all_personnel_routes(app: Application) -> laravel::
     let response = login(&app).await?;
     response.assert_redirect_to("/");
 
-    // The handlers are stubs in this step, so reaching them is a 200
-    // with the placeholder body — the real pages land in steps 5–7.
+    // The handlers are real now (steps 5–6), so the write routes
+    // redirect to the list on a valid form instead of returning the
+    // old stub bodies.
+    let (tahsil, estekhdam, semat, radif) = create_reference_rows().await?;
+    let person = create_person(
+        &national_code::with_check_digit(123_456_789),
+        "سارا",
+        "احمدی",
+        Some(tahsil.id),
+        Some(estekhdam.id),
+        Some(semat.id),
+        Some(radif.id),
+    )
+    .await?;
+
     app.get("/kargozini/persons")
         .with_cookies_from(&response)
         .await
@@ -294,23 +315,333 @@ async fn unit_managers_reach_all_personnel_routes(app: Application) -> laravel::
     app.get("/kargozini/persons/create")
         .with_cookies_from(&response)
         .await
-        .assert_ok();
-    app.get("/kargozini/persons/1/edit")
+        .assert_ok()
+        .assert_inertia()
+        .component("personnel/Create");
+    app.get(format!("/kargozini/persons/{}/edit", person.id))
         .with_cookies_from(&response)
         .await
-        .assert_ok();
+        .assert_ok()
+        .assert_inertia()
+        .component("personnel/Edit");
     app.post("/kargozini/persons")
         .with_cookies_from(&response)
+        .form(person_form(
+            &national_code::with_check_digit(234_567_890),
+            tahsil.id,
+            estekhdam.id,
+            semat.id,
+            radif.id,
+        ))
         .await
-        .assert_ok();
-    app.put("/kargozini/persons/1")
+        .assert_redirect_to("/kargozini/persons");
+    app.put(format!("/kargozini/persons/{}", person.id))
         .with_cookies_from(&response)
+        .form(person_form(&person.n_code, tahsil.id, estekhdam.id, semat.id, radif.id))
         .await
-        .assert_ok();
-    app.delete("/kargozini/persons/1")
-        .with_cookies_from(&response)
+        .assert_redirect_to("/kargozini/persons");
+
+    Ok(())
+}
+
+// Step 6 of 10: validation + create/edit form — rules equivalent to
+// `PersonRules::webRules` in h-dashboard, handlers `store`/`update`,
+// and the `personnel/Create` + `personnel/Edit` pages.
+
+/// A signed-in user who can write personnel (`manage_personnel`).
+async fn write_user() -> laravel::Result<User> {
+    let user = seed_user().await?;
+    grant(&user, "manage_personnel").await?;
+    Ok(user)
+}
+
+/// A valid create/edit form body for the given national code and
+/// reference rows. Field values are owned strings so numeric IDs can
+/// be passed through the form helper.
+fn person_form(n_code: &str, tahsil_id: i64, estekhdam_id: i64, semat_id: i64, radif_id: i64) -> Vec<(String, String)> {
+    vec![
+        ("n_code".to_string(), n_code.to_string()),
+        ("f_name".to_string(), "سارا".to_string()),
+        ("l_name".to_string(), "احمدی".to_string()),
+        ("t_id".to_string(), tahsil_id.to_string()),
+        ("e_id".to_string(), estekhdam_id.to_string()),
+        ("s_id".to_string(), semat_id.to_string()),
+        ("r_id".to_string(), radif_id.to_string()),
+        ("phone".to_string(), "09123456789".to_string()),
+        ("birth_date".to_string(), "1990-05-17".to_string()),
+        ("hire_date".to_string(), "2020-01-15".to_string()),
+        ("status".to_string(), "active".to_string()),
+    ]
+}
+
+/// Replace one field of a form body, for the invalid-input cases.
+fn set_field(form: &mut [(String, String)], field: &str, value: &str) {
+    form.iter_mut()
+        .find(|(key, _)| key == field)
+        .expect("the form has the field")
+        .1 = value.to_string();
+}
+
+#[laravel::test]
+async fn create_page_renders_the_form(app: Application) -> laravel::Result<()> {
+    let user = write_user().await?;
+    create_reference_rows().await?;
+
+    // The factory also creates a reference row for the seeded test
+    // user's person, so the list is not in a fixed order — check the
+    // created name is among the options instead of assuming it is first.
+    app.get("/kargozini/persons/create")
+        .acting_as(&user)
         .await
-        .assert_ok();
+        .assert_ok()
+        .assert_inertia()
+        .component("personnel/Create")
+        .has("tahsils")
+        .has("estekhdams")
+        .has("semats")
+        .has("radifs")
+        .satisfies("tahsils", |tahsils: Vec<serde_json::Value>| {
+            tahsils
+                .iter()
+                .any(|row| row.get("name").and_then(serde_json::Value::as_str) == Some("کارشناسی"))
+        });
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn edit_page_renders_the_form_with_the_person(app: Application) -> laravel::Result<()> {
+    let user = write_user().await?;
+    let (tahsil, estekhdam, semat, radif) = create_reference_rows().await?;
+    let code = national_code::with_check_digit(123_456_789);
+    let person = create_person(
+        &code,
+        "سارا",
+        "احمدی",
+        Some(tahsil.id),
+        Some(estekhdam.id),
+        Some(semat.id),
+        Some(radif.id),
+    )
+    .await?;
+
+    app.get(format!("/kargozini/persons/{}/edit", person.id))
+        .acting_as(&user)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("personnel/Edit")
+        .equals("person.n_code", code.as_str())
+        .equals("person.f_name", "سارا")
+        .has("tahsils");
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn store_creates_a_person_and_redirects_to_the_list(app: Application) -> laravel::Result<()> {
+    let user = write_user().await?;
+    let (tahsil, estekhdam, semat, radif) = create_reference_rows().await?;
+    let code = national_code::with_check_digit(123_456_789);
+
+    app.post("/kargozini/persons")
+        .acting_as(&user)
+        .form(person_form(&code, tahsil.id, estekhdam.id, semat.id, radif.id))
+        .await
+        .assert_redirect_to("/kargozini/persons");
+
+    let person = Person::query()
+        .filter(Person::n_code.eq(code))
+        .first()
+        .await?
+        .expect("the person was stored");
+    assert_eq!(person.f_name, "سارا");
+    assert_eq!(person.l_name, "احمدی");
+    assert_eq!(person.t_id, Some(tahsil.id));
+    assert_eq!(person.e_id, Some(estekhdam.id));
+    assert_eq!(person.s_id, Some(semat.id));
+    assert_eq!(person.r_id, Some(radif.id));
+    assert_eq!(person.phone.as_deref(), Some("09123456789"));
+    assert_eq!(person.birth_date, Some("1990-05-17".parse::<Date>().unwrap()));
+    assert_eq!(person.hire_date, Some("2020-01-15".parse::<Date>().unwrap()));
+    assert_eq!(person.status, "active");
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn store_rejects_an_invalid_national_code(app: Application) -> laravel::Result<()> {
+    let user = write_user().await?;
+    let (tahsil, estekhdam, semat, radif) = create_reference_rows().await?;
+    let code = national_code::with_check_digit(123_456_789);
+    create_person(
+        &code,
+        "سارا",
+        "احمدی",
+        Some(tahsil.id),
+        Some(estekhdam.id),
+        Some(semat.id),
+        Some(radif.id),
+    )
+    .await?;
+
+    // Too short, and a wrong check digit — both fail the national-code
+    // rule (exactly 10 digits, valid check digit).
+    for bad_code in ["123", "0012345678"] {
+        app.post("/kargozini/persons")
+            .acting_as(&user)
+            .from("/kargozini/persons/create")
+            .form(person_form(bad_code, tahsil.id, estekhdam.id, semat.id, radif.id))
+            .await
+            .assert_redirect_back_with_errors(&["n_code"]);
+    }
+
+    // A code that is already registered — including the same digits
+    // typed in Persian, which normalize to the same ASCII code.
+    for duplicate in [code.as_str(), "۱۲۳۴۵۶۷۸۹۱"] {
+        app.post("/kargozini/persons")
+            .acting_as(&user)
+            .from("/kargozini/persons/create")
+            .form(person_form(duplicate, tahsil.id, estekhdam.id, semat.id, radif.id))
+            .await
+            .assert_redirect_back_with_errors(&["n_code"]);
+    }
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn store_rejects_missing_fields_bad_references_and_bad_values(app: Application) -> laravel::Result<()> {
+    let user = write_user().await?;
+    let (tahsil, estekhdam, semat, radif) = create_reference_rows().await?;
+    let code = national_code::with_check_digit(123_456_789);
+
+    // A missing required name.
+    let mut form = person_form(&code, tahsil.id, estekhdam.id, semat.id, radif.id);
+    form.retain(|(key, _)| key != "f_name");
+    app.post("/kargozini/persons")
+        .acting_as(&user)
+        .from("/kargozini/persons/create")
+        .form(form)
+        .await
+        .assert_redirect_back_with_errors(&["f_name"]);
+
+    // A reference ID that does not exist.
+    let mut form = person_form(&code, tahsil.id, estekhdam.id, semat.id, radif.id);
+    set_field(&mut form, "t_id", "999999");
+    app.post("/kargozini/persons")
+        .acting_as(&user)
+        .from("/kargozini/persons/create")
+        .form(form)
+        .await
+        .assert_redirect_back_with_errors(&["t_id"]);
+
+    // A status outside active | inactive | retired.
+    let mut form = person_form(&code, tahsil.id, estekhdam.id, semat.id, radif.id);
+    set_field(&mut form, "status", "bogus");
+    app.post("/kargozini/persons")
+        .acting_as(&user)
+        .from("/kargozini/persons/create")
+        .form(form)
+        .await
+        .assert_redirect_back_with_errors(&["status"]);
+
+    // A phone number longer than 20 characters.
+    let mut form = person_form(&code, tahsil.id, estekhdam.id, semat.id, radif.id);
+    set_field(&mut form, "phone", "091234567890123456789");
+    app.post("/kargozini/persons")
+        .acting_as(&user)
+        .from("/kargozini/persons/create")
+        .form(form)
+        .await
+        .assert_redirect_back_with_errors(&["phone"]);
+
+    // Not a calendar date.
+    let mut form = person_form(&code, tahsil.id, estekhdam.id, semat.id, radif.id);
+    set_field(&mut form, "birth_date", "not-a-date");
+    app.post("/kargozini/persons")
+        .acting_as(&user)
+        .from("/kargozini/persons/create")
+        .form(form)
+        .await
+        .assert_redirect_back_with_errors(&["birth_date"]);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn update_changes_fields_but_never_the_national_code(app: Application) -> laravel::Result<()> {
+    let user = write_user().await?;
+    let (tahsil, estekhdam, semat, radif) = create_reference_rows().await?;
+    let code = national_code::with_check_digit(123_456_789);
+    let person = create_person(
+        &code,
+        "سارا",
+        "احمدی",
+        Some(tahsil.id),
+        Some(estekhdam.id),
+        Some(semat.id),
+        Some(radif.id),
+    )
+    .await?;
+
+    // A different, valid national code is submitted — it must be
+    // ignored: the code never changes on edit.
+    let other_code = national_code::with_check_digit(234_567_890);
+    let mut form = person_form(&other_code, tahsil.id, estekhdam.id, semat.id, radif.id);
+    set_field(&mut form, "f_name", "نگار");
+    set_field(&mut form, "phone", "09111111111");
+    set_field(&mut form, "status", "retired");
+
+    app.put(format!("/kargozini/persons/{}", person.id))
+        .acting_as(&user)
+        .form(form)
+        .await
+        .assert_redirect_to("/kargozini/persons");
+
+    let updated = Person::query().find_or_fail(person.id).await?;
+    assert_eq!(updated.n_code, code);
+    assert_eq!(updated.f_name, "نگار");
+    assert_eq!(updated.phone.as_deref(), Some("09111111111"));
+    assert_eq!(updated.status, "retired");
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn update_rejects_invalid_values(app: Application) -> laravel::Result<()> {
+    let user = write_user().await?;
+    let (tahsil, estekhdam, semat, radif) = create_reference_rows().await?;
+    let code = national_code::with_check_digit(123_456_789);
+    let person = create_person(
+        &code,
+        "سارا",
+        "احمدی",
+        Some(tahsil.id),
+        Some(estekhdam.id),
+        Some(semat.id),
+        Some(radif.id),
+    )
+    .await?;
+    let edit_url = format!("/kargozini/persons/{}/edit", person.id);
+
+    let mut form = person_form(&code, tahsil.id, estekhdam.id, semat.id, radif.id);
+    set_field(&mut form, "status", "bogus");
+    app.put(format!("/kargozini/persons/{}", person.id))
+        .acting_as(&user)
+        .from(edit_url.as_str())
+        .form(form)
+        .await
+        .assert_redirect_back_with_errors(&["status"]);
+
+    let mut form = person_form(&code, tahsil.id, estekhdam.id, semat.id, radif.id);
+    set_field(&mut form, "s_id", "999999");
+    app.put(format!("/kargozini/persons/{}", person.id))
+        .acting_as(&user)
+        .from(edit_url.as_str())
+        .form(form)
+        .await
+        .assert_redirect_back_with_errors(&["s_id"]);
 
     Ok(())
 }
