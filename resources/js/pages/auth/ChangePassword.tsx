@@ -20,7 +20,10 @@ export default function ChangePassword() {
                     {({ errors, processing }) => (
                         <div className="flex flex-col gap-4">
                             <div>
-                                <label htmlFor="current_password" className="mb-1 block text-sm font-medium text-zinc-700">
+                                <label
+                                    htmlFor="current_password"
+                                    className="mb-1 block text-sm font-medium text-zinc-700"
+                                >
                                     رمز فعلی
                                 </label>
                                 <input
@@ -31,7 +34,9 @@ export default function ChangePassword() {
                                     required
                                     className="w-full rounded-md border border-zinc-300 px-3 py-2 text-sm focus:border-zinc-500 focus:outline-none"
                                 />
-                                {errors.current_password && <p className="mt-1 text-sm text-red-600">{errors.current_password}</p>}
+                                {errors.current_password && (
+                                    <p className="mt-1 text-sm text-red-600">{errors.current_password}</p>
+                                )}
                             </div>
 
                             <div>
@@ -50,7 +55,10 @@ export default function ChangePassword() {
                             </div>
 
                             <div>
-                                <label htmlFor="password_confirmation" className="mb-1 block text-sm font-medium text-zinc-700">
+                                <label
+                                    htmlFor="password_confirmation"
+                                    className="mb-1 block text-sm font-medium text-zinc-700"
+                                >
                                     تکرار رمز جدید
                                 </label>
                                 <input
@@ -61,7 +69,9 @@ export default function ChangePassword() {
                                     required
                                     className="w-full rounded-md border border-zinc-300 px-3 py-2 text-sm focus:border-zinc-500 focus:outline-none"
                                 />
-                                {errors.password_confirmation && <p className="mt-1 text-sm text-red-600">{errors.password_confirmation}</p>}
+                                {errors.password_confirmation && (
+                                    <p className="mt-1 text-sm text-red-600">{errors.password_confirmation}</p>
+                                )}
                             </div>
 
                             <button
