@@ -29,17 +29,58 @@
 - [x] صفحه‌ی لاگین فارسی RTL
 - [x] تست‌ها + مستندسازی
 - [x] نقش‌ها و مجوزها با spatie/laravel-permission-rust (فاز بعد از احراز هویت)
+- [x] بخش پرسنلی (۱۰ تسک) — مایگریشن persons (‏phone، ‏birth_date، ‏hire_date، ‏status + ایندکس‌ها)، جداول مرجع tahsils/estekhdams/semats/radifs با سیدرها، مدل Person با رابطه‌ها، PersonPolicy و روت‌های /kargozini/persons، لیست با جستجو/فیلتر/مرتب‌سازی/صفحه‌بندی، فرم ایجاد/ویرایش با اعتبارسنجی، حذف سخت با گیت manage_personnel، نمایش لینک حساب کاربری، سیدر نمونه + تست‌های feature
 
 ### نقش‌ها و مجوزها
 
 با [`spatie-laravel-permission`](https://github.com/spatie/laravel-permission-rust)
 (نسخه‌ی 0.1.2)؛ همان ۱۸ مجوز و ۴ نقش h-dashboard
 (`PermissionSeeder.php` و `RoleSeeder.php`) با guard ‏`web` و بدون تیم.
-سیدر: `laravel db:seed --seeder=permissions` (یا همراه `laravel db:seed`)؛
+سیدر: `laravel db:seed permissions` (یا همراه `laravel db:seed`)؛
 اجرای دوباره امن است. کاربرِ سیدرِ تستی هیچ نقشی ندارد (fail-closed).
 روت `/admin` پشت مجوز `manage_users` است؛ مجوز ناشناس رد می‌شود، نه خطا.
 جدول‌ها با PHP سازگارند (`label` و `created_at`/`updated_at` هم ساخته می‌شوند)
 و `model_type` برابر `App\Models\User` است، پس PHP و Rust گرنت‌های هم را می‌خوانند.
+
+### بخش پرسنلی
+
+- **روت‌ها:** `/kargozini/persons` (لیست، ایجاد، ویرایش)؛ خواندن با مجوز
+  `kargozini` یا `manage_personnel`، نوشتن (ایجاد/ویرایش/حذف) فقط با
+  `manage_personnel`. مدیر واحد (نقش unit manager) هم به همه‌ی روت‌های
+  پرسنلی می‌رسد.
+- **مدل:** `Person` در `src/models/person.rs` با فیلدهای `phone`،
+  `birth_date`، `hire_date` و `status` (`active` پیش‌فرض، `inactive`،
+  `retired`) و رابطه با چهار جدول مرجع `tahsils`/`estekhdams`/`semats`/
+  `radifs` (مایگریشن‌های `000005` و `000006`) و رابطه‌ی has-one با
+  `User`؛ `PersonPolicy` کنار مدل است.
+- **لیست:** جستجو با کد ملی/نام/نام خانوادگی (با نرمال‌سازی ارقام فارسی)،
+  فیلتر بر اساس هر چهار مرجع، مرتب‌سازی با allowlist، صفحه‌بندی پیش‌فرض
+  ۲۰ با گزینه‌های 10/20/50؛ هر ردیف نشان می‌دهد شخص حساب کاربری دارد یا نه.
+- **فرم:** ایجاد/ویرایش با اعتبارسنجی — `n_code` دقیقاً ۱۰ کاراکتر، رقم
+  کنترلی معتبر و یکتا؛ `f_name`/`l_name` الزامی؛ FKها باید موجود باشند؛
+  `phone` حداکثر ۲۰ کاراکتر؛ تاریخ‌ها معتبر؛ `status` فقط
+  `active|inactive|retired`. کد ملی در ویرایش تغییر نمی‌کند. صفحه‌ی
+  ویرایش وضعیت حساب کاربری را فقط‌خواندنی نشان می‌دهد.
+- **حذف:** حذف سخت است و با گیت `manage_personnel` انجام می‌شود؛ حذف
+  شخصی که حساب کاربری فعال دارد به‌خاطر FK restrict ناموفق می‌ماند،
+  اما حساب کاربری نرم‌حذف‌شده مانع حذف نمی‌شود.
+- **سیدر نمونه:** `laravel db:seed sample_persons` شش شخص نمونه با کد
+  ملی معتبر می‌سازد (اجرای دوباره امن است)؛ سیدر پیش‌فرض همان یک کاربر
+  تستی لاگین می‌ماند و داده‌ی نمونه opt-in است.
+- **تست‌ها:** `tests/personnel.rs` (مدل، policy، روت‌ها، فرم، لیست،
+  حذف و سیدر نمونه).
+
+انحراف‌های آگاهانه از h-dashboard:
+
+1. اعتبارسنجی رقم کنترلی کد ملی در فرم پرسنل اعمال می‌شود (برخلاف
+   h-dashboard) تا کد ملی‌ای ثبت نشود که صاحبش هرگز نمی‌تواند وارد شود.
+2. ستون‌های FK چهار مرجع فعلاً nullable هستند و بعداً با یک مایگریشن
+   follow-up به NOT NULL سفت می‌شوند.
+3. ستون `u_id` (واحد) به بخش واحدها موکول شده است.
+
+نکته‌ی soft-delete: در Laravel Rust 0.1.4 فیلتر خودکار soft-delete
+وجود ندارد؛ بررسی `deleted_at IS NULL` برای حساب کاربری به‌صورت صریح
+انجام می‌شود.
 
 ### پیش‌نیازها
 
@@ -279,18 +320,62 @@ permissions" below).
 - [x] Persian RTL login page
 - [x] Tests + documentation
 - [x] Roles and permissions with spatie/laravel-permission-rust (post-auth phase)
+- [x] Personnel section (10 tasks) — persons migration (phone, birth_date, hire_date, status + indexes), tahsils/estekhdams/semats/radifs reference tables with seeders, Person model with relations, PersonPolicy and /kargozini/persons routes, list with search/filter/sort/pagination, create/edit form with validation, hard delete behind manage_personnel, account-link display, sample seeder + feature tests
 
 ### Roles and permissions
 
 With [`spatie-laravel-permission`](https://github.com/spatie/laravel-permission-rust)
 (version 0.1.2): the same 18 permissions and 4 roles as h-dashboard
 (`PermissionSeeder.php` and `RoleSeeder.php`), guard `web`, no teams.
-Seed with `laravel db:seed --seeder=permissions` (or with `laravel db:seed`);
+Seed with `laravel db:seed permissions` (or with `laravel db:seed`);
 re-running is safe. The seeded test user has no role (fail-closed).
 The `/admin` route requires `manage_users`; an unknown permission denies
 instead of erroring. Tables are PHP-compatible (`label` and
 `created_at`/`updated_at` are created too) and `model_type` is
 `App\Models\User`, so PHP and Rust read each other's grants.
+
+### Personnel
+
+- **Routes:** `/kargozini/persons` (list, create, edit); reading needs
+  `kargozini` or `manage_personnel`, writing (create/edit/delete) needs
+  `manage_personnel` only. Unit managers reach all personnel routes too.
+- **Model:** `Person` in `src/models/person.rs` with `phone`,
+  `birth_date`, `hire_date` and `status` (`active` default, `inactive`,
+  `retired`), relations to the four reference tables
+  `tahsils`/`estekhdams`/`semats`/`radifs` (migrations `000005` and
+  `000006`) and a has-one relation to `User`; `PersonPolicy` lives
+  beside the model.
+- **List:** search by national code / first / last name (with Persian
+  digit normalization), filter by each of the four references, sorting
+  through an allowlist, pagination default 20 with 10/20/50 options;
+  each row shows whether the person has an active account.
+- **Form:** create/edit with validation — `n_code` exactly 10
+  characters, valid check digit and unique; `f_name`/`l_name` required;
+  FKs must exist; `phone` at most 20 characters; dates valid; `status`
+  only `active|inactive|retired`. The national code never changes on
+  edit. The edit page shows the account status read-only.
+- **Delete:** hard delete behind the `manage_personnel` gate; deleting
+  a person with an active user account fails on the FK restrict, while
+  a soft-deleted account does not block the delete.
+- **Sample seeder:** `laravel db:seed sample_persons` creates six
+  sample persons with valid national codes (re-running is safe); the
+  default seeder still creates only the test login user, and sample
+  data is opt-in.
+- **Tests:** `tests/personnel.rs` (model, policy, routes, form, list,
+  delete and the sample seeder).
+
+Deliberate deviations from h-dashboard:
+
+1. The national-code check digit is validated in the personnel form
+   (unlike h-dashboard), so no national code can be registered whose
+   owner could never log in.
+2. The four reference FK columns are nullable for now and are tightened
+   to NOT NULL later by a follow-up migration.
+3. The `u_id` (unit) column is deferred to the units section.
+
+Soft-delete note: Laravel Rust 0.1.4 has no automatic soft-delete
+filtering; the `deleted_at IS NULL` check on the user account is done
+explicitly.
 
 ### Requirements
 

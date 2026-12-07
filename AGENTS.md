@@ -62,6 +62,44 @@ off), mapping h-dashboard's PHP seeders 1:1 — 18 permissions, 4 roles
 `tests/permissions.rs` (mapping, idempotency, fail-closed, morph
 interop, 401/403/200 on `/admin`).
 
+## Personnel section (done)
+
+10-step plan, complete. `Person` in `src/models/person.rs`
+(`phone`, `birth_date`, `hire_date`, `status` default `active`;
+relations to `Tahsil`/`Estekhdam`/`Semat`/`Radif` in
+`src/models/{tahsil,estekhdam,semat,radif}.rs`, has-one `User`);
+migrations `000005` (personnel columns on `persons`) and `000006`
+(reference tables + seeders in `database/seeders/personnel.rs`).
+`PersonPolicy` lives beside `Person`: read needs `kargozini` or
+`manage_personnel`, write needs `manage_personnel` only. Routes in
+`src/routes/web.rs` under `/kargozini/persons` (list, create, store,
+edit, update, destroy); handlers in `src/http/handlers/personnel.rs`,
+pages in `resources/js/pages/personnel/` (`Index`, `Create`, `Edit`)
+plus `resources/js/components/PersonForm.tsx`. List supports search
+(n_code/name, Persian digits normalized), reference filters, an
+allowlisted sort and pagination (default 20, options 10/20/50), and
+shows `has_account` per row. Form validation: `n_code` exactly 10
+chars with a valid check digit and unique, `f_name`/`l_name` required,
+FKs must exist, `phone` max 20 chars, valid dates, `status` only
+`active|inactive|retired`; `n_code` is immutable on update. Delete is
+a hard delete behind `manage_personnel`; it fails when the person has
+an active user account (FK restrict). Sample data: `db:seed
+sample_persons` (six persons, idempotent, opt-in — not part of the
+default seeder). Tests in `tests/personnel.rs`.
+
+Decisions to keep: the national-code check digit **is** validated in
+the personnel form (unlike h-dashboard) so an un-loggable code can
+never be registered; the four reference FKs are nullable for now and
+get a NOT NULL follow-up migration later; `u_id` (unit) belongs to the
+units section, not here. Soft-delete: Laravel Rust 0.1.4 does not
+filter soft-deleted rows automatically — check `deleted_at IS NULL`
+explicitly (the destroy path does this for the linked user account).
+
+Known deferred items (not personnel work): the frontend format job
+fails on `docker-compose.yml` and
+`resources/js/pages/auth/ChangePassword.tsx` — fix after the personnel
+section; the Docker smoke test still needs a server/CI environment.
+
 ## Skills
 
 Load the relevant skill under `.agents/skills/` when working on these areas:
