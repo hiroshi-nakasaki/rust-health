@@ -1,0 +1,314 @@
+use app::models::{Region, Unit, UnitType, UnitTypeRelationship};
+use laravel::db;
+use laravel::model::create;
+use laravel::testing::prelude::*;
+
+// Units section, step 1 of 11: the `unit_types`,
+// `unit_type_relationships`, `regions`, and `units` tables and models —
+// hierarchy via recursive CTE (`ancestor_ids` / `descendant_ids`,
+// depth cap `Unit::MAX_DEPTH`), relations, and FK actions. Seeders
+// (step 2) and `persons.u_id` + the `Unit::persons` relation (step 3)
+// are separate steps.
+
+async fn make_unit(name: &str) -> laravel::Result<Unit> {
+    create!(Unit {
+        name: name.to_string(),
+        unit_type: UnitType::factory(),
+    })
+    .await
+}
+
+async fn make_unit_under(name: &str, parent_id: i64) -> laravel::Result<Unit> {
+    create!(Unit {
+        name: name.to_string(),
+        parent_id: Some(parent_id),
+        unit_type: UnitType::factory(),
+    })
+    .await
+}
+
+fn sorted(mut ids: Vec<i64>) -> Vec<i64> {
+    ids.sort_unstable();
+    ids
+}
+
+#[laravel::test]
+async fn factory_creates_unit_with_database_defaults(_app: Application) -> laravel::Result<()> {
+    let unit = Unit::factory().create().await?;
+
+    assert!(!unit.name.is_empty());
+    assert!(unit.unit_type_id.is_some());
+    assert_eq!(unit.region_id, None);
+    assert_eq!(unit.parent_id, None);
+    assert_eq!(unit.lat, None);
+    assert_eq!(unit.lng, None);
+    assert_eq!(unit.description, None);
+    // Database defaults, supplied back by `create!`.
+    assert!(unit.is_active);
+    assert!(!unit.can_receive_tickets);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn unit_type_name_is_unique(_app: Application) -> laravel::Result<()> {
+    create!(UnitType {
+        name: "وزارت بهداشت".to_string(),
+    })
+    .await?;
+
+    let duplicate = create!(UnitType {
+        name: "وزارت بهداشت".to_string(),
+    })
+    .await;
+
+    assert!(duplicate.is_err());
+    assert_eq!(UnitType::ROOT_ID, 1);
+    assert_eq!(Unit::MAX_DEPTH, 100);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn relationships_load(_app: Application) -> laravel::Result<()> {
+    let region = Region::factory().create().await?;
+    let unit_type = create!(UnitType {
+        name: "دانشگاه علوم پزشکی".to_string(),
+    })
+    .await?;
+    let parent = create!(Unit {
+        name: "وزارت بهداشت".to_string(),
+        region_id: Some(region.id),
+        unit_type_id: Some(unit_type.id),
+    })
+    .await?;
+    let child = make_unit_under("دانشگاه علوم پزشکی زنجان", parent.id).await?;
+
+    let loaded = Unit::query()
+        .with((Unit::parent, Unit::children, Unit::unit_type, Unit::region))
+        .find_or_fail(child.id)
+        .await?;
+
+    assert_eq!(loaded.parent.as_ref().map(|unit| unit.id), Some(parent.id));
+    assert_eq!(loaded.unit_type.as_ref().map(|kind| kind.id), child.unit_type_id);
+    assert!(loaded.region.is_none());
+
+    let loaded_parent = Unit::query()
+        .with((Unit::children, Unit::unit_type, Unit::region))
+        .find_or_fail(parent.id)
+        .await?;
+
+    assert_eq!(loaded_parent.children.len(), 1);
+    assert_eq!(loaded_parent.children[0].id, child.id);
+    assert_eq!(
+        loaded_parent.unit_type.as_ref().map(|kind| kind.name.as_str()),
+        Some("دانشگاه علوم پزشکی")
+    );
+    assert_eq!(loaded_parent.region.as_ref().map(|region| region.id), Some(region.id));
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn region_parent_and_children_load(_app: Application) -> laravel::Result<()> {
+    let province = create!(Region {
+        name: "زنجان".to_string(),
+        region_type: "province".to_string(),
+    })
+    .await?;
+    let county = create!(Region {
+        name: "ابهر".to_string(),
+        parent_id: Some(province.id),
+        region_type: "county".to_string(),
+    })
+    .await?;
+
+    let loaded = Region::query()
+        .with((Region::parent, Region::children))
+        .find_or_fail(county.id)
+        .await?;
+    assert_eq!(loaded.parent.as_ref().map(|region| region.id), Some(province.id));
+    assert_eq!(loaded.region_type, "county");
+    assert_eq!(loaded.boundary_id, None);
+
+    let loaded_province = Region::query().with(Region::children).find_or_fail(province.id).await?;
+    assert_eq!(loaded_province.children.len(), 1);
+    assert_eq!(loaded_province.children[0].id, county.id);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn unit_type_relationship_links_types(_app: Application) -> laravel::Result<()> {
+    let ministry = create!(UnitType {
+        name: "وزارت بهداشت".to_string(),
+    })
+    .await?;
+    let university = create!(UnitType {
+        name: "دانشگاه علوم پزشکی".to_string(),
+    })
+    .await?;
+
+    let edge = create!(UnitTypeRelationship {
+        child_unit_type_id: university.id,
+        allowed_parent_unit_type_id: ministry.id,
+    })
+    .await?;
+
+    let loaded = UnitTypeRelationship::query()
+        .with((
+            UnitTypeRelationship::child_unit_type,
+            UnitTypeRelationship::allowed_parent_unit_type,
+        ))
+        .find_or_fail(edge.id)
+        .await?;
+    assert_eq!(loaded.child_unit_type.name, "دانشگاه علوم پزشکی");
+    assert_eq!(loaded.allowed_parent_unit_type.name, "وزارت بهداشت");
+
+    // The same edge is visible from the child type's allowed parents.
+    let loaded_type = UnitType::query()
+        .with(UnitType::allowed_parent_types)
+        .find_or_fail(university.id)
+        .await?;
+    assert_eq!(loaded_type.allowed_parent_types.len(), 1);
+    assert_eq!(loaded_type.allowed_parent_types[0].id, ministry.id);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn ancestor_ids_returns_full_chain(_app: Application) -> laravel::Result<()> {
+    let root = make_unit("وزارت بهداشت").await?;
+    let level1 = make_unit_under("دانشگاه", root.id).await?;
+    let level2 = make_unit_under("معاونت بهداشت", level1.id).await?;
+    let leaf = make_unit_under("شبکه بهداشت", level2.id).await?;
+
+    assert_eq!(
+        sorted(Unit::ancestor_ids(&[leaf.id]).await?),
+        sorted(vec![root.id, level1.id, level2.id]),
+    );
+    assert_eq!(Unit::ancestor_ids(&[root.id]).await?, Vec::<i64>::new());
+    assert!(Unit::ancestor_ids(&[]).await?.is_empty());
+    // An input id appears when it is an ancestor of another input.
+    assert_eq!(
+        sorted(Unit::ancestor_ids(&[level2.id, leaf.id]).await?),
+        sorted(vec![root.id, level1.id, level2.id]),
+    );
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn descendant_ids_includes_self_and_only_active(_app: Application) -> laravel::Result<()> {
+    let root = make_unit("وزارت بهداشت").await?;
+    let active_child = make_unit_under("دانشگاه", root.id).await?;
+    let inactive_child = create!(Unit {
+        name: "شبکه غیرفعال".to_string(),
+        parent_id: Some(root.id),
+        unit_type: UnitType::factory(),
+        is_active: false,
+    })
+    .await?;
+    let grandchild_of_inactive = make_unit_under("مرکز", inactive_child.id).await?;
+
+    // Active-only: the inactive child and its subtree are not walked.
+    assert_eq!(
+        sorted(Unit::descendant_ids(&[root.id]).await?),
+        sorted(vec![root.id, active_child.id]),
+    );
+    // Structural: everything, regardless of status.
+    assert_eq!(
+        sorted(Unit::structural_descendant_ids(&[root.id]).await?),
+        sorted(vec![
+            root.id,
+            active_child.id,
+            inactive_child.id,
+            grandchild_of_inactive.id
+        ]),
+    );
+    // A single inactive unit is still returned as the anchor itself —
+    // and, like PHP, the filter applies to the child row, not the
+    // path: its active grandchild is walked into as well.
+    assert_eq!(
+        sorted(Unit::descendant_ids(&[inactive_child.id]).await?),
+        sorted(vec![inactive_child.id, grandchild_of_inactive.id]),
+    );
+    assert!(Unit::descendant_ids(&[]).await?.is_empty());
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn ancestor_and_descendant_ids_terminate_on_parent_cycle(_app: Application) -> laravel::Result<()> {
+    let first = make_unit("الف").await?;
+    let second = make_unit_under("ب", first.id).await?;
+
+    // A `parent_id` cycle is representable — the FK blocks dangling
+    // references, not cycles — so close one directly in SQL.
+    let second_id = second.id;
+    let first_id = first.id;
+    db::query!("UPDATE units SET parent_id = {second_id} WHERE id = {first_id}")
+        .update()
+        .await?;
+
+    // UNION dedupes and the MAX_DEPTH cap bounds the walk: both calls
+    // must return instead of recursing forever.
+    assert_eq!(
+        sorted(Unit::descendant_ids(&[first.id]).await?),
+        sorted(vec![first.id, second.id]),
+    );
+    assert_eq!(
+        sorted(Unit::ancestor_ids(&[first.id]).await?),
+        sorted(vec![first.id, second.id]),
+    );
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn foreign_keys_restrict_delete(_app: Application) -> laravel::Result<()> {
+    let region = Region::factory().create().await?;
+    let unit_type = UnitType::factory().create().await?;
+    let parent = create!(Unit {
+        name: "وزارت بهداشت".to_string(),
+        region_id: Some(region.id),
+        unit_type_id: Some(unit_type.id),
+    })
+    .await?;
+    let child = make_unit_under("دانشگاه", parent.id).await?;
+    let parent_id = parent.id;
+
+    // `parent_id` is restrict on delete: a unit with children cannot
+    // be deleted. Neither can a region or a type still in use.
+    // `delete()` takes ownership, so the failing attempts use clones.
+    assert!(parent.clone().delete().await.is_err());
+    assert!(region.clone().delete().await.is_err());
+    assert!(unit_type.clone().delete().await.is_err());
+
+    // Deleting the child first unblocks the parent.
+    child.delete().await?;
+    parent.delete().await?;
+    region.delete().await?;
+    unit_type.delete().await?;
+
+    assert!(Unit::query().find(parent_id).await?.is_none());
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn unit_type_relationship_cascades_on_type_delete(_app: Application) -> laravel::Result<()> {
+    let child_type = UnitType::factory().create().await?;
+    let parent_type = UnitType::factory().create().await?;
+    let edge = create!(UnitTypeRelationship {
+        child_unit_type_id: child_type.id,
+        allowed_parent_unit_type_id: parent_type.id,
+    })
+    .await?;
+
+    // Both FKs on `unit_type_relationships` are cascade on delete.
+    child_type.delete().await?;
+    assert!(UnitTypeRelationship::query().find(edge.id).await?.is_none());
+
+    Ok(())
+}
