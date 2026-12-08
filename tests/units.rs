@@ -1,4 +1,5 @@
 use app::models::{Region, Unit, UnitType, UnitTypeRelationship};
+use app::seeders;
 use laravel::db;
 use laravel::model::create;
 use laravel::testing::prelude::*;
@@ -309,6 +310,89 @@ async fn unit_type_relationship_cascades_on_type_delete(_app: Application) -> la
     // Both FKs on `unit_type_relationships` are cascade on delete.
     child_type.delete().await?;
     assert!(UnitTypeRelationship::query().find(edge.id).await?.is_none());
+
+    Ok(())
+}
+
+// Units section, step 2 of 11: the seeders — 23 types, the 30-edge
+// relationship matrix, 9 regions, and the 834 units from h-dashboard.
+#[laravel::test]
+async fn units_seeder_seeds_reference_counts(_app: Application) -> laravel::Result<()> {
+    seeders::units().await?;
+
+    assert_eq!(UnitType::query().get().await?.len(), 23);
+    assert_eq!(UnitTypeRelationship::query().get().await?.len(), 30);
+    assert_eq!(Region::query().get().await?.len(), 9);
+    assert_eq!(Unit::query().get().await?.len(), 834);
+
+    // The ministry is the root: no region, no parent, type 1.
+    let ministry = Unit::query().find_or_fail(1).await?;
+    assert_eq!(ministry.name, "وزارت بهداشت");
+    assert_eq!(ministry.region_id, None);
+    assert_eq!(ministry.parent_id, None);
+    assert_eq!(ministry.unit_type_id, Some(1));
+    assert_eq!(ministry.description.as_deref(), Some("وزارت بهداشت مرکزی"));
+    assert_eq!(ministry.lat, None);
+    assert_eq!(ministry.lng, None);
+
+    // The highest id (857) exists despite the 23 gaps in 1..=857.
+    let last = Unit::query().find_or_fail(857).await?;
+    assert_eq!(last.name, "آی تی");
+    assert_eq!(last.unit_type_id, Some(22));
+
+    // A worker-health house under its parent (id 795), whose id is
+    // larger than its children's — the PHP file order seeds parents
+    // before children, so the single upsert satisfies the FK.
+    let child = Unit::query().find_or_fail(92).await?;
+    assert_eq!(child.parent_id, Some(795));
+    assert_eq!(child.name, "ایران ترانسفو");
+
+    // Regions: the province has no parent and no boundary in this phase.
+    let province = Region::query().find_or_fail(1).await?;
+    assert_eq!(province.name, "زنجان");
+    assert_eq!(province.region_type, "province");
+    assert_eq!(province.parent_id, None);
+    assert_eq!(province.boundary_id, None);
+    let county = Region::query().find_or_fail(9).await?;
+    assert_eq!(county.name, "طارم");
+    assert_eq!(county.parent_id, Some(1));
+
+    // The two intentional self-edges of the type matrix survive.
+    let edges = UnitTypeRelationship::query().get().await?;
+    assert!(
+        edges
+            .iter()
+            .any(|edge| edge.child_unit_type_id == 22 && edge.allowed_parent_unit_type_id == 22)
+    );
+    assert!(
+        edges
+            .iter()
+            .any(|edge| edge.child_unit_type_id == 17 && edge.allowed_parent_unit_type_id == 17)
+    );
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn units_seeder_is_idempotent(_app: Application) -> laravel::Result<()> {
+    seeders::units().await?;
+    seeders::units().await?;
+
+    assert_eq!(UnitType::query().get().await?.len(), 23);
+    assert_eq!(UnitTypeRelationship::query().get().await?.len(), 30);
+    assert_eq!(Region::query().get().await?.len(), 9);
+    assert_eq!(Unit::query().get().await?.len(), 834);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn units_seeder_resets_sequences(_app: Application) -> laravel::Result<()> {
+    seeders::units().await?;
+
+    // A new row takes an id past the seeded max (857), not past 834.
+    let extra = make_unit("واحد تازه").await?;
+    assert!(extra.id > 857);
 
     Ok(())
 }

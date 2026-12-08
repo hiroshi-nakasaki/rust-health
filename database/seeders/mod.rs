@@ -5,9 +5,14 @@ use crate::models::{Person, User};
 
 mod permissions;
 mod personnel;
+mod units;
 
 pub use permissions::{PERMISSIONS, ROLES, permissions};
 pub use personnel::{ESTEKHDAMS, RADIFS, SAMPLE_PERSONS, SEMATS, SamplePerson, TAHSILS, personnel, sample_persons};
+pub use units::{
+    REGIONS, RegionSeed, UNIT_TYPE_RELATIONSHIPS, UNIT_TYPES, UNITS, UnitSeed, regions, unit_type_relationships,
+    unit_types, units,
+};
 
 #[seeder(default, without_events)]
 pub async fn database() -> laravel::Result<()> {
@@ -18,6 +23,11 @@ pub async fn database() -> laravel::Result<()> {
     // Reference data first, like PHP's DatabaseSeeder: the personnel
     // reference tables seed before any person row is created.
     personnel().await?;
+
+    // The units section seeds in PHP's DatabaseSeeder order (regions,
+    // types, relationships, units) before any person row, so a person
+    // can point at a unit once `persons.u_id` exists (step 3).
+    units().await?;
 
     // A user cannot exist without its person row (`users.n_code` is a
     // foreign key to `persons.n_code`), so seed the person first.
