@@ -1,4 +1,4 @@
-use app::models::{Estekhdam, Person, PersonPolicy, Radif, Semat, Tahsil, User};
+use app::models::{Estekhdam, Person, PersonPolicy, Radif, Semat, Tahsil, Unit, UnitType, User};
 use app::seeders;
 use app::support::national_code;
 use laravel::db::{self, col, values};
@@ -1309,6 +1309,315 @@ async fn sample_persons_appear_in_the_list(app: Application) -> laravel::Result<
         .assert_inertia()
         .satisfies("persons.total", |total: u64| total == 1)
         .first("persons.data", |row| row.equals("l_name", "احمدی").etc());
+
+    Ok(())
+}
+
+// Units section, step 3 of 11: `persons.u_id` in the personnel list
+// and form — the unit column, filter, search, sorting, and the tree
+// picker.
+async fn make_unit(name: &str) -> laravel::Result<Unit> {
+    create!(Unit {
+        name: name.to_string(),
+        unit_type: UnitType::factory(),
+    })
+    .await
+}
+
+async fn create_person_in_unit(n_code: &str, f_name: &str, l_name: &str, unit_id: i64) -> laravel::Result<Person> {
+    create!(Person {
+        n_code: n_code.to_string(),
+        f_name: f_name.to_string(),
+        l_name: l_name.to_string(),
+        u_id: Some(unit_id),
+    })
+    .await
+}
+
+#[laravel::test]
+async fn factory_sets_a_unit_and_the_relation_loads(_app: Application) -> laravel::Result<()> {
+    let person = Person::factory().create().await?;
+    assert!(person.u_id.is_some());
+
+    let loaded = Person::query().with(Person::unit).find_or_fail(person.id).await?;
+    assert_eq!(loaded.unit.as_ref().map(|unit| unit.id), person.u_id);
+    assert!(!loaded.unit.as_ref().unwrap().name.is_empty());
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn person_without_a_unit_has_null_u_id(_app: Application) -> laravel::Result<()> {
+    let person = create_person(
+        &national_code::with_check_digit(123_456_789),
+        "سارا",
+        "احمدی",
+        None,
+        None,
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(person.u_id, None);
+
+    let loaded = Person::query().with(Person::unit).find_or_fail(person.id).await?;
+    assert!(loaded.unit.is_none());
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn personnel_list_shows_the_unit_name(app: Application) -> laravel::Result<()> {
+    let user = list_user().await?;
+    let unit = make_unit("مرکز بهداشت زنجان").await?;
+    let code = national_code::with_check_digit(123_456_789);
+    create_person_in_unit(&code, "واحدی", "الف", unit.id).await?;
+    // A person with no unit, narrowed by the same search word.
+    let code_no_unit = national_code::with_check_digit(234_567_890);
+    create_person(&code_no_unit, "واحدی", "بدون‌واحد", None, None, None, None).await?;
+
+    app.get(format!("/kargozini/persons?search={}", encode("واحدی")))
+        .acting_as(&user)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("personnel/Index")
+        .satisfies("persons.total", |total: u64| total == 2)
+        .satisfies("persons.data", |rows: Vec<serde_json::Value>| {
+            let name = |code: &str| {
+                rows.iter()
+                    .find(|row| row.get("n_code").and_then(serde_json::Value::as_str) == Some(code))
+                    .and_then(|row| row.get("unit_name"))
+                    .cloned()
+            };
+            name(code.as_str()).and_then(|value| value.as_str().map(str::to_string))
+                == Some("مرکز بهداشت زنجان".to_string())
+                && name(code_no_unit.as_str()).map(|value| value.is_null()) == Some(true)
+        });
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn unit_filter_narrows_the_list(app: Application) -> laravel::Result<()> {
+    let user = list_user().await?;
+    let unit_a = make_unit("مرکز بهداشت").await?;
+    let unit_b = make_unit("بیمارستان").await?;
+    let code_a = national_code::with_check_digit(123_456_789);
+    create_person_in_unit(&code_a, "واحدی", "الف", unit_a.id).await?;
+    create_person_in_unit(&national_code::with_check_digit(234_567_890), "واحدی", "ب", unit_b.id).await?;
+
+    app.get(format!("/kargozini/persons?filter_u_id={}", unit_a.id))
+        .acting_as(&user)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .satisfies("persons.total", |total: u64| total == 1)
+        .first("persons.data", |row| {
+            row.equals("n_code", code_a.as_str())
+                .equals("unit_name", "مرکز بهداشت")
+                .etc()
+        })
+        .equals("filters.filter_u_id", unit_a.id);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn search_matches_the_unit_name(app: Application) -> laravel::Result<()> {
+    let user = list_user().await?;
+    let unit = make_unit("مرکز بهداشت زنجان").await?;
+    let code = national_code::with_check_digit(123_456_789);
+    create_person_in_unit(&code, "سارا", "احمدی", unit.id).await?;
+
+    // The unit name is the only match: no person's own fields
+    // contain this word.
+    app.get(format!("/kargozini/persons?search={}", encode("بهداشت")))
+        .acting_as(&user)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .satisfies("persons.total", |total: u64| total == 1)
+        .first("persons.data", |row| {
+            row.equals("n_code", code.as_str())
+                .equals("unit_name", "مرکز بهداشت زنجان")
+                .etc()
+        });
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn sorting_by_unit_name_uses_the_allowlist(app: Application) -> laravel::Result<()> {
+    let user = list_user().await?;
+    let unit_alef = make_unit("الف").await?;
+    let unit_beh = make_unit("ب").await?;
+    let code_a = national_code::with_check_digit(123_456_789);
+    let code_b = national_code::with_check_digit(234_567_890);
+    create_person_in_unit(&code_a, "مرتب", "اول", unit_alef.id).await?;
+    create_person_in_unit(&code_b, "مرتب", "دوم", unit_beh.id).await?;
+
+    let list = |query: &str| {
+        app.get(format!("/kargozini/persons?search={}&{query}", encode("مرتب")))
+            .acting_as(&user)
+    };
+
+    list("sort=unit_name&direction=asc")
+        .await
+        .assert_inertia()
+        .first("persons.data", |row| row.equals("n_code", code_a.as_str()).etc())
+        .equals("filters.sort", "unit_name");
+
+    list("sort=unit_name&direction=desc")
+        .await
+        .assert_inertia()
+        .first("persons.data", |row| row.equals("n_code", code_b.as_str()).etc());
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn store_saves_the_unit_and_rejects_an_unknown_unit(app: Application) -> laravel::Result<()> {
+    let user = write_user().await?;
+    let (tahsil, estekhdam, semat, radif) = create_reference_rows().await?;
+    let unit = make_unit("مرکز بهداشت").await?;
+    let code = national_code::with_check_digit(123_456_789);
+
+    let mut form = person_form(&code, tahsil.id, estekhdam.id, semat.id, radif.id);
+    form.push(("u_id".to_string(), unit.id.to_string()));
+    app.post("/kargozini/persons")
+        .acting_as(&user)
+        .form(form)
+        .await
+        .assert_redirect_to("/kargozini/persons");
+
+    let person = Person::query()
+        .filter(Person::n_code.eq(code.clone()))
+        .first()
+        .await?
+        .expect("the person was stored");
+    assert_eq!(person.u_id, Some(unit.id));
+
+    // An unknown unit id fails validation, like the other references.
+    let other_code = national_code::with_check_digit(234_567_890);
+    let mut form = person_form(&other_code, tahsil.id, estekhdam.id, semat.id, radif.id);
+    form.push(("u_id".to_string(), "999999".to_string()));
+    app.post("/kargozini/persons")
+        .acting_as(&user)
+        .from("/kargozini/persons/create")
+        .form(form)
+        .await
+        .assert_redirect_back_with_errors(&["u_id"]);
+
+    // Without a unit the person is still created, with NULL `u_id` —
+    // the deliberate deviation from PHP (units plan, decision 3).
+    let third_code = national_code::with_check_digit(345_678_901);
+    let form = person_form(&third_code, tahsil.id, estekhdam.id, semat.id, radif.id);
+    app.post("/kargozini/persons")
+        .acting_as(&user)
+        .form(form)
+        .await
+        .assert_redirect_to("/kargozini/persons");
+    let third = Person::query()
+        .filter(Person::n_code.eq(third_code))
+        .first()
+        .await?
+        .expect("the person was stored");
+    assert_eq!(third.u_id, None);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn update_changes_the_unit_and_can_clear_it(app: Application) -> laravel::Result<()> {
+    let user = write_user().await?;
+    let (tahsil, estekhdam, semat, radif) = create_reference_rows().await?;
+    let unit_a = make_unit("مرکز بهداشت").await?;
+    let unit_b = make_unit("بیمارستان").await?;
+    let code = national_code::with_check_digit(123_456_789);
+    let person = create_person(
+        &code,
+        "سارا",
+        "احمدی",
+        Some(tahsil.id),
+        Some(estekhdam.id),
+        Some(semat.id),
+        Some(radif.id),
+    )
+    .await?;
+    assert_eq!(person.u_id, None);
+
+    let mut form = person_form(&code, tahsil.id, estekhdam.id, semat.id, radif.id);
+    form.push(("u_id".to_string(), unit_a.id.to_string()));
+    app.put(format!("/kargozini/persons/{}", person.id))
+        .acting_as(&user)
+        .form(form)
+        .await
+        .assert_redirect_to("/kargozini/persons");
+    assert_eq!(Person::query().find_or_fail(person.id).await?.u_id, Some(unit_a.id));
+
+    // Move to another unit, then clear it: an omitted `u_id` writes
+    // NULL, so the edit form can unset the unit.
+    let mut form = person_form(&code, tahsil.id, estekhdam.id, semat.id, radif.id);
+    form.push(("u_id".to_string(), unit_b.id.to_string()));
+    app.put(format!("/kargozini/persons/{}", person.id))
+        .acting_as(&user)
+        .form(form)
+        .await
+        .assert_redirect_to("/kargozini/persons");
+    assert_eq!(Person::query().find_or_fail(person.id).await?.u_id, Some(unit_b.id));
+
+    let form = person_form(&code, tahsil.id, estekhdam.id, semat.id, radif.id);
+    app.put(format!("/kargozini/persons/{}", person.id))
+        .acting_as(&user)
+        .form(form)
+        .await
+        .assert_redirect_to("/kargozini/persons");
+    assert_eq!(Person::query().find_or_fail(person.id).await?.u_id, None);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn create_page_includes_the_unit_tree(app: Application) -> laravel::Result<()> {
+    let user = write_user().await?;
+    let root = make_unit("وزارت بهداشت").await?;
+    let child = create!(Unit {
+        name: "دانشگاه".to_string(),
+        parent_id: Some(root.id),
+        unit_type: UnitType::factory(),
+    })
+    .await?;
+
+    app.get("/kargozini/persons/create")
+        .acting_as(&user)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("personnel/Create")
+        .has("units")
+        .satisfies("units", |units: Vec<serde_json::Value>| {
+            let row = |id: i64| {
+                units
+                    .iter()
+                    .find(|row| row.get("id").and_then(serde_json::Value::as_i64) == Some(id))
+            };
+            let depth = |id: i64| {
+                row(id)
+                    .and_then(|row| row.get("depth"))
+                    .and_then(serde_json::Value::as_i64)
+            };
+            let path = |id: i64| {
+                row(id)
+                    .and_then(|row| row.get("path"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+            };
+            depth(root.id) == Some(0)
+                && path(root.id).as_deref() == Some("وزارت بهداشت")
+                && depth(child.id) == Some(1)
+                && path(child.id).as_deref() == Some("وزارت بهداشت / دانشگاه")
+        });
 
     Ok(())
 }

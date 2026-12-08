@@ -18,7 +18,7 @@ use laravel::validation::invalid;
 use serde::Serialize;
 
 use crate::http::handlers::auth::NationalCode;
-use crate::models::{Estekhdam, Person, Radif, Semat, Tahsil, User};
+use crate::models::{Estekhdam, Person, Radif, Semat, Tahsil, Unit, User};
 use crate::support::national_code;
 
 /// Query-string filters for the personnel list.
@@ -39,9 +39,11 @@ pub struct PersonFilters {
     pub filter_e_id: Option<i64>,
     pub filter_s_id: Option<i64>,
     pub filter_r_id: Option<i64>,
-    /// Sort column — the h-dashboard allowlist (issue #914), minus
-    /// `unit_name`: there is no units module yet. Anything else falls
-    /// back to `id`.
+    /// Exact-match filter on the unit (`persons.u_id`).
+    pub filter_u_id: Option<i64>,
+    /// Sort column — the h-dashboard allowlist (issue #914),
+    /// including `unit_name` since the units section added it.
+    /// Anything else falls back to `id`.
     #[validate(one_of(
         "id",
         "n_code",
@@ -50,7 +52,8 @@ pub struct PersonFilters {
         "tahsil_name",
         "estekhdam_name",
         "semat_name",
-        "radif_name"
+        "radif_name",
+        "unit_name"
     ))]
     pub sort: Option<String>,
     #[validate(one_of("asc", "desc"))]
@@ -76,6 +79,7 @@ pub struct PersonRow {
     pub estekhdam_name: Option<String>,
     pub semat_name: Option<String>,
     pub radif_name: Option<String>,
+    pub unit_name: Option<String>,
     pub has_account: bool,
 }
 
@@ -95,6 +99,7 @@ pub struct AppliedFilters {
     pub filter_e_id: Option<i64>,
     pub filter_s_id: Option<i64>,
     pub filter_r_id: Option<i64>,
+    pub filter_u_id: Option<i64>,
     pub sort: String,
     pub direction: String,
     pub per_page: u64,
@@ -102,11 +107,16 @@ pub struct AppliedFilters {
 
 /// The personnel list (step 5 of 10).
 ///
-/// Search, the four reference filters, allowlisted sorting and
-/// pagination all run in the database; the page gets one page of rows
-/// plus the reference values for the filter dropdowns. There is
-/// deliberately no organizational scope yet — `units` and `user_units`
-/// do not exist, so every holder of `kargozini|manage_personnel` sees
+/// Search, the reference filters, the unit filter, allowlisted
+/// sorting and pagination all run in the database; the page gets one
+/// page of rows plus the reference values for the filter dropdowns
+/// and the unit tree for its picker. The unit column, filter and
+/// search come from the units section (step 3 of 11): the search
+/// matches the unit name too (`exists_where`, the framework's
+/// `orWhereHas`), and sorting by `unit_name` uses the same
+/// correlated-subquery pattern as the other reference names. There
+/// is deliberately no organizational scope yet — `user_units` does
+/// not exist, so every holder of `kargozini|manage_personnel` sees
 /// every person until the units module adds the scope (see the
 /// personnel plan).
 pub async fn index(Query(filters): Query<PersonFilters>) -> laravel::Result<Page> {
@@ -130,12 +140,14 @@ pub async fn index(Query(filters): Query<PersonFilters>) -> laravel::Result<Page
             Person::estekhdam,
             Person::semat,
             Person::radif,
+            Person::unit,
             Person::user,
         ))
         .filter(filters.filter_t_id.map(|id| Person::t_id.eq(id)))
         .filter(filters.filter_e_id.map(|id| Person::e_id.eq(id)))
         .filter(filters.filter_s_id.map(|id| Person::s_id.eq(id)))
-        .filter(filters.filter_r_id.map(|id| Person::r_id.eq(id)));
+        .filter(filters.filter_r_id.map(|id| Person::r_id.eq(id)))
+        .filter(filters.filter_u_id.map(|id| Person::u_id.eq(id)));
 
     if !words.is_empty() {
         query = query.filter(db::all(words.into_iter().map(|word| {
@@ -143,6 +155,9 @@ pub async fn index(Query(filters): Query<PersonFilters>) -> laravel::Result<Page
                 Person::n_code.contains(word),
                 Person::f_name.contains(word),
                 Person::l_name.contains(word),
+                // The unit name matches too — the framework's
+                // `orWhereHas` on the `unit` relation.
+                Person::unit.exists_where(Unit::name.contains(word)),
             ])
         })));
     }
@@ -166,6 +181,7 @@ pub async fn index(Query(filters): Query<PersonFilters>) -> laravel::Result<Page
             estekhdam_name: person.estekhdam.as_ref().map(|estekhdam| estekhdam.name.clone()),
             semat_name: person.semat.as_ref().map(|semat| semat.name.clone()),
             radif_name: person.radif.as_ref().map(|radif| radif.name.clone()),
+            unit_name: person.unit.as_ref().map(|unit| unit.name.clone()),
             // Eager-loaded above, so one query serves the whole page —
             // no N+1 — and the explicit `deleted_at` check keeps a
             // soft-deleted account from showing as "has account".
@@ -176,6 +192,7 @@ pub async fn index(Query(filters): Query<PersonFilters>) -> laravel::Result<Page
     let estekhdams = reference_options("estekhdams").await?;
     let semats = reference_options("semats").await?;
     let radifs = reference_options("radifs").await?;
+    let units = Unit::tree_options().await?;
 
     Ok(inertia::render(
         "personnel/Index",
@@ -187,6 +204,7 @@ pub async fn index(Query(filters): Query<PersonFilters>) -> laravel::Result<Page
                 filter_e_id: filters.filter_e_id,
                 filter_s_id: filters.filter_s_id,
                 filter_r_id: filters.filter_r_id,
+                filter_u_id: filters.filter_u_id,
                 sort: sort.to_string(),
                 direction: if descending { "desc".to_string() } else { "asc".to_string() },
                 per_page,
@@ -195,6 +213,7 @@ pub async fn index(Query(filters): Query<PersonFilters>) -> laravel::Result<Page
             estekhdams,
             semats,
             radifs,
+            units,
         },
     ))
 }
@@ -229,6 +248,7 @@ fn sort_order(sort: &str, descending: bool) -> Order {
         "estekhdam_name" => reference_name_order("estekhdams", "e_id", descending),
         "semat_name" => reference_name_order("semats", "s_id", descending),
         "radif_name" => reference_name_order("radifs", "r_id", descending),
+        "unit_name" => reference_name_order("units", "u_id", descending),
         _ => {
             if descending {
                 Person::id.desc()
@@ -265,7 +285,9 @@ async fn reference_options(table: &str) -> laravel::Result<Vec<ReferenceOption>>
 /// the national code IS validated (`NationalCode`), so a person is
 /// never registered with a code whose owner could never log in; and
 /// `birth_date` / `hire_date` / `status` are in the form, where
-/// h-dashboard leaves the dates out of its form.
+/// h-dashboard leaves the dates out of its form. A third comes from
+/// the units plan (decision 3): `u_id` is nullable here, where PHP
+/// requires it — people seeded without a unit must stay editable.
 #[laravel::input(fills = Person)]
 #[validate(authenticated)]
 pub struct StorePerson {
@@ -283,6 +305,12 @@ pub struct StorePerson {
     pub s_id: i64,
     #[validate(required, exists(Radif::id))]
     pub r_id: i64,
+    /// Nullable, and existing when given — the units plan's deliberate
+    /// deviation from PHP's `required` (decision 3). A missing or
+    /// blank value is skipped by the rule, like the other nullable
+    /// fields.
+    #[validate(exists(Unit::id))]
+    pub u_id: Option<i64>,
     #[validate(max_length(20))]
     pub phone: Option<String>,
     #[validate(date)]
@@ -312,6 +340,8 @@ pub struct UpdatePerson {
     pub s_id: i64,
     #[validate(required, exists(Radif::id))]
     pub r_id: i64,
+    #[validate(exists(Unit::id))]
+    pub u_id: Option<i64>,
     #[validate(max_length(20))]
     pub phone: Option<String>,
     #[validate(date)]
@@ -335,6 +365,7 @@ pub struct PersonFormData {
     pub e_id: Option<i64>,
     pub s_id: Option<i64>,
     pub r_id: Option<i64>,
+    pub u_id: Option<i64>,
     pub phone: Option<String>,
     pub birth_date: Option<String>,
     pub hire_date: Option<String>,
@@ -352,6 +383,7 @@ impl From<&Person> for PersonFormData {
             e_id: person.e_id,
             s_id: person.s_id,
             r_id: person.r_id,
+            u_id: person.u_id,
             phone: person.phone.clone(),
             birth_date: person.birth_date.map(|date| date.to_string()),
             hire_date: person.hire_date.map(|date| date.to_string()),
@@ -366,6 +398,7 @@ pub async fn create() -> laravel::Result<Page> {
     let estekhdams = reference_options("estekhdams").await?;
     let semats = reference_options("semats").await?;
     let radifs = reference_options("radifs").await?;
+    let units = Unit::tree_options().await?;
 
     Ok(inertia::render(
         "personnel/Create",
@@ -374,6 +407,7 @@ pub async fn create() -> laravel::Result<Page> {
             estekhdams,
             semats,
             radifs,
+            units,
         },
     ))
 }
@@ -414,6 +448,7 @@ pub async fn edit(Params(id): Params<i64>) -> laravel::Result<Page> {
     let estekhdams = reference_options("estekhdams").await?;
     let semats = reference_options("semats").await?;
     let radifs = reference_options("radifs").await?;
+    let units = Unit::tree_options().await?;
 
     Ok(inertia::render(
         "personnel/Edit",
@@ -424,6 +459,7 @@ pub async fn edit(Params(id): Params<i64>) -> laravel::Result<Page> {
             estekhdams,
             semats,
             radifs,
+            units,
         },
     ))
 }

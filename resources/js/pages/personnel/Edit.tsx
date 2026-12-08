@@ -4,6 +4,7 @@
 // status: accounts are created in the admin phase, never from here.
 import { Head } from '@inertiajs/react';
 import PersonForm, { type PersonFormData, type ReferenceOption } from '../../components/PersonForm';
+import type { UnitTreeOption } from '../../components/UnitTreePicker';
 
 interface Props {
     person: PersonFormData;
@@ -14,9 +15,10 @@ interface Props {
     estekhdams: ReferenceOption[];
     semats: ReferenceOption[];
     radifs: ReferenceOption[];
+    units: UnitTreeOption[];
 }
 
-export default function Edit({ person, has_account, tahsils, estekhdams, semats, radifs }: Props) {
+export default function Edit({ person, has_account, tahsils, estekhdams, semats, radifs, units }: Props) {
     return (
         <div dir="rtl" lang="fa" className="min-h-screen bg-zinc-50 font-sans text-zinc-800">
             <Head title={`ویرایش ${person.f_name} ${person.l_name}`} />
@@ -44,6 +46,7 @@ export default function Edit({ person, has_account, tahsils, estekhdams, semats,
                         estekhdams={estekhdams}
                         semats={semats}
                         radifs={radifs}
+                        units={units}
                     />
                 </div>
             </div>

@@ -2,7 +2,7 @@ use laravel::auth::policy;
 use laravel::model::{BelongsTo, Faker, HasOne, IntoCreate, create, factory, model};
 use laravel::time::{Timestamp, ToSpan, civil::Date};
 
-use crate::models::{Estekhdam, Radif, Semat, Tahsil, User};
+use crate::models::{Estekhdam, Radif, Semat, Tahsil, Unit, User};
 use crate::support::{authorization, national_code};
 
 /// The table is `persons`, as in h-dashboard — the default plural of
@@ -16,12 +16,16 @@ pub struct Person {
     /// Reference foreign keys. NULLABLE for now: the step-2 migration
     /// kept them nullable because the model/factory did not set them
     /// yet; a follow-up migration tightens them to NOT NULL like
-    /// h-dashboard. There is deliberately no `u_id` here — the units
-    /// module is separate and comes later.
+    /// h-dashboard.
     pub t_id: Option<i64>,
     pub e_id: Option<i64>,
     pub s_id: Option<i64>,
     pub r_id: Option<i64>,
+    /// Organizational unit (`persons.u_id` → `units.id`). Nullable
+    /// with `ON DELETE SET NULL`: a person may belong to no unit yet,
+    /// and deleting a unit orphans its people instead of blocking
+    /// the delete (units plan, decision 2).
+    pub u_id: Option<i64>,
     /// Free-form phone number, max 20 chars (h-dashboard issue #738);
     /// no format validation, like PHP.
     pub phone: Option<String>,
@@ -48,6 +52,9 @@ pub struct Person {
     /// Organizational row (`persons.r_id` → `radifs.id`).
     #[belongs_to(foreign_key = "r_id")]
     pub radif: BelongsTo<Option<Radif>>,
+    /// Organizational unit (`persons.u_id` → `units.id`).
+    #[belongs_to(foreign_key = "u_id")]
+    pub unit: BelongsTo<Option<Unit>>,
 
     /// The login account for this person, joined on the national code
     /// (not on `id`): `users.n_code` references `persons.n_code`.
@@ -114,6 +121,7 @@ impl PersonFactory {
             estekhdam: Estekhdam::factory(),
             semat: Semat::factory(),
             radif: Radif::factory(),
+            unit: Unit::factory(),
             // An 11-digit mobile. `fake.phone_number()` can exceed the
             // 20-char column, so the value is built from digits.
             phone: format!("09{:09}", fake.number(0..1_000_000_000) as u32),

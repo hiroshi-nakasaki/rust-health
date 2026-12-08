@@ -8,6 +8,7 @@
 // (h-dashboard issue #936); on edit it is read-only, because the
 // national code never changes after creation.
 import { Form, Link } from '@inertiajs/react';
+import UnitTreePicker, { type UnitTreeOption } from './UnitTreePicker';
 
 export interface ReferenceOption {
     id: number;
@@ -23,6 +24,7 @@ export interface PersonFormData {
     e_id: number | null;
     s_id: number | null;
     r_id: number | null;
+    u_id: number | null;
     phone: string | null;
     birth_date: string | null;
     hire_date: string | null;
@@ -35,6 +37,7 @@ interface Props {
     estekhdams: ReferenceOption[];
     semats: ReferenceOption[];
     radifs: ReferenceOption[];
+    units: UnitTreeOption[];
 }
 
 const inputClass =
@@ -48,7 +51,7 @@ const statusOptions = [
     { value: 'retired', label: 'بازنشسته' },
 ];
 
-export default function PersonForm({ person, tahsils, estekhdams, semats, radifs }: Props) {
+export default function PersonForm({ person, tahsils, estekhdams, semats, radifs, units }: Props) {
     const isEdit = person !== null && person !== undefined;
     const action = isEdit ? `/kargozini/persons/${person.id}` : '/kargozini/persons';
     const method: 'put' | 'post' = isEdit ? 'put' : 'post';
@@ -143,6 +146,19 @@ export default function PersonForm({ person, tahsils, estekhdams, semats, radifs
                             error={errors.r_id}
                         />
                     </div>
+
+                    {/* Organizational unit — optional: people seeded
+                        without a unit stay editable (units plan,
+                        decision 3), so this is the only reference
+                        field without `required`. */}
+                    <UnitTreePicker
+                        name="u_id"
+                        label="واحد سازمانی"
+                        value={person?.u_id ?? null}
+                        options={units}
+                        emptyLabel="واحدی انتخاب نشده"
+                        error={errors.u_id}
+                    />
 
                     <div>
                         <label htmlFor="phone" className={labelClass}>

@@ -1,14 +1,15 @@
 import { Form, Head, Link, usePage } from '@inertiajs/react';
+import UnitTreePicker, { type UnitTreeOption } from '../../components/UnitTreePicker';
 
 // Personnel list, rebuilt from h-dashboard's Livewire list
 // (resources/views/livewire/kargozini/person.blade.php in h-dashboard,
 // fork branch beta): same columns (#, national code, first/last name,
-// education, employment, position, organizational row), text search,
-// the four exact-match filters, allowlisted sorting and 10/20/50
-// pagination. Differences from PHP, all deliberate: no unit column or
-// unit filter (the units module is separate and comes later), no
-// organizational scope yet (every holder of kargozini|manage_personnel
-// sees every person until the units module adds it).
+// education, employment, position, organizational row, unit), text
+// search (including the unit name), the four exact-match filters plus
+// the unit filter, allowlisted sorting and 10/20/50 pagination.
+// Differences from PHP, all deliberate: no organizational scope yet
+// (every holder of kargozini|manage_personnel sees every person
+// until the units module adds it).
 //
 // `n_code` always travels as a string so leading zeros survive
 // (h-dashboard issue #936); edit/delete work on the numeric `id`.
@@ -21,6 +22,7 @@ interface PersonRow {
     estekhdam_name: string | null;
     semat_name: string | null;
     radif_name: string | null;
+    unit_name: string | null;
     // True only for an active login account; a soft-deleted account
     // counts as no account (the handler checks deleted_at explicitly).
     has_account: boolean;
@@ -55,6 +57,7 @@ interface AppliedFilters {
     filter_e_id: number | null;
     filter_s_id: number | null;
     filter_r_id: number | null;
+    filter_u_id: number | null;
     sort: string;
     direction: string;
     per_page: number;
@@ -67,6 +70,7 @@ interface Props {
     estekhdams: ReferenceOption[];
     semats: ReferenceOption[];
     radifs: ReferenceOption[];
+    units: UnitTreeOption[];
 }
 
 const sortColumns: { key: string; label: string }[] = [
@@ -78,9 +82,10 @@ const sortColumns: { key: string; label: string }[] = [
     { key: 'estekhdam_name', label: 'استخدام' },
     { key: 'semat_name', label: 'سمت' },
     { key: 'radif_name', label: 'ردیف سازمانی' },
+    { key: 'unit_name', label: 'واحد' },
 ];
 
-export default function Index({ persons, filters, tahsils, estekhdams, semats, radifs }: Props) {
+export default function Index({ persons, filters, tahsils, estekhdams, semats, radifs, units }: Props) {
     const { flash } = usePage<{ flash?: { status?: string; error?: string } }>().props;
 
     // A sort header keeps the active search and filters and flips the
@@ -92,6 +97,7 @@ export default function Index({ persons, filters, tahsils, estekhdams, semats, r
         if (filters.filter_e_id !== null) params.set('filter_e_id', String(filters.filter_e_id));
         if (filters.filter_s_id !== null) params.set('filter_s_id', String(filters.filter_s_id));
         if (filters.filter_r_id !== null) params.set('filter_r_id', String(filters.filter_r_id));
+        if (filters.filter_u_id !== null) params.set('filter_u_id', String(filters.filter_u_id));
         params.set('sort', sort);
         params.set('direction', filters.sort === sort && filters.direction === 'asc' ? 'desc' : 'asc');
         if (filters.per_page !== 20) params.set('per_page', String(filters.per_page));
@@ -142,7 +148,7 @@ export default function Index({ persons, filters, tahsils, estekhdams, semats, r
                                 type="search"
                                 name="search"
                                 defaultValue={filters.search ?? ''}
-                                placeholder="کد ملی، نام یا نام خانوادگی"
+                                placeholder="کد ملی، نام، نام خانوادگی یا نام واحد"
                                 className="w-full rounded-xl border border-zinc-300 bg-white px-3 py-2 text-sm transition focus:border-amber-500 focus:ring-2 focus:ring-amber-500/30 focus:outline-none"
                             />
                         </label>
@@ -160,6 +166,16 @@ export default function Index({ persons, filters, tahsils, estekhdams, semats, r
                             name="filter_r_id"
                             value={filters.filter_r_id}
                             options={radifs}
+                        />
+                        {/* The unit filter is the same tree picker as
+                            the form, with "all units" as the empty
+                            option. */}
+                        <UnitTreePicker
+                            name="filter_u_id"
+                            label="واحد"
+                            value={filters.filter_u_id}
+                            options={units}
+                            emptyLabel="همه واحدها"
                         />
 
                         <label>
@@ -240,6 +256,7 @@ export default function Index({ persons, filters, tahsils, estekhdams, semats, r
                                         <td className="px-4 py-3 whitespace-nowrap">{person.estekhdam_name ?? '—'}</td>
                                         <td className="px-4 py-3 whitespace-nowrap">{person.semat_name ?? '—'}</td>
                                         <td className="px-4 py-3 whitespace-nowrap">{person.radif_name ?? '—'}</td>
+                                        <td className="px-4 py-3 whitespace-nowrap">{person.unit_name ?? '—'}</td>
                                         <td className="px-4 py-3 whitespace-nowrap">
                                             {person.has_account ? (
                                                 <span className="rounded-full bg-green-50 px-2.5 py-1 text-xs font-medium text-green-700">

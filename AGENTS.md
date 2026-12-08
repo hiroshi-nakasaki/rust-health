@@ -90,10 +90,32 @@ default seeder). Tests in `tests/personnel.rs`.
 Decisions to keep: the national-code check digit **is** validated in
 the personnel form (unlike h-dashboard) so an un-loggable code can
 never be registered; the four reference FKs are nullable for now and
-get a NOT NULL follow-up migration later; `u_id` (unit) belongs to the
-units section, not here. Soft-delete: Laravel Rust 0.1.4 does not
+get a NOT NULL follow-up migration later; `u_id` (unit) is nullable
+in the form (unlike h-dashboard, where it is required) so people
+seeded without a unit stay editable, and deleting a unit sets its
+people's `u_id` to NULL. Soft-delete: Laravel Rust 0.1.4 does not
 filter soft-deleted rows automatically — check `deleted_at IS NULL`
 explicitly (the destroy path does this for the linked user account).
+
+## Units section (steps 1–3 of 11 done)
+
+`Unit`, `UnitType`, `UnitTypeRelationship` and `Region` in
+`src/models/{unit,unit_type,region}.rs` (hierarchy via recursive CTE,
+depth cap 100); migrations `000007` (the four unit tables) and
+`000008` (`persons.u_id`, nullable, FK to `units` with `ON DELETE SET
+NULL` / `ON UPDATE CASCADE`); seeders in `database/seeders/units.rs`
+(23 types, 30 relationships, 9 regions, 834 units, idempotent).
+`Person::unit` (BelongsTo) and `Unit::persons` (HasMany) are wired;
+the personnel list shows the unit name, filters by `filter_u_id`,
+searches the unit name (`exists_where`, the framework's `orWhereHas`)
+and sorts by `unit_name` (correlated subquery, same pattern as the
+other reference names). The personnel form and the list filter share
+`resources/js/components/UnitTreePicker.tsx` (select indented by
+depth, fed by `Unit::tree_options()`); the same component serves the
+unit form's `parent_id` in step 6. Tests in `tests/units.rs` and
+`tests/personnel.rs`. No organizational scope yet — that comes with
+step 8 (`user_units`); `setPrimaryUnit` after saving a person comes
+with step 7.
 
 Known deferred items (not personnel work): the frontend format job
 fails on `docker-compose.yml` and

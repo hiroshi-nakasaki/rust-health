@@ -321,6 +321,7 @@ permissions" below).
 - [x] Tests + documentation
 - [x] Roles and permissions with spatie/laravel-permission-rust (post-auth phase)
 - [x] Personnel section (10 tasks) — persons migration (phone, birth_date, hire_date, status + indexes), tahsils/estekhdams/semats/radifs reference tables with seeders, Person model with relations, PersonPolicy and /kargozini/persons routes, list with search/filter/sort/pagination, create/edit form with validation, hard delete behind manage_personnel, account-link display, sample seeder + feature tests
+- [x] Units section, steps 1–3 of 11 — unit tables + models (unit_types, unit_type_relationships, regions, units, hierarchy via recursive CTE), seeders (23 types, 30 relationships, 9 regions, 834 units), and `persons.u_id` with the unit column/filter/search/sort in the personnel list and the tree picker in the form
 
 ### Roles and permissions
 
@@ -343,16 +344,20 @@ instead of erroring. Tables are PHP-compatible (`label` and
   `birth_date`, `hire_date` and `status` (`active` default, `inactive`,
   `retired`), relations to the four reference tables
   `tahsils`/`estekhdams`/`semats`/`radifs` (migrations `000005` and
-  `000006`) and a has-one relation to `User`; `PersonPolicy` lives
+  `000006`), the `unit` relation (`persons.u_id`, migration `000008`)
+  and a has-one relation to `User`; `PersonPolicy` lives
   beside the model.
 - **List:** search by national code / first / last name (with Persian
-  digit normalization), filter by each of the four references, sorting
-  through an allowlist, pagination default 20 with 10/20/50 options;
-  each row shows whether the person has an active account.
+  digit normalization) and by unit name, filter by each of the four
+  references and by unit, sorting through an allowlist (including
+  `unit_name`), pagination default 20 with 10/20/50 options; each row
+  shows the unit name and whether the person has an active account.
 - **Form:** create/edit with validation — `n_code` exactly 10
   characters, valid check digit and unique; `f_name`/`l_name` required;
-  FKs must exist; `phone` at most 20 characters; dates valid; `status`
-  only `active|inactive|retired`. The national code never changes on
+  FKs must exist; `u_id` nullable and existing when given, picked from
+  the unit tree (`UnitTreePicker.tsx`, indented by depth); `phone` at
+  most 20 characters; dates valid; `status` only
+  `active|inactive|retired`. The national code never changes on
   edit. The edit page shows the account status read-only.
 - **Delete:** hard delete behind the `manage_personnel` gate; deleting
   a person with an active user account fails on the FK restrict, while
@@ -371,11 +376,30 @@ Deliberate deviations from h-dashboard:
    owner could never log in.
 2. The four reference FK columns are nullable for now and are tightened
    to NOT NULL later by a follow-up migration.
-3. The `u_id` (unit) column is deferred to the units section.
+3. `persons.u_id` is nullable in the form (unlike h-dashboard, where it
+   is required) — people seeded without a unit must stay editable; the
+   column itself is nullable with `ON DELETE SET NULL`, so deleting a
+   unit orphans its people instead of blocking the delete.
 
 Soft-delete note: Laravel Rust 0.1.4 has no automatic soft-delete
 filtering; the `deleted_at IS NULL` check on the user account is done
 explicitly.
+
+### Units
+
+- **Tables and models (step 1):** `unit_types`, `unit_type_relationships`,
+  `regions` and `units` (migrations `000007`), with `Unit` hierarchy via
+  recursive CTE (`ancestor_ids` / `descendant_ids`, depth cap 100).
+- **Seeders (step 2):** 23 unit types, 30 type relationships, 9 regions
+  and 834 units copied from h-dashboard, idempotent, with the Postgres
+  sequences reset past the seeded max id (`laravel db:seed units`).
+- **`persons.u_id` (step 3):** nullable `u_id` on `persons` with the FK
+  to `units` (`ON DELETE SET NULL`, `ON UPDATE CASCADE`, migration
+  `000008`); `Person::unit` (BelongsTo) and `Unit::persons` (HasMany);
+  the unit column, filter, name search and `unit_name` sorting in the
+  personnel list; the shared `UnitTreePicker.tsx` in the personnel
+  form and the list filter. No organizational scope yet — that comes
+  with step 8 (`user_units`).
 
 ### Requirements
 

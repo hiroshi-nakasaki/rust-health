@@ -1,8 +1,9 @@
 use laravel::db;
 use laravel::model::{BelongsTo, Faker, HasMany, IntoCreate, create, factory, model};
 use laravel::time::Timestamp;
+use serde::Serialize;
 
-use crate::models::{Region, UnitType};
+use crate::models::{Person, Region, UnitType};
 
 /// Organizational unit (واحد). Mirrors h-dashboard's `Unit`
 /// (`units`): `id`, nullable `region_id` / `parent_id` /
@@ -11,10 +12,7 @@ use crate::models::{Region, UnitType};
 /// `false`), timestamps. No soft deletes — deleting a unit is a hard
 /// delete, and the impact service (step 9) guards dangerous ones.
 /// No `boundary_id` column and no `geom` in this phase — those come
-/// with GIS, as the plan decides. The `persons` HasMany on `u_id`
-/// also waits for step 3: the framework resolves relationship keys
-/// as typed columns, so the relation cannot compile until the `u_id`
-/// column exists on `persons`.
+/// with GIS, as the plan decides.
 #[model(table = "units")]
 pub struct Unit {
     pub id: i64,
@@ -46,6 +44,11 @@ pub struct Unit {
     /// The unit's region (`units.region_id` → `regions.id`).
     #[belongs_to(foreign_key = "region_id")]
     pub region: BelongsTo<Option<Region>>,
+    /// The unit's personnel (`persons.u_id` → this unit). Deleting
+    /// the unit sets their `u_id` to NULL (FK `ON DELETE SET NULL`,
+    /// units plan step 3) instead of blocking the delete.
+    #[has_many(foreign_key = "u_id")]
+    pub persons: HasMany<Person>,
 }
 
 impl Unit {
@@ -158,6 +161,87 @@ impl Unit {
         }
         Ok(out)
     }
+
+    /// All units as a depth-first tree order — roots first (by name),
+    /// each unit followed by its children (by name) — with the depth
+    /// and the full path from the root, for the tree picker select
+    /// (units plan, decision 10). A unit whose parent is missing or
+    /// part of a `parent_id` cycle is listed as a root, so a broken
+    /// link can never hide a unit from the form.
+    pub async fn tree_options() -> laravel::Result<Vec<UnitTreeOption>> {
+        let units = Unit::query().order_by(Unit::name.asc()).get().await?;
+
+        // Children grouped by parent, in name order (the query above
+        // already sorts by name, so insertion order is the order).
+        let mut children: std::collections::HashMap<Option<i64>, Vec<&Unit>> = std::collections::HashMap::new();
+        for unit in &units {
+            children.entry(unit.parent_id).or_default().push(unit);
+        }
+
+        let mut out = Vec::with_capacity(units.len());
+        let mut visited = std::collections::HashSet::new();
+        // Roots: units with no parent, plus orphans whose parent id
+        // points nowhere — they never appear under any parent, so
+        // they are listed as roots instead of being hidden. Sorted
+        // by name, pushed in reverse so the first pops first.
+        let mut roots: Vec<&Unit> = children.remove(&None).unwrap_or_default();
+        for unit in &units {
+            if unit
+                .parent_id
+                .is_some_and(|parent| !units.iter().any(|other| other.id == parent))
+            {
+                roots.push(unit);
+            }
+        }
+        roots.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut stack: Vec<(&Unit, i64, String)> = roots
+            .into_iter()
+            .rev()
+            .map(|unit| (unit, 0, unit.name.clone()))
+            .collect();
+        // Depth-first walk, children pushed in reverse so the first
+        // child pops first.
+        while let Some((unit, depth, path)) = stack.pop() {
+            if !visited.insert(unit.id) {
+                continue;
+            }
+            out.push(UnitTreeOption {
+                id: unit.id,
+                name: unit.name.clone(),
+                depth,
+                path: path.clone(),
+            });
+            if let Some(kids) = children.remove(&Some(unit.id)) {
+                for kid in kids.into_iter().rev() {
+                    stack.push((kid, depth + 1, format!("{path} / {}", kid.name)));
+                }
+            }
+        }
+        // Anything left was unreachable — a `parent_id` cycle with no
+        // root — list it as a root rather than dropping it.
+        for unit in &units {
+            if !visited.contains(&unit.id) {
+                out.push(UnitTreeOption {
+                    id: unit.id,
+                    name: unit.name.clone(),
+                    depth: 0,
+                    path: unit.name.clone(),
+                });
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// One row of the unit tree picker: the id, the name, the depth in
+/// the hierarchy (0 for roots) and the full path from the root, so
+/// the select can indent by depth and show where the unit sits.
+#[derive(Serialize)]
+pub struct UnitTreeOption {
+    pub id: i64,
+    pub name: String,
+    pub depth: i64,
+    pub path: String,
 }
 
 #[factory(Unit)]

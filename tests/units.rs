@@ -1,5 +1,6 @@
-use app::models::{Region, Unit, UnitType, UnitTypeRelationship};
+use app::models::{Person, Region, Unit, UnitType, UnitTypeRelationship};
 use app::seeders;
+use app::support::national_code;
 use laravel::db;
 use laravel::model::create;
 use laravel::testing::prelude::*;
@@ -393,6 +394,87 @@ async fn units_seeder_resets_sequences(_app: Application) -> laravel::Result<()>
     // A new row takes an id past the seeded max (857), not past 834.
     let extra = make_unit("واحد تازه").await?;
     assert!(extra.id > 857);
+
+    Ok(())
+}
+
+// Units section, step 3 of 11: `persons.u_id` — the `Unit::persons`
+// relation and the FK's `ON DELETE SET NULL`, plus the tree options
+// for the unit picker.
+#[laravel::test]
+async fn persons_relation_lists_the_units_people(_app: Application) -> laravel::Result<()> {
+    let unit = make_unit("مرکز بهداشت").await?;
+    let code = national_code::with_check_digit(123_456_789);
+    let person = create!(Person {
+        n_code: code.clone(),
+        f_name: "سارا".to_string(),
+        l_name: "احمدی".to_string(),
+        u_id: Some(unit.id),
+    })
+    .await?;
+    // A factory person gets its own unit, so it must not appear here.
+    Person::factory().create().await?;
+
+    let loaded = Unit::query().with(Unit::persons).find_or_fail(unit.id).await?;
+    assert_eq!(loaded.persons.len(), 1);
+    assert_eq!(loaded.persons[0].id, person.id);
+    assert_eq!(loaded.persons[0].n_code, code);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn deleting_a_unit_nulls_its_persons_u_id(_app: Application) -> laravel::Result<()> {
+    let unit = make_unit("مرکز بهداشت").await?;
+    let person = create!(Person {
+        n_code: national_code::with_check_digit(123_456_789),
+        f_name: "سارا".to_string(),
+        l_name: "احمدی".to_string(),
+        u_id: Some(unit.id),
+    })
+    .await?;
+
+    unit.delete().await?;
+
+    let reloaded = Person::query().find_or_fail(person.id).await?;
+    assert_eq!(reloaded.u_id, None);
+    assert!(Person::query().find(person.id).await?.is_some());
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn tree_options_orders_by_depth_with_paths(_app: Application) -> laravel::Result<()> {
+    let root = make_unit("ریشه").await?;
+    let child = make_unit_under("فرزند", root.id).await?;
+    let grandchild = make_unit_under("نوه", child.id).await?;
+    // A second root, to check roots stay in name order.
+    let other_root = make_unit("الف").await?;
+
+    let options = Unit::tree_options().await?;
+    assert_eq!(options.len(), 4);
+
+    let find = |id: i64| {
+        options
+            .iter()
+            .find(|option| option.id == id)
+            .expect("the unit is listed")
+    };
+    // Roots first, in name order: "الف" before "ریشه".
+    assert_eq!(options[0].id, other_root.id);
+    assert_eq!(find(other_root.id).depth, 0);
+    assert_eq!(find(other_root.id).path, "الف");
+    assert_eq!(find(root.id).depth, 0);
+    assert_eq!(find(root.id).path, "ریشه");
+    // Depth-first: the child follows its parent, then the grandchild.
+    assert_eq!(find(child.id).depth, 1);
+    assert_eq!(find(child.id).path, "ریشه / فرزند");
+    assert_eq!(find(grandchild.id).depth, 2);
+    assert_eq!(find(grandchild.id).path, "ریشه / فرزند / نوه");
+    let positions: Vec<i64> = options.iter().map(|option| option.id).collect();
+    let root_at = positions.iter().position(|id| *id == root.id).unwrap();
+    assert_eq!(positions[root_at + 1], child.id);
+    assert_eq!(positions[root_at + 2], grandchild.id);
 
     Ok(())
 }
