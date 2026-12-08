@@ -2,7 +2,7 @@ use laravel::auth::{Authenticate, RedirectIfAuthenticated};
 use laravel::prelude::*;
 use spatie_permission::{MiddlewareKind, PermissionMiddleware, PermissionRegistrar};
 
-use crate::http::handlers::{admin, auth, personnel, welcome};
+use crate::http::handlers::{admin, auth, personnel, units, welcome};
 use crate::models::User;
 
 pub fn routes(route: &mut Router) {
@@ -69,6 +69,27 @@ pub fn routes(route: &mut Router) {
                 route.post("/kargozini/persons", personnel::store);
                 route.put("/kargozini/persons/{id}", personnel::update);
                 route.delete("/kargozini/persons/{id}", personnel::destroy);
+            });
+
+        // Units section (step 4 of 11): all seven routes behind
+        // `organization` — h-dashboard gates the whole `/units*`
+        // group on `role_or_permission:organization`, and there is
+        // no `manage_units` permission in either app. The handlers
+        // are stubs in this step; steps 5, 6, 9 and 10 fill them in.
+        route
+            .middleware(PermissionMiddleware::<User>::new(
+                PermissionRegistrar::default(),
+                MiddlewareKind::Permission,
+                ["organization"],
+            ))
+            .group(|route| {
+                route.get("/units", units::index);
+                route.get("/units/create", units::create);
+                route.get("/units/chart", units::chart);
+                route.get("/units/{id}/edit", units::edit);
+                route.post("/units", units::store);
+                route.put("/units/{id}", units::update);
+                route.delete("/units/{id}", units::destroy);
             });
     });
 

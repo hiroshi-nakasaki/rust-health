@@ -97,7 +97,7 @@ people's `u_id` to NULL. Soft-delete: Laravel Rust 0.1.4 does not
 filter soft-deleted rows automatically — check `deleted_at IS NULL`
 explicitly (the destroy path does this for the linked user account).
 
-## Units section (steps 1–3 of 11 done)
+## Units section (steps 1–4 of 11 done)
 
 `Unit`, `UnitType`, `UnitTypeRelationship` and `Region` in
 `src/models/{unit,unit_type,region}.rs` (hierarchy via recursive CTE,
@@ -112,7 +112,12 @@ and sorts by `unit_name` (correlated subquery, same pattern as the
 other reference names). The personnel form and the list filter share
 `resources/js/components/UnitTreePicker.tsx` (select indented by
 depth, fed by `Unit::tree_options()`); the same component serves the
-unit form's `parent_id` in step 6. Tests in `tests/units.rs` and
+unit form's `parent_id` in step 6. `UnitPolicy` lives beside `Unit`
+(read and write: `organization`; ticket toggle:
+`manage_unit_tickets`); the seven `/units` routes are registered in
+`src/routes/web.rs` behind `PermissionMiddleware` (`organization`)
+with stub handlers in `src/http/handlers/units.rs` (placeholder
+strings; steps 5, 6, 9 and 10 fill them in). Tests in `tests/units.rs` and
 `tests/personnel.rs`. No organizational scope yet — that comes with
 step 8 (`user_units`); `setPrimaryUnit` after saving a person comes
 with step 7.

@@ -1,9 +1,11 @@
+use laravel::auth::policy;
 use laravel::db;
 use laravel::model::{BelongsTo, Faker, HasMany, IntoCreate, create, factory, model};
 use laravel::time::Timestamp;
 use serde::Serialize;
 
-use crate::models::{Person, Region, UnitType};
+use crate::models::{Person, Region, UnitType, User};
+use crate::support::authorization;
 
 /// Organizational unit (واحد). Mirrors h-dashboard's `Unit`
 /// (`units`): `id`, nullable `region_id` / `parent_id` /
@@ -230,6 +232,37 @@ impl Unit {
             }
         }
         Ok(out)
+    }
+}
+
+/// Authorization for the units section, backed by Spatie permissions.
+///
+/// h-dashboard gates the whole `/units*` group on
+/// `role_or_permission:organization` and has no `manage_units`
+/// permission — the same grant gates reading and writing here. Only
+/// the ticket-receiving toggle has its own gate,
+/// `manage_unit_tickets` (PHP comment #1679). Fail-closed, like
+/// `PersonPolicy`: no permission, no access. There is deliberately
+/// no organizational scope yet — `user_units` does not exist, so
+/// every holder of `organization` sees every unit until step 8
+/// adds the scope (see the units plan).
+pub struct UnitPolicy;
+
+#[policy]
+impl UnitPolicy {
+    /// Read units (list / chart): `organization`.
+    pub async fn view_units(user: &User) -> laravel::Result<bool> {
+        authorization::has_permission(user, "organization").await
+    }
+
+    /// Write units (create / edit / delete): `organization`.
+    pub async fn manage_units(user: &User) -> laravel::Result<bool> {
+        authorization::has_permission(user, "organization").await
+    }
+
+    /// Toggle whether a unit can receive tickets: `manage_unit_tickets`.
+    pub async fn manage_unit_tickets(user: &User) -> laravel::Result<bool> {
+        authorization::has_permission(user, "manage_unit_tickets").await
     }
 }
 

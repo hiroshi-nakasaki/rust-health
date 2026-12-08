@@ -321,7 +321,7 @@ permissions" below).
 - [x] Tests + documentation
 - [x] Roles and permissions with spatie/laravel-permission-rust (post-auth phase)
 - [x] Personnel section (10 tasks) — persons migration (phone, birth_date, hire_date, status + indexes), tahsils/estekhdams/semats/radifs reference tables with seeders, Person model with relations, PersonPolicy and /kargozini/persons routes, list with search/filter/sort/pagination, create/edit form with validation, hard delete behind manage_personnel, account-link display, sample seeder + feature tests
-- [x] Units section, steps 1–3 of 11 — unit tables + models (unit_types, unit_type_relationships, regions, units, hierarchy via recursive CTE), seeders (23 types, 30 relationships, 9 regions, 834 units), and `persons.u_id` with the unit column/filter/search/sort in the personnel list and the tree picker in the form
+- [x] Units section, steps 1–4 of 11 — unit tables + models (unit_types, unit_type_relationships, regions, units, hierarchy via recursive CTE), seeders (23 types, 30 relationships, 9 regions, 834 units), `persons.u_id` with the unit column/filter/search/sort in the personnel list and the tree picker in the form, and `UnitPolicy` + the seven `/units` routes (list, create, store, edit, update, destroy, chart) behind `organization`, with stub handlers to be filled in by steps 5, 6, 9 and 10
 
 ### Roles and permissions
 
@@ -400,6 +400,14 @@ explicitly.
   personnel list; the shared `UnitTreePicker.tsx` in the personnel
   form and the list filter. No organizational scope yet — that comes
   with step 8 (`user_units`).
+- **`UnitPolicy` + routes (step 4):** `UnitPolicy` beside `Unit`
+  (read and write: `organization`; ticket toggle:
+  `manage_unit_tickets`); the seven `/units` routes in
+  `src/routes/web.rs` behind `PermissionMiddleware` (`organization`),
+  with stub handlers in `src/http/handlers/units.rs` that return a
+  placeholder string — steps 5, 6, 9 and 10 fill them in. Tests in
+  `tests/units.rs` (policy per role, guest redirect, 403 without the
+  grant, 200 on all seven routes with it).
 
 ### Requirements
 

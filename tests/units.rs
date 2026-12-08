@@ -1,9 +1,11 @@
-use app::models::{Person, Region, Unit, UnitType, UnitTypeRelationship};
+use app::models::{Person, Region, Unit, UnitPolicy, UnitType, UnitTypeRelationship, User};
 use app::seeders;
 use app::support::national_code;
 use laravel::db;
 use laravel::model::create;
+use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
+use spatie_permission::PermissionRegistrar;
 
 // Units section, step 1 of 11: the `unit_types`,
 // `unit_type_relationships`, `regions`, and `units` tables and models —
@@ -475,6 +477,143 @@ async fn tree_options_orders_by_depth_with_paths(_app: Application) -> laravel::
     let root_at = positions.iter().position(|id| *id == root.id).unwrap();
     assert_eq!(positions[root_at + 1], child.id);
     assert_eq!(positions[root_at + 2], grandchild.id);
+
+    Ok(())
+}
+
+// Units section, step 4 of 11: `UnitPolicy` and the `/units` routes
+// behind `organization`. The handlers are stubs in this step, so a
+// 200 means the request reached the placeholder.
+
+/// A signed-in user with a person row, like the personnel tests.
+async fn seed_user() -> laravel::Result<User> {
+    let person = create!(Person::factory() {
+        n_code: "0012345679",
+        f_name: "کاربر",
+        l_name: "تستی",
+    })
+    .await?;
+
+    create!(User::factory() {
+        n_code: person.n_code,
+        password: "password",
+    })
+    .await
+}
+
+async fn login(app: &Application) -> laravel::Result<TestResponse> {
+    Ok(app
+        .post("/login")
+        .form([("n_code", "0012345679"), ("password", "password")])
+        .await)
+}
+
+async fn grant(user: &User, permission: &str) -> laravel::Result<()> {
+    let registrar = laravel::resolve::<PermissionRegistrar>().await?;
+    registrar.for_model(user)?.give_permission_to(permission).await?;
+    Ok(())
+}
+
+async fn assign_role(user: &User, role: &str) -> laravel::Result<()> {
+    let registrar = laravel::resolve::<PermissionRegistrar>().await?;
+    let role = registrar.find_role(role, "web", None).await?;
+    registrar.for_model(user)?.assign_role(&role).await?;
+    Ok(())
+}
+
+#[laravel::test]
+async fn unit_policy_read_and_write_need_organization(_app: Application) -> laravel::Result<()> {
+    let user = seed_user().await?;
+
+    assert!(!user.can(UnitPolicy::view_units, ()).await?);
+    assert!(!user.can(UnitPolicy::manage_units, ()).await?);
+    assert!(!user.can(UnitPolicy::manage_unit_tickets, ()).await?);
+
+    grant(&user, "organization").await?;
+    assert!(user.can(UnitPolicy::view_units, ()).await?);
+    assert!(user.can(UnitPolicy::manage_units, ()).await?);
+    // The ticket toggle has its own gate.
+    assert!(!user.can(UnitPolicy::manage_unit_tickets, ()).await?);
+
+    grant(&user, "manage_unit_tickets").await?;
+    assert!(user.can(UnitPolicy::manage_unit_tickets, ()).await?);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn unit_policy_unit_manager_can_read_write_and_toggle_tickets(_app: Application) -> laravel::Result<()> {
+    // `unit_manager` holds `organization` and `manage_unit_tickets`
+    // (see the permissions seeder), so all three abilities come from
+    // the one role.
+    let user = seed_user().await?;
+    assign_role(&user, "unit_manager").await?;
+
+    assert!(user.can(UnitPolicy::view_units, ()).await?);
+    assert!(user.can(UnitPolicy::manage_units, ()).await?);
+    assert!(user.can(UnitPolicy::manage_unit_tickets, ()).await?);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn unit_policy_expert_has_no_unit_access(_app: Application) -> laravel::Result<()> {
+    // `expert` holds neither `organization` nor `manage_unit_tickets`.
+    let user = seed_user().await?;
+    assign_role(&user, "expert").await?;
+
+    assert!(!user.can(UnitPolicy::view_units, ()).await?);
+    assert!(!user.can(UnitPolicy::manage_units, ()).await?);
+    assert!(!user.can(UnitPolicy::manage_unit_tickets, ()).await?);
+
+    Ok(())
+}
+
+// Like h-dashboard, where the units routes live inside the `auth`
+// group, a guest hitting any of them is sent to the login page.
+#[laravel::test]
+async fn guests_are_redirected_from_unit_routes(app: Application) {
+    app.get("/units").await.assert_redirect_to("/login");
+    app.get("/units/create").await.assert_redirect_to("/login");
+    app.get("/units/chart").await.assert_redirect_to("/login");
+    app.get("/units/1/edit").await.assert_redirect_to("/login");
+    app.post("/units").await.assert_redirect_to("/login");
+    app.put("/units/1").await.assert_redirect_to("/login");
+    app.delete("/units/1").await.assert_redirect_to("/login");
+}
+
+#[laravel::test]
+async fn users_without_organization_get_403(app: Application) -> laravel::Result<()> {
+    seed_user().await?;
+    let response = login(&app).await?;
+    response.assert_redirect_to("/");
+
+    app.get("/units").with_cookies_from(&response).await.assert_forbidden();
+    app.get("/units/chart")
+        .with_cookies_from(&response)
+        .await
+        .assert_forbidden();
+    app.post("/units").with_cookies_from(&response).await.assert_forbidden();
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn organization_users_reach_all_unit_routes(app: Application) -> laravel::Result<()> {
+    let user = seed_user().await?;
+    grant(&user, "organization").await?;
+    let response = login(&app).await?;
+    response.assert_redirect_to("/");
+
+    // The handlers are stubs in this step, so a 200 means the
+    // request reached the placeholder.
+    app.get("/units").with_cookies_from(&response).await.assert_ok();
+    app.get("/units/create").with_cookies_from(&response).await.assert_ok();
+    app.get("/units/chart").with_cookies_from(&response).await.assert_ok();
+    app.get("/units/1/edit").with_cookies_from(&response).await.assert_ok();
+    app.post("/units").with_cookies_from(&response).await.assert_ok();
+    app.put("/units/1").with_cookies_from(&response).await.assert_ok();
+    app.delete("/units/1").with_cookies_from(&response).await.assert_ok();
 
     Ok(())
 }

@@ -16,6 +16,6 @@ pub use radif::{Radif, RadifFactory};
 pub use region::{Region, RegionFactory};
 pub use semat::{Semat, SematFactory};
 pub use tahsil::{Tahsil, TahsilFactory};
-pub use unit::{Unit, UnitFactory, UnitTreeOption};
+pub use unit::{Unit, UnitFactory, UnitPolicy, UnitTreeOption};
 pub use unit_type::{UnitType, UnitTypeFactory, UnitTypeRelationship, UnitTypeRelationshipFactory};
 pub use user::{User, UserFactory, UserPolicy};
