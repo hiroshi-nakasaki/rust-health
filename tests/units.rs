@@ -605,8 +605,9 @@ async fn organization_users_reach_all_unit_routes(app: Application) -> laravel::
     let response = login(&app).await?;
     response.assert_redirect_to("/");
 
-    // The handlers are stubs in this step, so a 200 means the
-    // request reached the placeholder.
+    // The index handler renders the real list page since step 5;
+    // the other handlers are still stubs, so a 200 means the request
+    // reached the placeholder.
     app.get("/units").with_cookies_from(&response).await.assert_ok();
     app.get("/units/create").with_cookies_from(&response).await.assert_ok();
     app.get("/units/chart").with_cookies_from(&response).await.assert_ok();
@@ -614,6 +615,375 @@ async fn organization_users_reach_all_unit_routes(app: Application) -> laravel::
     app.post("/units").with_cookies_from(&response).await.assert_ok();
     app.put("/units/1").with_cookies_from(&response).await.assert_ok();
     app.delete("/units/1").with_cookies_from(&response).await.assert_ok();
+
+    Ok(())
+}
+
+// Step 5 of 11: the units list — search, filters, sorting,
+// pagination, and the `units/Index` page.
+
+/// A signed-in user who can read the units list.
+async fn list_user() -> laravel::Result<User> {
+    let user = seed_user().await?;
+    grant(&user, "organization").await?;
+    Ok(user)
+}
+
+/// Percent-encode a query value: the test client's `http::Uri` needs
+/// ASCII, so Persian text goes in encoded.
+fn encode(value: &str) -> String {
+    let mut encoded = String::new();
+    for byte in value.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => encoded.push(*byte as char),
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
+}
+
+async fn create_unit(name: &str) -> laravel::Result<Unit> {
+    create!(Unit {
+        name: name.to_string(),
+        unit_type: UnitType::factory(),
+    })
+    .await
+}
+
+#[laravel::test]
+async fn units_list_shows_relation_names(app: Application) -> laravel::Result<()> {
+    let user = list_user().await?;
+    let unit_type = create!(UnitType {
+        name: "بیمارستان".to_string(),
+    })
+    .await?;
+    let region = create!(Region {
+        name: "زنجان".to_string(),
+        region_type: "county".to_string(),
+    })
+    .await?;
+    let parent = create_unit("واحد بالادستی").await?;
+    create!(Unit {
+        name: "واحد تستی".to_string(),
+        description: Some("توضیح تستی".to_string()),
+        unit_type_id: Some(unit_type.id),
+        region_id: Some(region.id),
+        parent_id: Some(parent.id),
+        can_receive_tickets: true,
+    })
+    .await?;
+
+    app.get(format!("/units?search={}", encode("تستی")))
+        .acting_as(&user)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("units/Index")
+        .satisfies("units.total", |total: u64| total == 1)
+        .first("units.data", |row| {
+            row.equals("name", "واحد تستی")
+                .equals("description", "توضیح تستی")
+                .equals("unit_type_name", "بیمارستان")
+                .equals("region_name", "زنجان")
+                .equals("parent_name", "واحد بالادستی")
+                .equals("can_receive_tickets", true)
+                .equals("is_active", true)
+                .etc()
+        });
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn units_search_matches_name_words(app: Application) -> laravel::Result<()> {
+    let user = list_user().await?;
+    create_unit("مرکز بهداشت شمال").await?;
+    create_unit("مرکز بهداشت جنوب").await?;
+
+    let search = |query: &str| app.get(format!("/units?search={}", encode(query))).acting_as(&user);
+
+    search("مرکز")
+        .await
+        .assert_inertia()
+        .satisfies("units.total", |total: u64| total == 2);
+
+    // Both words must match the same row, in either order.
+    search("مرکز شمال")
+        .await
+        .assert_inertia()
+        .satisfies("units.total", |total: u64| total == 1)
+        .first("units.data", |row| row.equals("name", "مرکز بهداشت شمال").etc());
+
+    search("شمال مرکز")
+        .await
+        .assert_inertia()
+        .satisfies("units.total", |total: u64| total == 1);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn units_filters_narrow_the_list(app: Application) -> laravel::Result<()> {
+    let user = list_user().await?;
+    let unit_type = create!(UnitType {
+        name: "بیمارستان".to_string(),
+    })
+    .await?;
+    let region = create!(Region {
+        name: "زنجان".to_string(),
+        region_type: "county".to_string(),
+    })
+    .await?;
+    let parent = create_unit("واحد بالادستی").await?;
+    let matching = create!(Unit {
+        name: "واحد فیلتر".to_string(),
+        unit_type_id: Some(unit_type.id),
+        region_id: Some(region.id),
+        parent_id: Some(parent.id),
+    })
+    .await?;
+    // A second unit with none of the matching references, and
+    // inactive, so each filter can only match the first one.
+    create!(Unit {
+        name: "واحد دیگر".to_string(),
+        unit_type: UnitType::factory(),
+        is_active: false,
+    })
+    .await?;
+
+    for (param, id) in [
+        ("filter_unit_type_id", unit_type.id),
+        ("filter_region_id", region.id),
+        ("filter_parent_id", parent.id),
+    ] {
+        app.get(format!("/units?{param}={id}"))
+            .acting_as(&user)
+            .await
+            .assert_ok()
+            .assert_inertia()
+            .satisfies("units.total", |total: u64| total == 1)
+            .first("units.data", |row| row.equals("id", matching.id).etc());
+    }
+
+    // The parent unit and the seed user's unit (the `Person`
+    // factory gives every person a unit) are active too, so the
+    // active list holds three rows, and the inactive list holds only
+    // the other unit.
+    app.get("/units?filter_is_active=1")
+        .acting_as(&user)
+        .await
+        .assert_inertia()
+        .satisfies("units.total", |total: u64| total == 3)
+        .satisfies("units.data", |rows: Vec<serde_json::Value>| {
+            rows.iter().any(|row| row["id"] == matching.id) && rows.iter().all(|row| row["name"] != "واحد دیگر")
+        });
+
+    app.get("/units?filter_is_active=0")
+        .acting_as(&user)
+        .await
+        .assert_inertia()
+        .satisfies("units.total", |total: u64| total == 1)
+        .first("units.data", |row| row.equals("name", "واحد دیگر").etc());
+
+    // An unknown status value means "all units" instead of failing
+    // the page — the parent unit and the seed user's unit are rows
+    // too, so there are four.
+    app.get("/units?filter_is_active=bogus")
+        .acting_as(&user)
+        .await
+        .assert_inertia()
+        .satisfies("units.total", |total: u64| total == 4)
+        .equals("filters.filter_is_active", None::<bool>);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn units_sorting_uses_the_allowlist(app: Application) -> laravel::Result<()> {
+    let user = list_user().await?;
+    let type_alef = create!(UnitType {
+        name: "الف".to_string(),
+    })
+    .await?;
+    let type_beh = create!(UnitType { name: "ب".to_string() }).await?;
+    let region_alef = create!(Region {
+        name: "الف".to_string(),
+        region_type: "county".to_string(),
+    })
+    .await?;
+    let region_beh = create!(Region {
+        name: "ب".to_string(),
+        region_type: "county".to_string(),
+    })
+    .await?;
+    let parent_alef = create_unit("الف").await?;
+    let parent_beh = create_unit("ب").await?;
+    // The shared first word narrows the list to these two rows; each
+    // row carries the "الف" reference in one column and "ب" in the
+    // others, so the sort direction decides which comes first.
+    let first = create!(Unit {
+        name: "مرتب اول".to_string(),
+        unit_type_id: Some(type_alef.id),
+        region_id: Some(region_beh.id),
+        parent_id: Some(parent_alef.id),
+    })
+    .await?;
+    let second = create!(Unit {
+        name: "مرتب دوم".to_string(),
+        unit_type_id: Some(type_beh.id),
+        region_id: Some(region_alef.id),
+        parent_id: Some(parent_beh.id),
+    })
+    .await?;
+
+    // The shared first word narrows the list to these two rows.
+    let list = |query: &str| {
+        app.get(format!("/units?search={}&{query}", encode("مرتب")))
+            .acting_as(&user)
+    };
+
+    list("sort=name&direction=desc")
+        .await
+        .assert_inertia()
+        .first("units.data", |row| row.equals("id", second.id).etc());
+
+    list("sort=name&direction=asc")
+        .await
+        .assert_inertia()
+        .first("units.data", |row| row.equals("id", first.id).etc());
+
+    list("sort=unit_type_name&direction=asc")
+        .await
+        .assert_inertia()
+        .first("units.data", |row| row.equals("id", first.id).etc());
+
+    list("sort=unit_type_name&direction=desc")
+        .await
+        .assert_inertia()
+        .first("units.data", |row| row.equals("id", second.id).etc());
+
+    list("sort=region_name&direction=asc")
+        .await
+        .assert_inertia()
+        .first("units.data", |row| row.equals("id", second.id).etc());
+
+    list("sort=region_name&direction=desc")
+        .await
+        .assert_inertia()
+        .first("units.data", |row| row.equals("id", first.id).etc());
+
+    list("sort=parent_name&direction=asc")
+        .await
+        .assert_inertia()
+        .first("units.data", |row| row.equals("id", first.id).etc());
+
+    list("sort=parent_name&direction=desc")
+        .await
+        .assert_inertia()
+        .first("units.data", |row| row.equals("id", second.id).etc());
+
+    // An unknown column falls back to `id` ascending — the first-created
+    // row comes first — and an unknown direction falls back to `asc`.
+    list("sort=bogus")
+        .await
+        .assert_inertia()
+        .first("units.data", |row| row.equals("id", first.id).etc())
+        .equals("filters.sort", "id");
+
+    list("sort=name&direction=bogus")
+        .await
+        .assert_inertia()
+        .first("units.data", |row| row.equals("id", first.id).etc())
+        .equals("filters.direction", "asc");
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn units_pagination_defaults_to_twenty_and_honors_per_page(app: Application) -> laravel::Result<()> {
+    let user = list_user().await?;
+    // Twenty-five units here, plus the seed user's unit from the
+    // `Person` factory — 26 rows, which still pages 2 / 3 / 1 at
+    // 20 / 10 / 50 per page.
+    for index in 0..25 {
+        create!(Unit {
+            name: format!("واحد {index}"),
+            unit_type: UnitType::factory(),
+        })
+        .await?;
+    }
+
+    let list = |query: &str| app.get(format!("/units{query}")).acting_as(&user);
+
+    list("")
+        .await
+        .assert_inertia()
+        .satisfies("units.last_page", |page: u64| page == 2)
+        .satisfies("units.current_page", |page: u64| page == 1)
+        .equals("filters.per_page", 20);
+
+    list("?per_page=10")
+        .await
+        .assert_inertia()
+        .satisfies("units.last_page", |page: u64| page == 3);
+
+    list("?per_page=50")
+        .await
+        .assert_inertia()
+        .satisfies("units.last_page", |page: u64| page == 1);
+
+    // Outside 10 / 20 / 50, or not a number at all, the page size falls
+    // back to 20 instead of failing the page.
+    list("?per_page=99")
+        .await
+        .assert_inertia()
+        .satisfies("units.last_page", |page: u64| page == 2)
+        .equals("filters.per_page", 20);
+
+    list("?per_page=abc")
+        .await
+        .assert_inertia()
+        .satisfies("units.last_page", |page: u64| page == 2)
+        .equals("filters.per_page", 20);
+
+    list("?page=2")
+        .await
+        .assert_inertia()
+        .satisfies("units.current_page", |page: u64| page == 2);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn units_list_page_includes_filter_options(app: Application) -> laravel::Result<()> {
+    let user = list_user().await?;
+    let unit_type = create!(UnitType {
+        name: "بیمارستان".to_string(),
+    })
+    .await?;
+    let region = create!(Region {
+        name: "زنجان".to_string(),
+        region_type: "county".to_string(),
+    })
+    .await?;
+    let parent = create_unit("ریشه").await?;
+    create_unit("فرزند").await?;
+
+    app.get("/units")
+        .acting_as(&user)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("units/Index")
+        .satisfies("unit_types", |types: Vec<serde_json::Value>| {
+            types.iter().any(|row| row["id"] == unit_type.id)
+        })
+        .satisfies("regions", |regions: Vec<serde_json::Value>| {
+            regions.iter().any(|row| row["id"] == region.id)
+        })
+        .satisfies("parents", |parents: Vec<serde_json::Value>| {
+            parents.iter().any(|row| row["id"] == parent.id)
+        });
 
     Ok(())
 }

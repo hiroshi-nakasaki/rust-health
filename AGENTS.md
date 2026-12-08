@@ -97,7 +97,7 @@ people's `u_id` to NULL. Soft-delete: Laravel Rust 0.1.4 does not
 filter soft-deleted rows automatically — check `deleted_at IS NULL`
 explicitly (the destroy path does this for the linked user account).
 
-## Units section (steps 1–4 of 11 done)
+## Units section (steps 1–5 of 11 done)
 
 `Unit`, `UnitType`, `UnitTypeRelationship` and `Region` in
 `src/models/{unit,unit_type,region}.rs` (hierarchy via recursive CTE,
@@ -115,9 +115,15 @@ depth, fed by `Unit::tree_options()`); the same component serves the
 unit form's `parent_id` in step 6. `UnitPolicy` lives beside `Unit`
 (read and write: `organization`; ticket toggle:
 `manage_unit_tickets`); the seven `/units` routes are registered in
-`src/routes/web.rs` behind `PermissionMiddleware` (`organization`)
-with stub handlers in `src/http/handlers/units.rs` (placeholder
-strings; steps 5, 6, 9 and 10 fill them in). Tests in `tests/units.rs` and
+`src/routes/web.rs` behind `PermissionMiddleware` (`organization`).
+Step 5 filled in the `index` handler (`src/http/handlers/units.rs`)
+and the list page (`resources/js/pages/units/Index.tsx`): search in
+`name`, type / region / parent / status filters, allowlisted sorting
+(`id`, `name`, `unit_type_name`, `region_name`, `parent_name` — the
+parent sort uses an aliased correlated subquery since the table is
+`units` itself), pagination 20 with 10/20/50 options, h-dashboard
+columns; the create/edit form (step 6), delete/toggle (step 9) and
+chart (step 10) handlers are still stubs. Tests in `tests/units.rs` and
 `tests/personnel.rs`. No organizational scope yet — that comes with
 step 8 (`user_units`); `setPrimaryUnit` after saving a person comes
 with step 7.

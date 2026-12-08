@@ -321,7 +321,7 @@ permissions" below).
 - [x] Tests + documentation
 - [x] Roles and permissions with spatie/laravel-permission-rust (post-auth phase)
 - [x] Personnel section (10 tasks) — persons migration (phone, birth_date, hire_date, status + indexes), tahsils/estekhdams/semats/radifs reference tables with seeders, Person model with relations, PersonPolicy and /kargozini/persons routes, list with search/filter/sort/pagination, create/edit form with validation, hard delete behind manage_personnel, account-link display, sample seeder + feature tests
-- [x] Units section, steps 1–4 of 11 — unit tables + models (unit_types, unit_type_relationships, regions, units, hierarchy via recursive CTE), seeders (23 types, 30 relationships, 9 regions, 834 units), `persons.u_id` with the unit column/filter/search/sort in the personnel list and the tree picker in the form, and `UnitPolicy` + the seven `/units` routes (list, create, store, edit, update, destroy, chart) behind `organization`, with stub handlers to be filled in by steps 5, 6, 9 and 10
+- [x] Units section, steps 1–5 of 11 — unit tables + models (unit_types, unit_type_relationships, regions, units, hierarchy via recursive CTE), seeders (23 types, 30 relationships, 9 regions, 834 units), `persons.u_id` with the unit column/filter/search/sort in the personnel list and the tree picker in the form, `UnitPolicy` + the seven `/units` routes (list, create, store, edit, update, destroy, chart) behind `organization`, and the units list handler + `units/Index` page (name search, type / region / parent / status filters, allowlisted sorting incl. `parent_name` via an aliased correlated subquery, pagination 20 with 10/20/50 options); the remaining handlers are still stubs, filled in by steps 6, 9 and 10
 
 ### Roles and permissions
 
@@ -408,6 +408,18 @@ explicitly.
   placeholder string — steps 5, 6, 9 and 10 fill them in. Tests in
   `tests/units.rs` (policy per role, guest redirect, 403 without the
   grant, 200 on all seven routes with it).
+- **List handler + page (step 5):** `units::index` in
+  `src/http/handlers/units.rs` and `resources/js/pages/units/Index.tsx`
+  — search in `name` (LIKE, every word must match), filters for unit
+  type / region / parent / status, allowlisted sorting (`id`, `name`,
+  `unit_type_name`, `region_name`, `parent_name`; the relation names
+  come from eager-loaded `BelongsTo` relations and correlated
+  subqueries, the parent one aliased since the table is `units`
+  itself), pagination 20 with 10/20/50 options; columns like
+  h-dashboard (name, description, unit type, region, parent unit,
+  ticket acceptance, status). No organizational scope yet — that comes
+  with step 8 (`user_units`); the ticket toggle and delete come with
+  step 9.
 
 ### Requirements
 
