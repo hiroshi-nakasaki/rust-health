@@ -2,6 +2,7 @@ use app::models::{Person, Region, Unit, UnitPolicy, UnitType, UnitTypeRelationsh
 use app::seeders;
 use app::support::access;
 use app::support::national_code;
+use app::support::unit_deletion;
 use laravel::db::{self, col, values};
 use laravel::model::{create, joined};
 use laravel::testing::TestResponse;
@@ -610,6 +611,8 @@ async fn guests_are_redirected_from_unit_routes(app: Application) {
     app.post("/units").await.assert_redirect_to("/login");
     app.put("/units/1").await.assert_redirect_to("/login");
     app.delete("/units/1").await.assert_redirect_to("/login");
+    app.post("/units/1/set-inactive").await.assert_redirect_to("/login");
+    app.post("/units/1/toggle-tickets").await.assert_redirect_to("/login");
 }
 
 #[laravel::test]
@@ -640,10 +643,14 @@ async fn organization_users_reach_all_unit_routes(app: Application) -> laravel::
     // validate, so an empty form is rejected with field errors
     // instead of reaching a placeholder. The chart handler is still
     // a stub (step 10), so a 200 means the request reached it.
-    let unit = create_unit("واحد تستی").await?;
-    // Step 8: the edit form only loads for a unit inside the
-    // caller's accessible set.
-    attach_to(&user, unit.id).await?;
+    // The child unit, the store/update forms and the delete all run
+    // against a unit inside the caller's accessible set (step 8).
+    // Step 9: the unit itself must carry no accounts, or the
+    // destroy handler refuses the delete — so the membership sits
+    // on the parent and the unit is in scope through it.
+    let parent = create_unit("واحد بالادستی").await?;
+    attach_to(&user, parent.id).await?;
+    let unit = make_unit_under("واحد تستی", parent.id).await?;
 
     app.get("/units").with_cookies_from(&response).await.assert_ok();
     app.get("/units/create").with_cookies_from(&response).await.assert_ok();
@@ -662,10 +669,14 @@ async fn organization_users_reach_all_unit_routes(app: Application) -> laravel::
         .from(&format!("/units/{}/edit", unit.id))
         .await
         .assert_redirect_back_with_errors(&["name", "unit_type_id", "parent_id"]);
+    // Step 9: destroy is a real handler now — deleting a unit with
+    // no dependencies redirects to the list with a success flash,
+    // instead of reaching the old placeholder.
     app.delete(format!("/units/{}", unit.id))
         .with_cookies_from(&response)
         .await
-        .assert_ok();
+        .assert_redirect_to("/units");
+    assert!(Unit::query().find(unit.id).await?.is_none());
 
     Ok(())
 }
@@ -2243,6 +2254,359 @@ async fn edit_form_prefills_province_id_from_the_stored_region(app: Application)
         .assert_inertia()
         .component("units/Edit")
         .equals("unit.province_id", province.id);
+
+    Ok(())
+}
+
+// Units section, step 9 of 11: delete + deactivate + ticket toggle
+// — the impact service (`crate::support::unit_deletion`, the
+// equivalent of h-dashboard's `UnitDeletionService`), the `destroy`
+// handler for `DELETE /units/{id}`, `set_inactive` and the
+// `toggle_tickets` gate (`manage_unit_tickets`), and the buttons on
+// the list page.
+
+#[laravel::test]
+async fn unit_deletion_impact_counts_children_persons_and_accounts(_app: Application) -> laravel::Result<()> {
+    let unit = create_unit("واحد تستی").await?;
+    let child = make_unit_under("فرزند", unit.id).await?;
+    let person = create!(Person {
+        n_code: national_code::with_check_digit(123_456_789),
+        f_name: "سارا".to_string(),
+        l_name: "احمدی".to_string(),
+        u_id: Some(unit.id),
+    })
+    .await?;
+    // One live account on the unit...
+    let user = seed_user().await?;
+    attach_to(&user, unit.id).await?;
+    // ...and one soft-deleted account, which must not count
+    // (decision 11: `deleted_at IS NULL` is explicit).
+    let gone = seed_user_with(&national_code::with_check_digit(123_456_788)).await?;
+    attach_to(&gone, unit.id).await?;
+    db::table("users")
+        .filter(col("id").eq(gone.id))
+        .update(values! { deleted_at: laravel::now() })
+        .await?;
+
+    let impact = unit_deletion::impact(&unit).await?;
+    assert_eq!(impact.children, 1);
+    assert_eq!(impact.persons, 1);
+    assert_eq!(impact.accounts, 1);
+    assert!(!impact.is_clear());
+    assert_eq!(
+        unit_deletion::describe_impact(&impact),
+        "امکان حذف این واحد وجود ندارد؛ این واحد هنوز دارد: 1 زیرمجموعه، 1 پرسنل، 1 حساب کاربری. ابتدا آن‌ها را به واحد دیگری منتقل کنید یا واحد را غیرفعال کنید."
+    );
+
+    // A unit with no dependencies is clear — and so is the child,
+    // which has no children of its own.
+    let clean = unit_deletion::impact(&child).await?;
+    assert!(clean.is_clear());
+    assert!(clean.blockers().is_empty());
+    assert_eq!(person.u_id, Some(unit.id));
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn destroy_rejects_a_unit_with_a_child(app: Application) -> laravel::Result<()> {
+    let user = write_user().await?;
+    let parent = create_unit("واحد بالادستی").await?;
+    let child = make_unit_under("فرزند", parent.id).await?;
+    attach_to(&user, parent.id).await?;
+
+    let response = login(&app).await?;
+    response.assert_redirect_to("/");
+
+    // The children guard has its own message (PHP's `deleteUnit`),
+    // before the impact service runs.
+    app.delete(format!("/units/{}", parent.id))
+        .with_cookies_from(&response)
+        .follow_redirects()
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("units/Index")
+        .flash("error", "امکان حذف واحدی که زیرمجموعه دارد وجود ندارد.");
+
+    assert!(Unit::query().find(parent.id).await?.is_some());
+    assert!(Unit::query().find(child.id).await?.is_some());
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn destroy_rejects_a_unit_with_a_person(app: Application) -> laravel::Result<()> {
+    let user = write_user().await?;
+    let unit = create_unit("مرکز بهداشت").await?;
+    attach_to(&user, unit.id).await?;
+    let person = create!(Person {
+        n_code: national_code::with_check_digit(123_456_789),
+        f_name: "سارا".to_string(),
+        l_name: "احمدی".to_string(),
+        u_id: Some(unit.id),
+    })
+    .await?;
+
+    let response = login(&app).await?;
+    response.assert_redirect_to("/");
+
+    app.delete(format!("/units/{}", unit.id))
+        .with_cookies_from(&response)
+        .follow_redirects()
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("units/Index")
+        .flash(
+            "error",
+            "امکان حذف این واحد وجود ندارد؛ این واحد هنوز دارد: 1 پرسنل، 1 حساب کاربری. ابتدا آن‌ها را به واحد دیگری منتقل کنید یا واحد را غیرفعال کنید.",
+        );
+
+    // The delete was refused, so the person keeps their unit — the
+    // FK's `ON DELETE SET NULL` never ran. The account blocker is
+    // the actor's own membership on the unit.
+    assert!(Unit::query().find(unit.id).await?.is_some());
+    assert_eq!(Person::query().find_or_fail(person.id).await?.u_id, Some(unit.id));
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn destroy_rejects_a_unit_with_an_account(app: Application) -> laravel::Result<()> {
+    let user = write_user().await?;
+    let unit = create_unit("مرکز بهداشت").await?;
+    attach_to(&user, unit.id).await?;
+
+    let response = login(&app).await?;
+    response.assert_redirect_to("/");
+
+    // The actor's own membership is an account on the unit, so the
+    // delete is refused with the impact message.
+    app.delete(format!("/units/{}", unit.id))
+        .with_cookies_from(&response)
+        .follow_redirects()
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("units/Index")
+        .flash(
+            "error",
+            "امکان حذف این واحد وجود ندارد؛ این واحد هنوز دارد: 1 حساب کاربری. ابتدا آن‌ها را به واحد دیگری منتقل کنید یا واحد را غیرفعال کنید.",
+        );
+
+    assert!(Unit::query().find(unit.id).await?.is_some());
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn destroy_ignores_a_soft_deleted_account(app: Application) -> laravel::Result<()> {
+    let user = write_user().await?;
+    let parent = create_unit("واحد بالادستی").await?;
+    // The unit is in scope through the parent, but the actor has no
+    // membership on the unit itself — so the only account on it is
+    // the soft-deleted one below.
+    let unit = make_unit_under("مرکز بهداشت", parent.id).await?;
+    attach_to(&user, parent.id).await?;
+    let gone = seed_user_with(&national_code::with_check_digit(123_456_788)).await?;
+    attach_to(&gone, unit.id).await?;
+    db::table("users")
+        .filter(col("id").eq(gone.id))
+        .update(values! { deleted_at: laravel::now() })
+        .await?;
+
+    let response = login(&app).await?;
+    response.assert_redirect_to("/");
+
+    app.delete(format!("/units/{}", unit.id))
+        .with_cookies_from(&response)
+        .follow_redirects()
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("units/Index")
+        .flash("status", "مرکز بهداشت حذف شد.");
+
+    assert!(Unit::query().find(unit.id).await?.is_none());
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn destroy_deletes_a_unit_with_no_dependencies(app: Application) -> laravel::Result<()> {
+    let user = write_user().await?;
+    let parent = create_unit("واحد بالادستی").await?;
+    let unit = make_unit_under("مرکز بهداشت", parent.id).await?;
+    attach_to(&user, parent.id).await?;
+    // A person on another unit: the delete must not touch them.
+    let other = create_unit("واحد دیگر").await?;
+    let person = create!(Person {
+        n_code: national_code::with_check_digit(123_456_789),
+        f_name: "سارا".to_string(),
+        l_name: "احمدی".to_string(),
+        u_id: Some(other.id),
+    })
+    .await?;
+
+    let response = login(&app).await?;
+    response.assert_redirect_to("/");
+
+    app.delete(format!("/units/{}", unit.id))
+        .with_cookies_from(&response)
+        .follow_redirects()
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("units/Index")
+        .flash("status", "مرکز بهداشت حذف شد.");
+
+    assert!(Unit::query().find(unit.id).await?.is_none());
+    assert!(Unit::query().find(parent.id).await?.is_some());
+    assert_eq!(Person::query().find_or_fail(person.id).await?.u_id, Some(other.id));
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn set_inactive_flips_the_status(app: Application) -> laravel::Result<()> {
+    let user = write_user().await?;
+    let unit = create_unit("واحد تستی").await?;
+    attach_to(&user, unit.id).await?;
+
+    let response = login(&app).await?;
+    response.assert_redirect_to("/");
+
+    // Deactivate with the "0" value, like the list page sends.
+    app.post(format!("/units/{}/set-inactive", unit.id))
+        .with_cookies_from(&response)
+        .form([("active", "0")])
+        .follow_redirects()
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("units/Index")
+        .flash("status", "واحد «واحد تستی» غیرفعال شد.");
+    assert!(!Unit::query().find_or_fail(unit.id).await?.is_active);
+
+    // Re-activate with the "1" value.
+    app.post(format!("/units/{}/set-inactive", unit.id))
+        .with_cookies_from(&response)
+        .form([("active", "1")])
+        .follow_redirects()
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("units/Index")
+        .flash("status", "واحد «واحد تستی» فعال شد.");
+    assert!(Unit::query().find_or_fail(unit.id).await?.is_active);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn toggle_tickets_needs_manage_unit_tickets(app: Application) -> laravel::Result<()> {
+    let user = write_user().await?;
+    let unit = create_unit("واحد تستی").await?;
+    attach_to(&user, unit.id).await?;
+
+    let response = login(&app).await?;
+    response.assert_redirect_to("/");
+
+    // `organization` alone is not enough: the toggle has its own
+    // gate (PHP comment #1679).
+    app.post(format!("/units/{}/toggle-tickets", unit.id))
+        .with_cookies_from(&response)
+        .await
+        .assert_forbidden();
+    assert!(!Unit::query().find_or_fail(unit.id).await?.can_receive_tickets);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn toggle_tickets_flips_the_flag(app: Application) -> laravel::Result<()> {
+    let user = ticket_user().await?;
+    let unit = create_unit("واحد تستی").await?;
+    attach_to(&user, unit.id).await?;
+
+    let response = login(&app).await?;
+    response.assert_redirect_to("/");
+
+    app.post(format!("/units/{}/toggle-tickets", unit.id))
+        .with_cookies_from(&response)
+        .follow_redirects()
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("units/Index")
+        .flash("status", "واحد «واحد تستی» برای پذیرش تیکت فعال شد.");
+    assert!(Unit::query().find_or_fail(unit.id).await?.can_receive_tickets);
+
+    app.post(format!("/units/{}/toggle-tickets", unit.id))
+        .with_cookies_from(&response)
+        .follow_redirects()
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("units/Index")
+        .flash("status", "واحد «واحد تستی» برای پذیرش تیکت غیرفعال شد.");
+    assert!(!Unit::query().find_or_fail(unit.id).await?.can_receive_tickets);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn delete_deactivate_and_toggle_reject_units_outside_the_scope(app: Application) -> laravel::Result<()> {
+    let user = ticket_user().await?;
+    let inside = create_unit("واحد در دسترس").await?;
+    let outside = create_unit("واحد دیگر").await?;
+    attach_to(&user, inside.id).await?;
+
+    let response = login(&app).await?;
+    response.assert_redirect_to("/");
+
+    // The ticket gate passes for this user, so the 403s below come
+    // from the scope check, not the permission (issue #817).
+    app.delete(format!("/units/{}", outside.id))
+        .with_cookies_from(&response)
+        .await
+        .assert_forbidden();
+    app.post(format!("/units/{}/set-inactive", outside.id))
+        .with_cookies_from(&response)
+        .form([("active", "0")])
+        .await
+        .assert_forbidden();
+    app.post(format!("/units/{}/toggle-tickets", outside.id))
+        .with_cookies_from(&response)
+        .await
+        .assert_forbidden();
+
+    // Nothing changed on the outside unit.
+    let reloaded = Unit::query().find_or_fail(outside.id).await?;
+    assert!(reloaded.is_active);
+    assert!(!reloaded.can_receive_tickets);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn units_list_page_passes_can_manage_unit_tickets(app: Application) -> laravel::Result<()> {
+    let user = write_user().await?;
+    app.get("/units")
+        .acting_as(&user)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("units/Index")
+        .equals("can_manage_unit_tickets", false);
+
+    let ticket_holder = ticket_user_with(&national_code::with_check_digit(123_456_788)).await?;
+    app.get("/units")
+        .acting_as(&ticket_holder)
+        .await
+        .assert_inertia()
+        .equals("can_manage_unit_tickets", true);
 
     Ok(())
 }

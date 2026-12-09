@@ -9,13 +9,14 @@
 //! only the caller's accessible units, the form refuses an edited
 //! unit or a parent outside that set with 403, and the region comes
 //! from the caller's primary unit unless they are an admin (units
-//! plan, decision 12). Steps 9 and 10 fill in the remaining handlers
-//! (delete/impact, chart). A stub returns a placeholder string, so
-//! a 200 means the request reached the handler through the route
-//! table and the middleware.
+//! plan, decision 12). Step 9 fills in `destroy` (hard delete
+//! guarded by the impact service), `set_inactive` and
+//! `toggle_tickets`. Step 10 fills in the chart handler. A stub
+//! returns a placeholder string, so a 200 means the request reached
+//! the handler through the route table and the middleware.
 
 use laravel::auth::Authenticated;
-use laravel::db::{self, Order, col};
+use laravel::db::{self, Order, col, values};
 use laravel::inertia::{self, Page, props};
 use laravel::model::{create, update};
 use laravel::prelude::*;
@@ -25,6 +26,7 @@ use serde::Serialize;
 use crate::models::{Region, Unit, UnitPolicy, UnitType, UnitTypeRelationship, User};
 use crate::support::access;
 use crate::support::authorization;
+use crate::support::unit_deletion;
 
 /// Query-string filters for the units list.
 ///
@@ -167,6 +169,10 @@ pub async fn index(
     let unit_types = reference_options("unit_types").await?;
     let regions = reference_options("regions").await?;
     let parents = Unit::tree_options_in(&accessible_ids).await?;
+    // Step 9: the list page only renders the ticket-toggle button
+    // for actors who may use it — the handler enforces the same
+    // gate, this only hides the button.
+    let can_manage_unit_tickets = UnitPolicy::manage_unit_tickets(&user).await?;
 
     Ok(inertia::render(
         "units/Index",
@@ -185,6 +191,7 @@ pub async fn index(
             unit_types,
             regions,
             parents,
+            can_manage_unit_tickets,
         },
     ))
 }
@@ -565,8 +572,137 @@ pub async fn update(
     Ok(Redirect::to("/units"))
 }
 
-pub async fn destroy(Params(id): Params<i64>) -> String {
-    format!("units.destroy {id} (stub)")
+/// Delete a unit (step 9 of 11) — a hard delete, like h-dashboard:
+/// `units` has no soft deletes.
+///
+/// The route middleware already gates `organization`; this handler
+/// adds the scope check (`assertUnitInScope`, issue #817), then
+/// mirrors `deleteUnit()` in the Livewire list: an explicit
+/// children guard with its own message, then the impact service —
+/// refuse with `describe_impact` unless the impact is clear — then
+/// the delete. The `parent_id` FK is `restrict`, so a unit with
+/// children is rejected at the database level too; the impact
+/// service exists for the clear message and for counting persons
+/// and accounts, which the FK would silently orphan (`persons.u_id`
+/// is `ON DELETE SET NULL`, `user_units.unit_id` is `CASCADE`).
+/// The FK violation catch is the backstop for a child landing in
+/// the window between the check and the delete, like the personnel
+/// destroy path.
+pub async fn destroy(Params(id): Params<i64>, Authenticated(user): Authenticated<User>) -> laravel::Result<Redirect> {
+    let unit = Unit::query().find_or_fail(id).await?;
+    access::require_unit_in_scope(&user, unit.id, "شما مجاز به انجام این عملیات روی این واحد نیستید.").await?;
+
+    // #817: the explicit children guard (parity with
+    // `UnitController::destroy`) instead of relying on the
+    // swallowed FK exception below.
+    if db::table("units").filter(col("parent_id").eq(unit.id)).exists().await? {
+        inertia::flash("error", "امکان حذف واحدی که زیرمجموعه دارد وجود ندارد.")?;
+        return Ok(Redirect::to("/units"));
+    }
+
+    // #949: refuse, and say what is actually in the way.
+    let impact = unit_deletion::impact(&unit).await?;
+    if !impact.is_clear() {
+        inertia::flash("error", unit_deletion::describe_impact(&impact))?;
+        return Ok(Redirect::to("/units"));
+    }
+
+    let name = unit.name.clone();
+    if let Err(error) = unit.delete().await {
+        if db::is_foreign_key_violation(&error) {
+            inertia::flash("error", "امکان حذف واحدی که زیرمجموعه دارد وجود ندارد.")?;
+            return Ok(Redirect::to("/units"));
+        }
+        return Err(error);
+    }
+
+    inertia::flash("status", format!("{name} حذف شد."))?;
+    Ok(Redirect::to("/units"))
+}
+
+/// The target status for `set_inactive`: the form always sends
+/// the value — `"1"` to activate, `"0"` to deactivate (both parse
+/// to `bool`, see the framework's `parse_bool_str`).
+#[laravel::input]
+#[validate(authenticated)]
+pub struct SetInactive {
+    #[serde(default)]
+    pub active: bool,
+}
+
+/// Retire or re-activate a unit (step 9 of 11) — `setInactive()` in
+/// the Livewire list: `is_active` is written directly, no row is
+/// touched. Deactivation is the non-destructive way to retire a
+/// unit: `persons.u_id` stays set (a delete sets it to NULL) and
+/// `user_units` stays (a delete cascades it). What it does change
+/// is the caller's ancestors' view — `Unit::descendant_ids` only
+/// walks into active children, so a retired unit leaves its
+/// parents' subtree until it is re-activated.
+pub async fn set_inactive(
+    Params(id): Params<i64>,
+    Authenticated(user): Authenticated<User>,
+    Valid(form): Valid<SetInactive>,
+) -> laravel::Result<Redirect> {
+    let mut unit = Unit::query().find_or_fail(id).await?;
+    access::require_unit_in_scope(&user, unit.id, "شما مجاز به انجام این عملیات روی این واحد نیستید.").await?;
+
+    update!(unit { is_active: form.active }).await?;
+
+    let status = if form.active { "فعال" } else { "غیرفعال" };
+    inertia::flash("status", format!("واحد «{}» {status} شد.", unit.name))?;
+    Ok(Redirect::to("/units"))
+}
+
+/// Toggle whether a unit can receive tickets (step 9 of 11) —
+/// `toggleTicketCapability()` in the Livewire list.
+///
+/// The gate is `manage_unit_tickets`, not `organization` (PHP
+/// comment #1679): a holder of `organization` without it gets a
+/// 403, and the scope check still applies on top of it. The
+/// read-invert-save runs in one transaction with the row locked
+/// (#1849): two concurrent toggles cannot both read the same old
+/// value and have the loser overwrite the winner.
+pub async fn toggle_tickets(
+    Params(id): Params<i64>,
+    Authenticated(user): Authenticated<User>,
+) -> laravel::Result<Redirect> {
+    if !UnitPolicy::manage_unit_tickets(&user).await? {
+        laravel::abort!(403, "شما مجوز مدیریت تیکت‌ها را ندارید.");
+    }
+
+    let unit = Unit::query().find_or_fail(id).await?;
+    access::require_unit_in_scope(&user, unit.id, "شما مجاز به انجام این عملیات روی این واحد نیستید.").await?;
+
+    let toggled = db::transaction(async |_| {
+        let current: Option<bool> = db::table("units")
+            .filter(col("id").eq(unit.id))
+            .lock_for_update()
+            .value("can_receive_tickets")
+            .await?;
+        let Some(current) = current else {
+            return Ok(None);
+        };
+        let new = !current;
+        db::table("units")
+            .filter(col("id").eq(unit.id))
+            .update(values! { can_receive_tickets: new })
+            .await?;
+        Ok(Some(new))
+    })
+    .await?;
+
+    let Some(toggled) = toggled else {
+        inertia::flash("error", "واحد یافت نشد.")?;
+        return Ok(Redirect::to("/units"));
+    };
+
+    let status = if toggled {
+        "فعال شد"
+    } else {
+        "غیرفعال شد"
+    };
+    inertia::flash("status", format!("واحد «{}» برای پذیرش تیکت {status}.", unit.name))?;
+    Ok(Redirect::to("/units"))
 }
 
 pub async fn chart() -> &'static str {
