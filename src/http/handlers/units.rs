@@ -2,18 +2,23 @@
 //!
 //! Step 4 of 11 registers the routes and the `organization` gate.
 //! Step 5 fills in `index` — the units list with search, filters,
-//! allowlisted sorting and pagination. Steps 6, 9 and 10 fill in
-//! the remaining handlers (validation + create/edit form,
-//! delete/impact, chart). A stub returns a placeholder string, so a
-//! 200 means the request reached the handler through the route table
-//! and the middleware.
+//! allowlisted sorting and pagination. Step 6 fills in
+//! `create`/`store`/`edit`/`update` — the create/edit form with
+//! validation mirroring `saveUnit()` in h-dashboard. Steps 9 and 10
+//! fill in the remaining handlers (delete/impact, chart). A stub
+//! returns a placeholder string, so a 200 means the request reached
+//! the handler through the route table and the middleware.
 
+use laravel::auth::Authenticated;
 use laravel::db::{self, Order, col};
 use laravel::inertia::{self, Page, props};
+use laravel::model::{create, update};
 use laravel::prelude::*;
+use laravel::validation::invalid;
 use serde::Serialize;
 
-use crate::models::Unit;
+use crate::models::{Region, Unit, UnitPolicy, UnitType, UnitTypeRelationship, User};
+use crate::support::authorization;
 
 /// Query-string filters for the units list.
 ///
@@ -220,20 +225,241 @@ async fn reference_options(table: &str) -> laravel::Result<Vec<ReferenceOption>>
     db::table(table).order_by("name").get().await
 }
 
-pub async fn create() -> &'static str {
-    "units.create (stub)"
+/// The create-unit form (step 6 of 11).
+///
+/// Validation mirrors `saveUnit()` in h-dashboard (see the units
+/// plan): `name` required, `unit_type_id` required and existing,
+/// `region_id` nullable and existing, `parent_id` required unless
+/// the type is the ministry root type, `description` at most 20000
+/// characters. `lat`/`lng` are not in the web form — in PHP they are
+/// API-only — and `is_active` changes through its own toggle (step
+/// 9), not this form. `can_receive_tickets` is `#[fill(skip)]`: it
+/// is only written when the actor holds `manage_unit_tickets`
+/// (PHP comment #1679) — the handler sets it by hand, so a field
+/// the actor may not write is dropped, never overwritten.
+#[laravel::input(fills = Unit)]
+#[validate(authenticated)]
+pub struct StoreUnit {
+    #[validate(required, max_length(255))]
+    pub name: String,
+    #[validate(required, exists(UnitType::id))]
+    pub unit_type_id: i64,
+    #[validate(exists(Region::id))]
+    pub region_id: Option<i64>,
+    #[validate(required_unless(unit_type_id, 1), exists(Unit::id))]
+    pub parent_id: Option<i64>,
+    #[validate(max_length(20000))]
+    pub description: Option<String>,
+    /// An unchecked checkbox is not submitted at all, so the serde
+    /// default supplies `false` (see the validation guide's checkbox
+    /// note).
+    #[fill(skip)]
+    #[serde(default)]
+    pub can_receive_tickets: bool,
 }
 
-pub async fn store() -> &'static str {
-    "units.store (stub)"
+/// The edit-unit form: the same rules as `StoreUnit`. Nothing is
+/// immutable here — unlike the personnel form's `n_code`, every
+/// field of a unit may change on edit.
+#[laravel::input(fills = Unit)]
+#[validate(authenticated)]
+pub struct UpdateUnit {
+    #[validate(required, max_length(255))]
+    pub name: String,
+    #[validate(required, exists(UnitType::id))]
+    pub unit_type_id: i64,
+    #[validate(exists(Region::id))]
+    pub region_id: Option<i64>,
+    #[validate(required_unless(unit_type_id, 1), exists(Unit::id))]
+    pub parent_id: Option<i64>,
+    #[validate(max_length(20000))]
+    pub description: Option<String>,
+    #[fill(skip)]
+    #[serde(default)]
+    pub can_receive_tickets: bool,
 }
 
-pub async fn edit(Params(id): Params<i64>) -> String {
-    format!("units.edit {id} (stub)")
+/// One unit as the edit form receives it.
+#[derive(Serialize)]
+pub struct UnitFormData {
+    pub id: i64,
+    pub name: String,
+    pub unit_type_id: Option<i64>,
+    pub region_id: Option<i64>,
+    pub parent_id: Option<i64>,
+    pub description: Option<String>,
+    pub can_receive_tickets: bool,
 }
 
-pub async fn update(Params(id): Params<i64>) -> String {
-    format!("units.update {id} (stub)")
+impl From<&Unit> for UnitFormData {
+    fn from(unit: &Unit) -> Self {
+        Self {
+            id: unit.id,
+            name: unit.name.clone(),
+            unit_type_id: unit.unit_type_id,
+            region_id: unit.region_id,
+            parent_id: unit.parent_id,
+            description: unit.description.clone(),
+            can_receive_tickets: unit.can_receive_tickets,
+        }
+    }
+}
+
+/// The three server rules from `saveUnit()` that validation
+/// attributes cannot express, checked after `Valid` passes so the
+/// form round-trips with a field error instead of a 500:
+///
+/// 1. A root unit (`parent_id` null, so the type must be
+///    `ROOT_ID` — `required_unless` already forced a parent for
+///    every other type) may only be created by an admin, mirroring
+///    h-dashboard's `RootUnitPrivilege::allows()`. On update the
+///    rule only bites when the unit is *moved* to the root: a unit
+///    that is already a root stays editable by any holder of
+///    `organization`.
+/// 2. The parent's type must be allowed by the
+///    `unit_type_relationships` matrix for the child's type
+///    (`UnitTypeRelationship::allowsParentType` in PHP) — otherwise
+///    «واحد بالادستی انتخاب‌شده مجاز نیست.». A parent with no type
+///    matches no edge, so it is rejected the same way. The two
+///    intentional self-edges (`[22, 22]` ستادی under ستادی and
+///    `[17, 17]` فوریت under فوریت) pass this rule; the cycle rule
+///    below still stops a unit from sitting under itself.
+/// 3. A unit may not move under itself or one of its descendants
+///    (`structural_descendant_ids`, which includes the unit
+///    itself). Only an update can create a cycle — a new unit has
+///    no descendants — so `existing` is `None` on store.
+async fn check_server_rules(
+    user: &User,
+    unit_type_id: i64,
+    parent_id: Option<i64>,
+    existing: Option<&Unit>,
+) -> laravel::Result<()> {
+    if parent_id.is_none()
+        && existing.is_none_or(|unit| unit.parent_id.is_some())
+        && !authorization::has_role(user, "admin").await?
+    {
+        invalid!(parent_id => "ایجاد واحد ریشه فقط برای مدیر کل مجاز است.");
+    }
+
+    if let Some(parent_id) = parent_id {
+        let parent = Unit::query().find_or_fail(parent_id).await?;
+        let allowed = match parent.unit_type_id {
+            Some(parent_type_id) => UnitTypeRelationship::query()
+                .filter(UnitTypeRelationship::child_unit_type_id.eq(unit_type_id))
+                .filter(UnitTypeRelationship::allowed_parent_unit_type_id.eq(parent_type_id))
+                .first()
+                .await?
+                .is_some(),
+            None => false,
+        };
+        if !allowed {
+            invalid!(parent_id => "واحد بالادستی انتخاب‌شده مجاز نیست.");
+        }
+
+        if let Some(unit) = existing
+            && Unit::structural_descendant_ids(&[unit.id]).await?.contains(&parent_id)
+        {
+            invalid!(parent_id => "واحد نمی‌تواند زیر خودش یا یکی از زیرمجموعه‌های خودش قرار گیرد.");
+        }
+    }
+
+    Ok(())
+}
+
+/// The create-unit form (step 6 of 11). The ticket checkbox is only
+/// offered to actors who may write it — everyone else never sees
+/// the field, and the store handler drops a submitted value from
+/// them anyway.
+pub async fn create(Authenticated(user): Authenticated<User>) -> laravel::Result<Page> {
+    let unit_types = reference_options("unit_types").await?;
+    let regions = reference_options("regions").await?;
+    let parents = Unit::tree_options().await?;
+    let can_manage_unit_tickets = UnitPolicy::manage_unit_tickets(&user).await?;
+
+    Ok(inertia::render(
+        "units/Create",
+        props! {
+            unit_types,
+            regions,
+            parents,
+            can_manage_unit_tickets,
+            root_unit_type_id => UnitType::ROOT_ID,
+        },
+    ))
+}
+
+/// Store a new unit (step 6 of 11).
+pub async fn store(
+    Authenticated(user): Authenticated<User>,
+    Valid(form): Valid<StoreUnit>,
+) -> laravel::Result<Redirect> {
+    check_server_rules(&user, form.unit_type_id, form.parent_id, None).await?;
+
+    // The ticket flag is written only for holders of
+    // `manage_unit_tickets`; anyone else gets the default `false`,
+    // even if they submitted the checkbox (PHP comment #1679).
+    let can_receive_tickets = UnitPolicy::manage_unit_tickets(&user).await? && form.can_receive_tickets;
+
+    create!(Unit {
+        can_receive_tickets,
+        ..form
+    })
+    .await?;
+
+    inertia::flash("status", "واحد جدید با موفقیت ایجاد شد.")?;
+    Ok(Redirect::to("/units"))
+}
+
+/// The edit-unit form (step 6 of 11).
+pub async fn edit(Params(id): Params<i64>, Authenticated(user): Authenticated<User>) -> laravel::Result<Page> {
+    let unit = Unit::query().find_or_fail(id).await?;
+    let unit_types = reference_options("unit_types").await?;
+    let regions = reference_options("regions").await?;
+    let parents = Unit::tree_options().await?;
+    let can_manage_unit_tickets = UnitPolicy::manage_unit_tickets(&user).await?;
+
+    Ok(inertia::render(
+        "units/Edit",
+        props! {
+            unit => UnitFormData::from(&unit),
+            unit_types,
+            regions,
+            parents,
+            can_manage_unit_tickets,
+            root_unit_type_id => UnitType::ROOT_ID,
+        },
+    ))
+}
+
+/// Update a unit (step 6 of 11).
+pub async fn update(
+    Params(id): Params<i64>,
+    Authenticated(user): Authenticated<User>,
+    Valid(form): Valid<UpdateUnit>,
+) -> laravel::Result<Redirect> {
+    let mut unit = Unit::query().find_or_fail(id).await?;
+    check_server_rules(&user, form.unit_type_id, form.parent_id, Some(&unit)).await?;
+
+    // Without `manage_unit_tickets` the submitted flag is dropped
+    // and the stored value survives — the field is never overwritten
+    // with a value the actor may not write (PHP comment #1679).
+    // The explicit field keeps the current value, and `update!`
+    // only writes columns that changed, so this is a no-op write
+    // for actors without the permission.
+    let can_receive_tickets = if UnitPolicy::manage_unit_tickets(&user).await? {
+        form.can_receive_tickets
+    } else {
+        unit.can_receive_tickets
+    };
+
+    update!(unit {
+        can_receive_tickets,
+        ..form
+    })
+    .await?;
+
+    inertia::flash("status", "تغییرات واحد با موفقیت ذخیره شد.")?;
+    Ok(Redirect::to("/units"))
 }
 
 pub async fn destroy(Params(id): Params<i64>) -> String {

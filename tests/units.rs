@@ -605,16 +605,34 @@ async fn organization_users_reach_all_unit_routes(app: Application) -> laravel::
     let response = login(&app).await?;
     response.assert_redirect_to("/");
 
-    // The index handler renders the real list page since step 5;
-    // the other handlers are still stubs, so a 200 means the request
-    // reached the placeholder.
+    // The index handler renders the real list page since step 5, and
+    // create/edit render the real form since step 6; store/update
+    // validate, so an empty form is rejected with field errors
+    // instead of reaching a placeholder. The chart handler is still
+    // a stub (step 10), so a 200 means the request reached it.
+    let unit = create_unit("واحد تستی").await?;
+
     app.get("/units").with_cookies_from(&response).await.assert_ok();
     app.get("/units/create").with_cookies_from(&response).await.assert_ok();
     app.get("/units/chart").with_cookies_from(&response).await.assert_ok();
-    app.get("/units/1/edit").with_cookies_from(&response).await.assert_ok();
-    app.post("/units").with_cookies_from(&response).await.assert_ok();
-    app.put("/units/1").with_cookies_from(&response).await.assert_ok();
-    app.delete("/units/1").with_cookies_from(&response).await.assert_ok();
+    app.get(format!("/units/{}/edit", unit.id))
+        .with_cookies_from(&response)
+        .await
+        .assert_ok();
+    app.post("/units")
+        .with_cookies_from(&response)
+        .from("/units/create")
+        .await
+        .assert_redirect_back_with_errors(&["name", "unit_type_id", "parent_id"]);
+    app.put(format!("/units/{}", unit.id))
+        .with_cookies_from(&response)
+        .from(&format!("/units/{}/edit", unit.id))
+        .await
+        .assert_redirect_back_with_errors(&["name", "unit_type_id", "parent_id"]);
+    app.delete(format!("/units/{}", unit.id))
+        .with_cookies_from(&response)
+        .await
+        .assert_ok();
 
     Ok(())
 }
@@ -984,6 +1002,588 @@ async fn units_list_page_includes_filter_options(app: Application) -> laravel::R
         .satisfies("parents", |parents: Vec<serde_json::Value>| {
             parents.iter().any(|row| row["id"] == parent.id)
         });
+
+    Ok(())
+}
+
+// Step 6 of 11: the create/edit form — validation mirroring
+// `saveUnit()` in h-dashboard, the three server rules (parent-type
+// matrix, cycle guard, root only for admins), the ticket flag
+// gated on `manage_unit_tickets`, and the `units/Create` /
+// `units/Edit` pages.
+
+/// A signed-in user who can write units.
+async fn write_user() -> laravel::Result<User> {
+    let user = seed_user().await?;
+    grant(&user, "organization").await?;
+    Ok(user)
+}
+
+/// A signed-in user with a person row under a different national
+/// code, for tests that need two users at once — `seed_user` always
+/// uses the same code, so a second call would violate the unique
+/// `n_code` constraint.
+async fn seed_user_with(code: &str) -> laravel::Result<User> {
+    let person = create!(Person::factory() {
+        n_code: code,
+        f_name: "کاربر",
+        l_name: "دوم",
+    })
+    .await?;
+
+    create!(User::factory() {
+        n_code: person.n_code,
+        password: "password",
+    })
+    .await
+}
+
+async fn write_user_with(code: &str) -> laravel::Result<User> {
+    let user = seed_user_with(code).await?;
+    grant(&user, "organization").await?;
+    Ok(user)
+}
+
+/// A signed-in user who can also toggle ticket acceptance.
+async fn ticket_user() -> laravel::Result<User> {
+    let user = write_user().await?;
+    grant(&user, "manage_unit_tickets").await?;
+    Ok(user)
+}
+
+async fn ticket_user_with(code: &str) -> laravel::Result<User> {
+    let user = write_user_with(code).await?;
+    grant(&user, "manage_unit_tickets").await?;
+    Ok(user)
+}
+
+/// A ministry type and a child type with a matrix edge between them.
+/// The ids are whatever the database assigns — the `Person` factory
+/// already created one type, so these are not 1 and 2 — which is
+/// fine: only the seeded types carry the fixed `ROOT_ID = 1`.
+async fn create_type_matrix() -> laravel::Result<(UnitType, UnitType)> {
+    let ministry = create!(UnitType {
+        name: "وزارت بهداشت".to_string(),
+    })
+    .await?;
+    let university = create!(UnitType {
+        name: "دانشگاه علوم پزشکی".to_string(),
+    })
+    .await?;
+    create!(UnitTypeRelationship {
+        child_unit_type_id: university.id,
+        allowed_parent_unit_type_id: ministry.id,
+    })
+    .await?;
+    Ok((ministry, university))
+}
+
+/// The unit form as the browser submits it: a parent unit of the
+/// ministry type, a region, a description, and — unless the caller
+/// adds it — no ticket checkbox.
+fn unit_form(name: &str, unit_type_id: i64, parent_id: i64, region_id: i64) -> Vec<(String, String)> {
+    vec![
+        ("name".to_string(), name.to_string()),
+        ("unit_type_id".to_string(), unit_type_id.to_string()),
+        ("region_id".to_string(), region_id.to_string()),
+        ("parent_id".to_string(), parent_id.to_string()),
+        ("description".to_string(), "توضیح تستی".to_string()),
+    ]
+}
+
+fn set_unit_field(form: &mut [(String, String)], field: &str, value: &str) {
+    form.iter_mut()
+        .find(|(key, _)| key == field)
+        .expect("the form has the field")
+        .1 = value.to_string();
+}
+
+#[laravel::test]
+async fn unit_form_pages_render_with_options(app: Application) -> laravel::Result<()> {
+    let user = write_user().await?;
+    let (ministry, university) = create_type_matrix().await?;
+    let region = create!(Region {
+        name: "زنجان".to_string(),
+        region_type: "county".to_string(),
+    })
+    .await?;
+    let parent = create!(Unit {
+        name: "وزارت بهداشت".to_string(),
+        unit_type_id: Some(ministry.id),
+    })
+    .await?;
+
+    // The create form offers the ticket checkbox only to holders of
+    // `manage_unit_tickets`.
+    app.get("/units/create")
+        .acting_as(&user)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("units/Create")
+        .equals("can_manage_unit_tickets", false)
+        .equals("root_unit_type_id", 1)
+        .satisfies("unit_types", |types: Vec<serde_json::Value>| {
+            types.iter().any(|row| row["id"] == university.id)
+        })
+        .satisfies("regions", |regions: Vec<serde_json::Value>| {
+            regions.iter().any(|row| row["id"] == region.id)
+        })
+        .satisfies("parents", |parents: Vec<serde_json::Value>| {
+            parents.iter().any(|row| row["id"] == parent.id)
+        });
+
+    let ticket_holder = ticket_user_with(&national_code::with_check_digit(123_456_788)).await?;
+    app.get("/units/create")
+        .acting_as(&ticket_holder)
+        .await
+        .assert_inertia()
+        .equals("can_manage_unit_tickets", true);
+
+    // The edit form is prefilled with the unit's values.
+    app.get(format!("/units/{}/edit", parent.id))
+        .acting_as(&user)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("units/Edit")
+        .equals("unit.id", parent.id)
+        .equals("unit.name", "وزارت بهداشت")
+        .equals("unit.unit_type_id", ministry.id)
+        .equals("unit.parent_id", None::<i64>)
+        .equals("unit.can_receive_tickets", false);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn store_creates_a_unit_and_redirects_to_the_list(app: Application) -> laravel::Result<()> {
+    let user = ticket_user().await?;
+    let (ministry, university) = create_type_matrix().await?;
+    let region = create!(Region {
+        name: "زنجان".to_string(),
+        region_type: "county".to_string(),
+    })
+    .await?;
+    let parent = create!(Unit {
+        name: "وزارت بهداشت".to_string(),
+        unit_type_id: Some(ministry.id),
+    })
+    .await?;
+
+    let mut form = unit_form("دانشگاه علوم پزشکی زنجان", university.id, parent.id, region.id);
+    form.push(("can_receive_tickets".to_string(), "on".to_string()));
+
+    app.post("/units")
+        .acting_as(&user)
+        .from("/units/create")
+        .form(form)
+        .await
+        .assert_redirect_to("/units");
+
+    let unit = Unit::query()
+        .filter(Unit::name.eq("دانشگاه علوم پزشکی زنجان"))
+        .first()
+        .await?
+        .expect("the unit was stored");
+    assert_eq!(unit.unit_type_id, Some(university.id));
+    assert_eq!(unit.region_id, Some(region.id));
+    assert_eq!(unit.parent_id, Some(parent.id));
+    assert_eq!(unit.description.as_deref(), Some("توضیح تستی"));
+    assert!(unit.can_receive_tickets);
+    assert!(unit.is_active);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn store_rejects_missing_fields_bad_references_and_bad_values(app: Application) -> laravel::Result<()> {
+    let user = write_user().await?;
+    let (ministry, university) = create_type_matrix().await?;
+    let region = create!(Region {
+        name: "زنجان".to_string(),
+        region_type: "county".to_string(),
+    })
+    .await?;
+    let parent = create!(Unit {
+        name: "وزارت بهداشت".to_string(),
+        unit_type_id: Some(ministry.id),
+    })
+    .await?;
+    let base = unit_form("دانشگاه", university.id, parent.id, region.id);
+
+    // A missing required name.
+    let mut form = base.clone();
+    form.retain(|(key, _)| key != "name");
+    app.post("/units")
+        .acting_as(&user)
+        .from("/units/create")
+        .form(form)
+        .await
+        .assert_redirect_back_with_errors(&["name"]);
+
+    // A unit type that does not exist.
+    let mut form = base.clone();
+    set_unit_field(&mut form, "unit_type_id", "999999");
+    app.post("/units")
+        .acting_as(&user)
+        .from("/units/create")
+        .form(form)
+        .await
+        .assert_redirect_back_with_errors(&["unit_type_id"]);
+
+    // A region that does not exist.
+    let mut form = base.clone();
+    set_unit_field(&mut form, "region_id", "999999");
+    app.post("/units")
+        .acting_as(&user)
+        .from("/units/create")
+        .form(form)
+        .await
+        .assert_redirect_back_with_errors(&["region_id"]);
+
+    // A parent that does not exist.
+    let mut form = base.clone();
+    set_unit_field(&mut form, "parent_id", "999999");
+    app.post("/units")
+        .acting_as(&user)
+        .from("/units/create")
+        .form(form)
+        .await
+        .assert_redirect_back_with_errors(&["parent_id"]);
+
+    // No parent for a non-root type — the ministry root type is the
+    // only one that may sit at the root.
+    let mut form = base.clone();
+    form.retain(|(key, _)| key != "parent_id");
+    app.post("/units")
+        .acting_as(&user)
+        .from("/units/create")
+        .form(form)
+        .await
+        .assert_redirect_back_with_errors(&["parent_id"]);
+
+    // A description longer than 20000 characters.
+    let mut form = base.clone();
+    set_unit_field(&mut form, "description", &"x".repeat(20001));
+    app.post("/units")
+        .acting_as(&user)
+        .from("/units/create")
+        .form(form)
+        .await
+        .assert_redirect_back_with_errors(&["description"]);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn store_rejects_a_parent_type_outside_the_matrix(app: Application) -> laravel::Result<()> {
+    let user = write_user().await?;
+    let (ministry, university) = create_type_matrix().await?;
+    let hospital = create!(UnitType {
+        name: "بیمارستان".to_string(),
+    })
+    .await?;
+    let region = create!(Region {
+        name: "زنجان".to_string(),
+        region_type: "county".to_string(),
+    })
+    .await?;
+    // The hospital type has no matrix edge under the ministry type,
+    // so a university may not sit under a hospital.
+    let hospital_unit = create!(Unit {
+        name: "بیمارستان".to_string(),
+        unit_type_id: Some(hospital.id),
+    })
+    .await?;
+    let _ministry_unit = create!(Unit {
+        name: "وزارت بهداشت".to_string(),
+        unit_type_id: Some(ministry.id),
+    })
+    .await?;
+
+    let form = unit_form("دانشگاه", university.id, hospital_unit.id, region.id);
+    app.post("/units")
+        .acting_as(&user)
+        .from("/units/create")
+        .form(form)
+        .await
+        .assert_redirect_back_with_errors(&["parent_id"]);
+
+    assert!(Unit::query().filter(Unit::name.eq("دانشگاه")).first().await?.is_none());
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn store_accepts_the_self_edges_of_the_type_matrix(app: Application) -> laravel::Result<()> {
+    // The seeded matrix has two intentional self-edges — [22, 22]
+    // (ستادی under ستادی) and [17, 17] (فوریت under فوریت) — and
+    // the "allowed parent type" rule must accept them; only the
+    // cycle rule stops a unit from sitting under itself.
+    let user = write_user().await?;
+    let setadi = create!(UnitType {
+        name: "ستادی".to_string(),
+    })
+    .await?;
+    create!(UnitTypeRelationship {
+        child_unit_type_id: setadi.id,
+        allowed_parent_unit_type_id: setadi.id,
+    })
+    .await?;
+    let region = create!(Region {
+        name: "زنجان".to_string(),
+        region_type: "county".to_string(),
+    })
+    .await?;
+    let parent = create!(Unit {
+        name: "ستاد مرکزی".to_string(),
+        unit_type_id: Some(setadi.id),
+    })
+    .await?;
+
+    let form = unit_form("ستاد فرعی", setadi.id, parent.id, region.id);
+    app.post("/units")
+        .acting_as(&user)
+        .from("/units/create")
+        .form(form)
+        .await
+        .assert_redirect_to("/units");
+
+    let unit = Unit::query()
+        .filter(Unit::name.eq("ستاد فرعی"))
+        .first()
+        .await?
+        .expect("the unit was stored");
+    assert_eq!(unit.parent_id, Some(parent.id));
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn store_rejects_root_creation_for_non_admins(app: Application) -> laravel::Result<()> {
+    // The seeded ministry type (id 1) is the root type: a unit of
+    // that type with no parent is a root unit, and only admins may
+    // create one (h-dashboard's `RootUnitPrivilege`).
+    seeders::units().await?;
+    let user = write_user().await?;
+
+    let form = vec![
+        ("name".to_string(), "وزارت دوم".to_string()),
+        ("unit_type_id".to_string(), "1".to_string()),
+    ];
+    app.post("/units")
+        .acting_as(&user)
+        .from("/units/create")
+        .form(form)
+        .await
+        .assert_redirect_back_with_errors(&["parent_id"]);
+
+    assert!(
+        Unit::query()
+            .filter(Unit::name.eq("وزارت دوم"))
+            .first()
+            .await?
+            .is_none()
+    );
+
+    // An admin may create the root.
+    let admin = write_user_with(&national_code::with_check_digit(123_456_788)).await?;
+    assign_role(&admin, "admin").await?;
+    let form = vec![
+        ("name".to_string(), "وزارت دوم".to_string()),
+        ("unit_type_id".to_string(), "1".to_string()),
+    ];
+    app.post("/units")
+        .acting_as(&admin)
+        .from("/units/create")
+        .form(form)
+        .await
+        .assert_redirect_to("/units");
+
+    let root = Unit::query()
+        .filter(Unit::name.eq("وزارت دوم"))
+        .first()
+        .await?
+        .expect("the root unit was stored");
+    assert_eq!(root.unit_type_id, Some(1));
+    assert_eq!(root.parent_id, None);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn update_allows_a_root_unit_to_stay_a_root_for_non_admins(app: Application) -> laravel::Result<()> {
+    // The exception to the root rule: a unit that is already a root
+    // stays editable by any holder of `organization` — only *moving*
+    // a unit to the root needs an admin.
+    seeders::units().await?;
+    let user = write_user().await?;
+    let ministry = Unit::query().find_or_fail(1).await?;
+
+    let form = vec![
+        ("name".to_string(), "وزارت بهداشت مرکزی".to_string()),
+        ("unit_type_id".to_string(), "1".to_string()),
+    ];
+    app.put(format!("/units/{}", ministry.id))
+        .acting_as(&user)
+        .from(&format!("/units/{}/edit", ministry.id))
+        .form(form)
+        .await
+        .assert_redirect_to("/units");
+
+    let reloaded = Unit::query().find_or_fail(ministry.id).await?;
+    assert_eq!(reloaded.name, "وزارت بهداشت مرکزی");
+    assert_eq!(reloaded.parent_id, None);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn update_rejects_moving_a_unit_under_itself_or_a_descendant(app: Application) -> laravel::Result<()> {
+    let user = write_user().await?;
+    let (ministry, university) = create_type_matrix().await?;
+    // The child type may sit under its own type and under the
+    // university type, so the matrix allows both moves below and
+    // only the cycle rule rejects them.
+    let other = create!(UnitType {
+        name: "معاونت".to_string(),
+    })
+    .await?;
+    for allowed_parent in [university.id, other.id] {
+        create!(UnitTypeRelationship {
+            child_unit_type_id: university.id,
+            allowed_parent_unit_type_id: allowed_parent,
+        })
+        .await?;
+    }
+    let region = create!(Region {
+        name: "زنجان".to_string(),
+        region_type: "county".to_string(),
+    })
+    .await?;
+    let root = create!(Unit {
+        name: "وزارت بهداشت".to_string(),
+        unit_type_id: Some(ministry.id),
+    })
+    .await?;
+    let child = create!(Unit {
+        name: "دانشگاه".to_string(),
+        unit_type_id: Some(university.id),
+        parent_id: Some(root.id),
+    })
+    .await?;
+    let grandchild = create!(Unit {
+        name: "معاونت بهداشت".to_string(),
+        unit_type_id: Some(other.id),
+        parent_id: Some(child.id),
+    })
+    .await?;
+
+    // Under its own descendant.
+    let form = unit_form("دانشگاه", university.id, grandchild.id, region.id);
+    app.put(format!("/units/{}", child.id))
+        .acting_as(&user)
+        .from(&format!("/units/{}/edit", child.id))
+        .form(form)
+        .await
+        .assert_redirect_back_with_errors(&["parent_id"]);
+
+    // Under itself.
+    let form = unit_form("دانشگاه", university.id, child.id, region.id);
+    app.put(format!("/units/{}", child.id))
+        .acting_as(&user)
+        .from(&format!("/units/{}/edit", child.id))
+        .form(form)
+        .await
+        .assert_redirect_back_with_errors(&["parent_id"]);
+
+    let reloaded = Unit::query().find_or_fail(child.id).await?;
+    assert_eq!(reloaded.parent_id, Some(root.id));
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn can_receive_tickets_is_only_written_with_the_ticket_permission(app: Application) -> laravel::Result<()> {
+    let plain = write_user().await?;
+    let ticket_holder = ticket_user_with(&national_code::with_check_digit(123_456_788)).await?;
+    let (ministry, university) = create_type_matrix().await?;
+    let region = create!(Region {
+        name: "زنجان".to_string(),
+        region_type: "county".to_string(),
+    })
+    .await?;
+    let parent = create!(Unit {
+        name: "وزارت بهداشت".to_string(),
+        unit_type_id: Some(ministry.id),
+    })
+    .await?;
+
+    // A submitted checkbox from a user without the permission is
+    // dropped: the unit is created without ticket acceptance.
+    let mut form = unit_form("دانشگاه الف", university.id, parent.id, region.id);
+    form.push(("can_receive_tickets".to_string(), "on".to_string()));
+    app.post("/units")
+        .acting_as(&plain)
+        .from("/units/create")
+        .form(form)
+        .await
+        .assert_redirect_to("/units");
+    let first = Unit::query()
+        .filter(Unit::name.eq("دانشگاه الف"))
+        .first()
+        .await?
+        .expect("the unit was stored");
+    assert!(!first.can_receive_tickets);
+
+    // The same checkbox from a ticket holder is honored.
+    let mut form = unit_form("دانشگاه ب", university.id, parent.id, region.id);
+    form.push(("can_receive_tickets".to_string(), "on".to_string()));
+    app.post("/units")
+        .acting_as(&ticket_holder)
+        .from("/units/create")
+        .form(form)
+        .await
+        .assert_redirect_to("/units");
+    let second = Unit::query()
+        .filter(Unit::name.eq("دانشگاه ب"))
+        .first()
+        .await?
+        .expect("the unit was stored");
+    assert!(second.can_receive_tickets);
+
+    // On update, a user without the permission cannot clear the flag
+    // by omitting the checkbox, nor set it by submitting one: the
+    // stored value survives either way (PHP comment #1679).
+    let form = unit_form("دانشگاه ب", university.id, parent.id, region.id);
+    app.put(format!("/units/{}", second.id))
+        .acting_as(&plain)
+        .from(&format!("/units/{}/edit", second.id))
+        .form(form)
+        .await
+        .assert_redirect_to("/units");
+    assert!(Unit::query().find_or_fail(second.id).await?.can_receive_tickets);
+
+    let mut form = unit_form("دانشگاه الف", university.id, parent.id, region.id);
+    form.push(("can_receive_tickets".to_string(), "on".to_string()));
+    app.put(format!("/units/{}", first.id))
+        .acting_as(&plain)
+        .from(&format!("/units/{}/edit", first.id))
+        .form(form)
+        .await
+        .assert_redirect_to("/units");
+    assert!(!Unit::query().find_or_fail(first.id).await?.can_receive_tickets);
+
+    // A ticket holder unchecking the box clears the flag.
+    let form = unit_form("دانشگاه ب", university.id, parent.id, region.id);
+    app.put(format!("/units/{}", second.id))
+        .acting_as(&ticket_holder)
+        .from(&format!("/units/{}/edit", second.id))
+        .form(form)
+        .await
+        .assert_redirect_to("/units");
+    assert!(!Unit::query().find_or_fail(second.id).await?.can_receive_tickets);
 
     Ok(())
 }

@@ -321,7 +321,7 @@ permissions" below).
 - [x] Tests + documentation
 - [x] Roles and permissions with spatie/laravel-permission-rust (post-auth phase)
 - [x] Personnel section (10 tasks) — persons migration (phone, birth_date, hire_date, status + indexes), tahsils/estekhdams/semats/radifs reference tables with seeders, Person model with relations, PersonPolicy and /kargozini/persons routes, list with search/filter/sort/pagination, create/edit form with validation, hard delete behind manage_personnel, account-link display, sample seeder + feature tests
-- [x] Units section, steps 1–5 of 11 — unit tables + models (unit_types, unit_type_relationships, regions, units, hierarchy via recursive CTE), seeders (23 types, 30 relationships, 9 regions, 834 units), `persons.u_id` with the unit column/filter/search/sort in the personnel list and the tree picker in the form, `UnitPolicy` + the seven `/units` routes (list, create, store, edit, update, destroy, chart) behind `organization`, and the units list handler + `units/Index` page (name search, type / region / parent / status filters, allowlisted sorting incl. `parent_name` via an aliased correlated subquery, pagination 20 with 10/20/50 options); the remaining handlers are still stubs, filled in by steps 6, 9 and 10
+- [x] Units section, steps 1–6 of 11 — unit tables + models (unit_types, unit_type_relationships, regions, units, hierarchy via recursive CTE), seeders (23 types, 30 relationships, 9 regions, 834 units), `persons.u_id` with the unit column/filter/search/sort in the personnel list and the tree picker in the form, `UnitPolicy` + the seven `/units` routes (list, create, store, edit, update, destroy, chart) behind `organization`, the units list handler + `units/Index` page (name search, type / region / parent / status filters, allowlisted sorting incl. `parent_name` via an aliased correlated subquery, pagination 20 with 10/20/50 options), and the create/edit form with validation mirroring `saveUnit()` (required parent unless the root type, parent-type matrix, no cycles, root only for admins, ticket flag only with `manage_unit_tickets`); the remaining handlers are still stubs, filled in by steps 9 and 10
 
 ### Roles and permissions
 
@@ -405,9 +405,9 @@ explicitly.
   `manage_unit_tickets`); the seven `/units` routes in
   `src/routes/web.rs` behind `PermissionMiddleware` (`organization`),
   with stub handlers in `src/http/handlers/units.rs` that return a
-  placeholder string — steps 5, 6, 9 and 10 fill them in. Tests in
-  `tests/units.rs` (policy per role, guest redirect, 403 without the
-  grant, 200 on all seven routes with it).
+  placeholder string — steps 9 and 10 fill the remaining ones in.
+  Tests in `tests/units.rs` (policy per role, guest redirect, 403
+  without the grant, 200 on all seven routes with it).
 - **List handler + page (step 5):** `units::index` in
   `src/http/handlers/units.rs` and `resources/js/pages/units/Index.tsx`
   — search in `name` (LIKE, every word must match), filters for unit
@@ -420,6 +420,25 @@ explicitly.
   ticket acceptance, status). No organizational scope yet — that comes
   with step 8 (`user_units`); the ticket toggle and delete come with
   step 9.
+- **Create/edit form (step 6):** `units::create` / `store` / `edit` /
+  `update` in `src/http/handlers/units.rs` with `StoreUnit` /
+  `UpdateUnit` (`Valid<T>`, mirroring `saveUnit()` in h-dashboard:
+  `name` required, `unit_type_id` required and existing, `region_id`
+  nullable and existing, `parent_id` required unless the type is the
+  ministry root type, `description` at most 20000 characters) plus
+  the three server rules the attributes cannot express — the
+  parent's type must be allowed by the `unit_type_relationships`
+  matrix (including the intentional self-edges `[22, 22]` and
+  `[17, 17]`), no moving under itself or a descendant (via
+  `structural_descendant_ids`), and root units only for admins (a
+  unit that is already a root stays editable by anyone with
+  `organization`); `can_receive_tickets` is `#[fill(skip)]` and is
+  only written for holders of `manage_unit_tickets` — otherwise the
+  submitted value is dropped, never overwritten. The shared
+  `resources/js/components/UnitForm.tsx` (with `UnitTreePicker.tsx`
+  for `parent_id`, which is required unless the root type is
+  selected) backs `resources/js/pages/units/Create.tsx` and
+  `Edit.tsx`.
 
 ### Requirements
 

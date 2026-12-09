@@ -97,7 +97,7 @@ people's `u_id` to NULL. Soft-delete: Laravel Rust 0.1.4 does not
 filter soft-deleted rows automatically — check `deleted_at IS NULL`
 explicitly (the destroy path does this for the linked user account).
 
-## Units section (steps 1–5 of 11 done)
+## Units section (steps 1–6 of 11 done)
 
 `Unit`, `UnitType`, `UnitTypeRelationship` and `Region` in
 `src/models/{unit,unit_type,region}.rs` (hierarchy via recursive CTE,
@@ -122,16 +122,29 @@ and the list page (`resources/js/pages/units/Index.tsx`): search in
 (`id`, `name`, `unit_type_name`, `region_name`, `parent_name` — the
 parent sort uses an aliased correlated subquery since the table is
 `units` itself), pagination 20 with 10/20/50 options, h-dashboard
-columns; the create/edit form (step 6), delete/toggle (step 9) and
-chart (step 10) handlers are still stubs. Tests in `tests/units.rs` and
-`tests/personnel.rs`. No organizational scope yet — that comes with
-step 8 (`user_units`); `setPrimaryUnit` after saving a person comes
-with step 7.
+columns. Step 6 filled in the create/edit form
+(`StoreUnit`/`UpdateUnit` with `Valid<T>`, mirroring `saveUnit()`:
+`name` required, `unit_type_id` required and existing, `region_id`
+nullable and existing, `parent_id` required unless the root type,
+`description` max 20000) plus the three server rules — the parent
+type must be allowed by the `unit_type_relationships` matrix
+(including the self-edges `[22, 22]` and `[17, 17]`), no moving
+under itself or a descendant, root units only for admins (a unit
+that is already a root stays editable) — and the
+`can_receive_tickets` flag, which is `#[fill(skip)]` and only
+written for holders of `manage_unit_tickets`; the shared
+`UnitForm.tsx` (with the tree picker for `parent_id`) backs
+`units/Create.tsx` and `units/Edit.tsx`. The delete/toggle (step 9)
+and chart (step 10) handlers are still stubs. Tests in
+`tests/units.rs` and `tests/personnel.rs`. No organizational scope
+yet — that comes with step 8 (`user_units`); `setPrimaryUnit` after
+saving a person comes with step 7.
 
 Known deferred items (not personnel work): the frontend format job
-fails on `docker-compose.yml` and
-`resources/js/pages/auth/ChangePassword.tsx` — fix after the personnel
-section; the Docker smoke test still needs a server/CI environment.
+used to fail on `docker-compose.yml` and
+`resources/js/pages/auth/ChangePassword.tsx` — fixed 7 December
+2026 (commit `06007a3f`), and `npm run check` is green now. The
+Docker smoke test still needs a server/CI environment.
 
 ## Skills
 
