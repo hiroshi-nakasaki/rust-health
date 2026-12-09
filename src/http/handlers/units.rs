@@ -4,10 +4,15 @@
 //! Step 5 fills in `index` — the units list with search, filters,
 //! allowlisted sorting and pagination. Step 6 fills in
 //! `create`/`store`/`edit`/`update` — the create/edit form with
-//! validation mirroring `saveUnit()` in h-dashboard. Steps 9 and 10
-//! fill in the remaining handlers (delete/impact, chart). A stub
-//! returns a placeholder string, so a 200 means the request reached
-//! the handler through the route table and the middleware.
+//! validation mirroring `saveUnit()` in h-dashboard. Step 8 adds the
+//! organizational scope (`crate::support::access`): the list shows
+//! only the caller's accessible units, the form refuses an edited
+//! unit or a parent outside that set with 403, and the region comes
+//! from the caller's primary unit unless they are an admin (units
+//! plan, decision 12). Steps 9 and 10 fill in the remaining handlers
+//! (delete/impact, chart). A stub returns a placeholder string, so
+//! a 200 means the request reached the handler through the route
+//! table and the middleware.
 
 use laravel::auth::Authenticated;
 use laravel::db::{self, Order, col};
@@ -18,6 +23,7 @@ use laravel::validation::invalid;
 use serde::Serialize;
 
 use crate::models::{Region, Unit, UnitPolicy, UnitType, UnitTypeRelationship, User};
+use crate::support::access;
 use crate::support::authorization;
 
 /// Query-string filters for the units list.
@@ -96,13 +102,19 @@ pub struct AppliedFilters {
 /// Search, the type / region / parent / status filters, allowlisted
 /// sorting and pagination all run in the database; the page gets one
 /// page of rows plus the reference values for the filter dropdowns
-/// and the unit tree for the parent picker. There is deliberately no
-/// organizational scope yet — `user_units` does not exist, so every
-/// holder of `organization` sees every unit until step 8 adds the
-/// scope (see the units plan). The ticket toggle and delete are not
-/// in this task either (step 9) — the list only links to the edit
-/// form, whose handler step 6 fills in.
-pub async fn index(Query(filters): Query<UnitFilters>) -> laravel::Result<Page> {
+/// and the unit tree for the parent picker. Step 8 scopes the list
+/// to the caller's accessible units (`access::accessible_unit_ids`,
+/// the equivalent of h-dashboard's `->whereIn('id',
+/// $accessibleIds)` in the Livewire list): search, filters and
+/// pagination all run on that set, and a user with no memberships
+/// sees an empty list. The type and region filter dropdowns stay
+/// unscoped — like PHP, they are presentation; the parent dropdown
+/// is scoped to the same set (PHP's `parentUnits` is filtered
+/// through `accessibleUnitIds()` too).
+pub async fn index(
+    Authenticated(user): Authenticated<User>,
+    Query(filters): Query<UnitFilters>,
+) -> laravel::Result<Page> {
     let per_page = match filters.per_page {
         Some(10) | Some(50) => filters.per_page.unwrap(),
         _ => 20,
@@ -122,8 +134,10 @@ pub async fn index(Query(filters): Query<UnitFilters>) -> laravel::Result<Page> 
         .split_whitespace()
         .collect();
 
+    let accessible_ids = access::accessible_unit_ids(&user).await?;
     let mut query = Unit::query()
         .with((Unit::unit_type, Unit::region, Unit::parent))
+        .filter(Unit::id.is_in(accessible_ids.clone()))
         .filter(filters.filter_unit_type_id.map(|id| Unit::unit_type_id.eq(id)))
         .filter(filters.filter_region_id.map(|id| Unit::region_id.eq(id)))
         .filter(filters.filter_parent_id.map(|id| Unit::parent_id.eq(id)))
@@ -152,7 +166,7 @@ pub async fn index(Query(filters): Query<UnitFilters>) -> laravel::Result<Page> 
 
     let unit_types = reference_options("unit_types").await?;
     let regions = reference_options("regions").await?;
-    let parents = Unit::tree_options().await?;
+    let parents = Unit::tree_options_in(&accessible_ids).await?;
 
     Ok(inertia::render(
         "units/Index",
@@ -225,6 +239,18 @@ async fn reference_options(table: &str) -> laravel::Result<Vec<ReferenceOption>>
     db::table(table).order_by("name").get().await
 }
 
+/// The provinces (`regions` with `type = 'province'`), ordered by
+/// name — the admin-only province select in the unit form (units
+/// plan, decision 12). Counties never appear here: an admin picks
+/// the province, and the county (if any) comes from `region_id`.
+async fn province_options() -> laravel::Result<Vec<ReferenceOption>> {
+    db::table("regions")
+        .filter(col("type").eq("province"))
+        .order_by("name")
+        .get()
+        .await
+}
+
 /// The create-unit form (step 6 of 11).
 ///
 /// Validation mirrors `saveUnit()` in h-dashboard (see the units
@@ -236,7 +262,11 @@ async fn reference_options(table: &str) -> laravel::Result<Vec<ReferenceOption>>
 /// 9), not this form. `can_receive_tickets` is `#[fill(skip)]`: it
 /// is only written when the actor holds `manage_unit_tickets`
 /// (PHP comment #1679) — the handler sets it by hand, so a field
-/// the actor may not write is dropped, never overwritten.
+/// the actor may not write is dropped, never overwritten. Step 8
+/// adds `province_id`: the province an admin picks (units plan,
+/// decision 12) — the form shows it only to admins, and the
+/// handler resolves the stored `region_id` from it; it is not a
+/// `units` column, so it is skipped on fill like the ticket flag.
 #[laravel::input(fills = Unit)]
 #[validate(authenticated)]
 pub struct StoreUnit {
@@ -256,6 +286,11 @@ pub struct StoreUnit {
     #[fill(skip)]
     #[serde(default)]
     pub can_receive_tickets: bool,
+    /// The province the admin picked. Validated as an existing
+    /// region when given; the handler ignores it for non-admins.
+    #[fill(skip)]
+    #[validate(exists(Region::id))]
+    pub province_id: Option<i64>,
 }
 
 /// The edit-unit form: the same rules as `StoreUnit`. Nothing is
@@ -277,15 +312,22 @@ pub struct UpdateUnit {
     #[fill(skip)]
     #[serde(default)]
     pub can_receive_tickets: bool,
+    #[fill(skip)]
+    #[validate(exists(Region::id))]
+    pub province_id: Option<i64>,
 }
 
-/// One unit as the edit form receives it.
+/// One unit as the edit form receives it. `province_id` is the
+/// province the stored region belongs to (the region itself when it
+/// is a province), prefilled for admins like PHP's `editUnit()`;
+/// `None` when the unit has no region.
 #[derive(Serialize)]
 pub struct UnitFormData {
     pub id: i64,
     pub name: String,
     pub unit_type_id: Option<i64>,
     pub region_id: Option<i64>,
+    pub province_id: Option<i64>,
     pub parent_id: Option<i64>,
     pub description: Option<String>,
     pub can_receive_tickets: bool,
@@ -298,6 +340,10 @@ impl From<&Unit> for UnitFormData {
             name: unit.name.clone(),
             unit_type_id: unit.unit_type_id,
             region_id: unit.region_id,
+            // The province is resolved in the `edit` handler, which
+            // can query the region; the model conversion alone
+            // cannot. `None` here is replaced there.
+            province_id: None,
             parent_id: unit.parent_id,
             description: unit.description.clone(),
             can_receive_tickets: unit.can_receive_tickets,
@@ -369,30 +415,49 @@ async fn check_server_rules(
 /// The create-unit form (step 6 of 11). The ticket checkbox is only
 /// offered to actors who may write it — everyone else never sees
 /// the field, and the store handler drops a submitted value from
-/// them anyway.
+/// them anyway. Step 8 (units plan, decision 12): the province
+/// select is only offered to admins, and the parent picker only
+/// offers units inside the caller's accessible set.
 pub async fn create(Authenticated(user): Authenticated<User>) -> laravel::Result<Page> {
+    let accessible_ids = access::accessible_unit_ids(&user).await?;
     let unit_types = reference_options("unit_types").await?;
     let regions = reference_options("regions").await?;
-    let parents = Unit::tree_options().await?;
+    let provinces = province_options().await?;
+    let parents = Unit::tree_options_in(&accessible_ids).await?;
     let can_manage_unit_tickets = UnitPolicy::manage_unit_tickets(&user).await?;
+    let is_admin = authorization::has_role(&user, "admin").await?;
 
     Ok(inertia::render(
         "units/Create",
         props! {
             unit_types,
             regions,
+            provinces,
             parents,
             can_manage_unit_tickets,
+            is_admin,
             root_unit_type_id => UnitType::ROOT_ID,
         },
     ))
 }
 
 /// Store a new unit (step 6 of 11).
+///
+/// Step 8: the new parent must sit inside the caller's accessible
+/// set (h-dashboard's `saveUnit()` scope check, issue #817) — a
+/// parent outside it is a 403, not a validation error — and the
+/// stored region comes from `access::determine_region_id`, not
+/// from the submitted `region_id` alone.
 pub async fn store(
     Authenticated(user): Authenticated<User>,
     Valid(form): Valid<StoreUnit>,
 ) -> laravel::Result<Redirect> {
+    access::require_optional_unit_in_scope(
+        &user,
+        form.parent_id,
+        "شما مجاز به انجام این عملیات روی این واحد نیستید.",
+    )
+    .await?;
     check_server_rules(&user, form.unit_type_id, form.parent_id, None).await?;
 
     // The ticket flag is written only for holders of
@@ -400,8 +465,14 @@ pub async fn store(
     // even if they submitted the checkbox (PHP comment #1679).
     let can_receive_tickets = UnitPolicy::manage_unit_tickets(&user).await? && form.can_receive_tickets;
 
+    // The region is resolved by the scope rules (decision 12), not
+    // taken from the form: an admin's `region_id ?: province_id`,
+    // anyone else's primary unit's region.
+    let region_id = access::determine_region_id(&user, form.region_id, form.province_id).await?;
+
     create!(Unit {
         can_receive_tickets,
+        region_id,
         ..form
     })
     .await?;
@@ -411,33 +482,60 @@ pub async fn store(
 }
 
 /// The edit-unit form (step 6 of 11).
+///
+/// Step 8: the unit being edited must sit inside the caller's
+/// accessible set (h-dashboard's `editUnit()` scope check, issue
+/// #817) — outside it, the form never loads, with a 403 instead of
+/// the unit's data. The province is prefilled from the stored
+/// region, like PHP's `editUnit()`.
 pub async fn edit(Params(id): Params<i64>, Authenticated(user): Authenticated<User>) -> laravel::Result<Page> {
     let unit = Unit::query().find_or_fail(id).await?;
+    access::require_unit_in_scope(&user, unit.id, "شما مجاز به انجام این عملیات روی این واحد نیستید.").await?;
+
+    let accessible_ids = access::accessible_unit_ids(&user).await?;
+    let mut form_data = UnitFormData::from(&unit);
+    form_data.province_id = access::province_id_for_region(unit.region_id).await?;
     let unit_types = reference_options("unit_types").await?;
     let regions = reference_options("regions").await?;
-    let parents = Unit::tree_options().await?;
+    let provinces = province_options().await?;
+    let parents = Unit::tree_options_in(&accessible_ids).await?;
     let can_manage_unit_tickets = UnitPolicy::manage_unit_tickets(&user).await?;
+    let is_admin = authorization::has_role(&user, "admin").await?;
 
     Ok(inertia::render(
         "units/Edit",
         props! {
-            unit => UnitFormData::from(&unit),
+            unit => form_data,
             unit_types,
             regions,
+            provinces,
             parents,
             can_manage_unit_tickets,
+            is_admin,
             root_unit_type_id => UnitType::ROOT_ID,
         },
     ))
 }
 
 /// Update a unit (step 6 of 11).
+///
+/// Step 8: both the unit being edited and the new parent must sit
+/// inside the caller's accessible set (h-dashboard's `saveUnit()`
+/// scope checks, issue #817) — either one outside it is a 403 —
+/// and the stored region comes from `access::determine_region_id`.
 pub async fn update(
     Params(id): Params<i64>,
     Authenticated(user): Authenticated<User>,
     Valid(form): Valid<UpdateUnit>,
 ) -> laravel::Result<Redirect> {
     let mut unit = Unit::query().find_or_fail(id).await?;
+    access::require_unit_in_scope(&user, unit.id, "شما مجاز به انجام این عملیات روی این واحد نیستید.").await?;
+    access::require_optional_unit_in_scope(
+        &user,
+        form.parent_id,
+        "شما مجاز به انجام این عملیات روی این واحد نیستید.",
+    )
+    .await?;
     check_server_rules(&user, form.unit_type_id, form.parent_id, Some(&unit)).await?;
 
     // Without `manage_unit_tickets` the submitted flag is dropped
@@ -452,8 +550,13 @@ pub async fn update(
         unit.can_receive_tickets
     };
 
+    // The region is resolved by the scope rules (decision 12), like
+    // in `store` — the submitted `region_id` only counts for admins.
+    let region_id = access::determine_region_id(&user, form.region_id, form.province_id).await?;
+
     update!(unit {
         can_receive_tickets,
+        region_id,
         ..form
     })
     .await?;

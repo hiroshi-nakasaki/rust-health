@@ -1,8 +1,8 @@
-use app::models::{Estekhdam, Person, PersonPolicy, Radif, Semat, Tahsil, Unit, UnitType, User};
+use app::models::{Estekhdam, Person, PersonPolicy, Radif, Semat, Tahsil, Unit, UnitType, User, UserUnit};
 use app::seeders;
 use app::support::national_code;
 use laravel::db::{self, col, values};
-use laravel::model::create;
+use laravel::model::{create, joined};
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use laravel::time::civil::Date;
@@ -175,6 +175,46 @@ async fn assign_role(user: &User, role: &str) -> laravel::Result<()> {
     Ok(())
 }
 
+/// Attach the user to a unit (role `staff`), so the unit — and its
+/// active descendants — are inside the user's accessible set
+/// (units section, step 8). The scope service reads memberships
+/// only, so a test that needs a user to see or act on a unit must
+/// attach them.
+async fn attach_to(user: &User, unit_id: i64) -> laravel::Result<()> {
+    user.units()
+        .attach((
+            unit_id,
+            joined!(UserUnit {
+                role: "staff",
+                is_primary: false
+            }),
+        ))
+        .await?;
+    Ok(())
+}
+
+/// Attach the user to the unit of the given person, if the person
+/// has one — the `Person` factory gives every factory person a
+/// unit, while `create_person` leaves `u_id` NULL.
+async fn attach_to_persons_unit(user: &User, person_id: i64) -> laravel::Result<()> {
+    let person = Person::query().find_or_fail(person_id).await?;
+    if let Some(unit_id) = person.u_id {
+        attach_to(user, unit_id).await?;
+    }
+    Ok(())
+}
+
+/// Give an existing person a unit (direct row update — the tests
+/// build persons with `create_person`, which leaves `u_id` NULL,
+/// while the list only shows persons whose unit is in scope).
+async fn set_person_unit(person_id: i64, unit_id: i64) -> laravel::Result<()> {
+    db::table("persons")
+        .filter(col("id").eq(person_id))
+        .update(values! { u_id: unit_id })
+        .await?;
+    Ok(())
+}
+
 #[laravel::test]
 async fn person_policy_read_needs_kargozini_or_manage_personnel(_app: Application) -> laravel::Result<()> {
     let user = seed_user().await?;
@@ -258,6 +298,9 @@ async fn kargozini_users_can_read_but_not_write(app: Application) -> laravel::Re
         .first()
         .await?
         .expect("the seeded test user has a person row");
+    // Step 8: the edit form only loads for a person whose unit is
+    // inside the caller's accessible set.
+    attach_to_persons_unit(&user, person.id).await?;
 
     app.get("/kargozini/persons")
         .with_cookies_from(&response)
@@ -859,7 +902,8 @@ async fn create_reference_rows() -> laravel::Result<(Tahsil, Estekhdam, Semat, R
 async fn personnel_list_shows_reference_names(app: Application) -> laravel::Result<()> {
     let user = list_user().await?;
     let (tahsil, estekhdam, semat, radif) = create_reference_rows().await?;
-    create_person(
+    let unit = make_unit("مرکز بهداشت").await?;
+    let person = create_person(
         &national_code::with_check_digit(123_456_789),
         "سارا",
         "احمدی",
@@ -869,6 +913,9 @@ async fn personnel_list_shows_reference_names(app: Application) -> laravel::Resu
         Some(radif.id),
     )
     .await?;
+    // Step 8: the person must sit in an accessible unit to be listed.
+    set_person_unit(person.id, unit.id).await?;
+    attach_to(&user, unit.id).await?;
 
     app.get(format!("/kargozini/persons?search={}", encode("سارا")))
         .acting_as(&user)
@@ -893,6 +940,13 @@ async fn personnel_list_shows_reference_names(app: Application) -> laravel::Resu
 #[laravel::test]
 async fn persian_digits_search_the_national_code(app: Application) -> laravel::Result<()> {
     let user = list_user().await?;
+    // Step 8: the seeded person's unit must be in scope to be found.
+    let person = Person::query()
+        .filter(Person::n_code.eq("0012345679"))
+        .first()
+        .await?
+        .expect("the seeded test user has a person row");
+    attach_to_persons_unit(&user, person.id).await?;
 
     // The seeded test user carries 0012345679; searching it in Persian
     // digits must find the same person.
@@ -910,7 +964,8 @@ async fn persian_digits_search_the_national_code(app: Application) -> laravel::R
 #[laravel::test]
 async fn search_words_combine_with_and(app: Application) -> laravel::Result<()> {
     let user = list_user().await?;
-    create_person(
+    let unit = make_unit("مرکز بهداشت").await?;
+    let first = create_person(
         &national_code::with_check_digit(123_456_789),
         "سارا",
         "احمدی",
@@ -920,7 +975,7 @@ async fn search_words_combine_with_and(app: Application) -> laravel::Result<()> 
         None,
     )
     .await?;
-    create_person(
+    let second = create_person(
         &national_code::with_check_digit(234_567_890),
         "سارا",
         "محمدی",
@@ -930,6 +985,10 @@ async fn search_words_combine_with_and(app: Application) -> laravel::Result<()> 
         None,
     )
     .await?;
+    // Step 8: both rows must sit in an accessible unit to be listed.
+    set_person_unit(first.id, unit.id).await?;
+    set_person_unit(second.id, unit.id).await?;
+    attach_to(&user, unit.id).await?;
 
     let search = |query: &str| {
         app.get(format!("/kargozini/persons?search={}", encode(query)))
@@ -960,8 +1019,9 @@ async fn search_words_combine_with_and(app: Application) -> laravel::Result<()> 
 async fn reference_filters_narrow_the_list(app: Application) -> laravel::Result<()> {
     let user = list_user().await?;
     let (tahsil_a, estekhdam_a, semat_a, radif_a) = create_reference_rows().await?;
+    let unit = make_unit("مرکز بهداشت").await?;
     let code_a = national_code::with_check_digit(123_456_789);
-    create_person(
+    let first = create_person(
         &code_a,
         "سارا",
         "احمدی",
@@ -973,7 +1033,7 @@ async fn reference_filters_narrow_the_list(app: Application) -> laravel::Result<
     .await?;
     // A second person with its own reference rows, so each filter can
     // only match the first one.
-    create_person(
+    let second = create_person(
         &national_code::with_check_digit(234_567_890),
         "علی",
         "محمدی",
@@ -983,6 +1043,10 @@ async fn reference_filters_narrow_the_list(app: Application) -> laravel::Result<
         None,
     )
     .await?;
+    // Step 8: both rows must sit in an accessible unit to be listed.
+    set_person_unit(first.id, unit.id).await?;
+    set_person_unit(second.id, unit.id).await?;
+    attach_to(&user, unit.id).await?;
 
     for (param, id) in [
         ("filter_t_id", tahsil_a.id),
@@ -1012,8 +1076,13 @@ async fn sorting_uses_the_allowlist(app: Application) -> laravel::Result<()> {
     let tahsil_beh = create!(Tahsil { name: "ب".to_string() }).await?;
     let code_a = national_code::with_check_digit(123_456_789);
     let code_b = national_code::with_check_digit(234_567_890);
-    create_person(&code_a, "مرتب", "اول", Some(tahsil_alef.id), None, None, None).await?;
-    create_person(&code_b, "مرتب", "دوم", Some(tahsil_beh.id), None, None, None).await?;
+    let unit = make_unit("مرکز بهداشت").await?;
+    let first = create_person(&code_a, "مرتب", "اول", Some(tahsil_alef.id), None, None, None).await?;
+    let second = create_person(&code_b, "مرتب", "دوم", Some(tahsil_beh.id), None, None, None).await?;
+    // Step 8: both rows must sit in an accessible unit to be listed.
+    set_person_unit(first.id, unit.id).await?;
+    set_person_unit(second.id, unit.id).await?;
+    attach_to(&user, unit.id).await?;
 
     // The shared first name narrows the list to these two rows.
     let list = |query: &str| {
@@ -1062,8 +1131,17 @@ async fn sorting_uses_the_allowlist(app: Application) -> laravel::Result<()> {
 async fn pagination_defaults_to_twenty_and_honors_per_page(app: Application) -> laravel::Result<()> {
     let user = list_user().await?;
     for _ in 0..25 {
-        Person::factory().create().await?;
+        let person = Person::factory().create().await?;
+        // Step 8: every row must sit in an accessible unit to be listed.
+        attach_to_persons_unit(&user, person.id).await?;
     }
+    // The seeded test user's person is the 26th row.
+    let seeded = Person::query()
+        .filter(Person::n_code.eq("0012345679"))
+        .first()
+        .await?
+        .expect("the seeded test user has a person row");
+    attach_to_persons_unit(&user, seeded.id).await?;
     // 25 factory persons + the seeded test user's person.
     let list = |query: &str| app.get(format!("/kargozini/persons{query}")).acting_as(&user);
 
@@ -1119,12 +1197,18 @@ async fn pagination_defaults_to_twenty_and_honors_per_page(app: Application) -> 
 async fn personnel_list_shows_whether_each_person_has_an_active_account(app: Application) -> laravel::Result<()> {
     let user = list_user().await?;
     // A shared distinctive first name narrows the search to these three.
+    let unit = make_unit("مرکز بهداشت").await?;
     let code_active = national_code::with_check_digit(123_456_789);
     let code_soft_deleted = national_code::with_check_digit(234_567_890);
     let code_none = national_code::with_check_digit(345_678_901);
-    create_person(&code_active, "پیوند", "فعال", None, None, None, None).await?;
-    create_person(&code_soft_deleted, "پیوند", "حذف‌شده", None, None, None, None).await?;
-    create_person(&code_none, "پیوند", "بدون‌حساب", None, None, None, None).await?;
+    let first = create_person(&code_active, "پیوند", "فعال", None, None, None, None).await?;
+    let second = create_person(&code_soft_deleted, "پیوند", "حذف‌شده", None, None, None, None).await?;
+    let third = create_person(&code_none, "پیوند", "بدون‌حساب", None, None, None, None).await?;
+    // Step 8: all three rows must sit in an accessible unit to be listed.
+    set_person_unit(first.id, unit.id).await?;
+    set_person_unit(second.id, unit.id).await?;
+    set_person_unit(third.id, unit.id).await?;
+    attach_to(&user, unit.id).await?;
 
     create!(User::factory() {
         n_code: code_active.clone(),
@@ -1277,6 +1361,17 @@ async fn sample_persons_appear_in_the_list(app: Application) -> laravel::Result<
     let user = list_user().await?;
     seeders::sample_persons().await?;
 
+    // Step 8: sample persons are seeded without a unit, so none of
+    // them is listed until one sits in an accessible unit.
+    let unit = make_unit("مرکز بهداشت").await?;
+    let sample = Person::query()
+        .filter(Person::n_code.eq(national_code::with_check_digit(123_456_789)))
+        .first()
+        .await?
+        .expect("the sample person exists");
+    set_person_unit(sample.id, unit.id).await?;
+    attach_to(&user, unit.id).await?;
+
     // The seeded test user's person is the only other row; searching a
     // sample last name narrows the list to that one person, with its
     // reference names and no login account.
@@ -1372,9 +1467,12 @@ async fn personnel_list_shows_the_unit_name(app: Application) -> laravel::Result
     let unit = make_unit("مرکز بهداشت زنجان").await?;
     let code = national_code::with_check_digit(123_456_789);
     create_person_in_unit(&code, "واحدی", "الف", unit.id).await?;
-    // A person with no unit, narrowed by the same search word.
+    // A person with no unit, narrowed by the same search word —
+    // step 8: they are not listed at all (PHP's `whereIn` never
+    // matches a NULL `u_id`).
     let code_no_unit = national_code::with_check_digit(234_567_890);
     create_person(&code_no_unit, "واحدی", "بدون‌واحد", None, None, None, None).await?;
+    attach_to(&user, unit.id).await?;
 
     app.get(format!("/kargozini/persons?search={}", encode("واحدی")))
         .acting_as(&user)
@@ -1382,7 +1480,7 @@ async fn personnel_list_shows_the_unit_name(app: Application) -> laravel::Result
         .assert_ok()
         .assert_inertia()
         .component("personnel/Index")
-        .satisfies("persons.total", |total: u64| total == 2)
+        .satisfies("persons.total", |total: u64| total == 1)
         .satisfies("persons.data", |rows: Vec<serde_json::Value>| {
             let name = |code: &str| {
                 rows.iter()
@@ -1392,7 +1490,9 @@ async fn personnel_list_shows_the_unit_name(app: Application) -> laravel::Result
             };
             name(code.as_str()).and_then(|value| value.as_str().map(str::to_string))
                 == Some("مرکز بهداشت زنجان".to_string())
-                && name(code_no_unit.as_str()).map(|value| value.is_null()) == Some(true)
+                && !rows
+                    .iter()
+                    .any(|row| row.get("n_code").and_then(serde_json::Value::as_str) == Some(code_no_unit.as_str()))
         });
 
     Ok(())
@@ -1406,6 +1506,8 @@ async fn unit_filter_narrows_the_list(app: Application) -> laravel::Result<()> {
     let code_a = national_code::with_check_digit(123_456_789);
     create_person_in_unit(&code_a, "واحدی", "الف", unit_a.id).await?;
     create_person_in_unit(&national_code::with_check_digit(234_567_890), "واحدی", "ب", unit_b.id).await?;
+    // Step 8: the filtered unit must be in scope to be listed.
+    attach_to(&user, unit_a.id).await?;
 
     app.get(format!("/kargozini/persons?filter_u_id={}", unit_a.id))
         .acting_as(&user)
@@ -1429,6 +1531,8 @@ async fn search_matches_the_unit_name(app: Application) -> laravel::Result<()> {
     let unit = make_unit("مرکز بهداشت زنجان").await?;
     let code = national_code::with_check_digit(123_456_789);
     create_person_in_unit(&code, "سارا", "احمدی", unit.id).await?;
+    // Step 8: the unit must be in scope for the person to be found.
+    attach_to(&user, unit.id).await?;
 
     // The unit name is the only match: no person's own fields
     // contain this word.
@@ -1456,6 +1560,9 @@ async fn sorting_by_unit_name_uses_the_allowlist(app: Application) -> laravel::R
     let code_b = national_code::with_check_digit(234_567_890);
     create_person_in_unit(&code_a, "مرتب", "اول", unit_alef.id).await?;
     create_person_in_unit(&code_b, "مرتب", "دوم", unit_beh.id).await?;
+    // Step 8: both units must be in scope to be listed.
+    attach_to(&user, unit_alef.id).await?;
+    attach_to(&user, unit_beh.id).await?;
 
     let list = |query: &str| {
         app.get(format!("/kargozini/persons?search={}&{query}", encode("مرتب")))
@@ -1482,6 +1589,8 @@ async fn store_saves_the_unit_and_rejects_an_unknown_unit(app: Application) -> l
     let (tahsil, estekhdam, semat, radif) = create_reference_rows().await?;
     let unit = make_unit("مرکز بهداشت").await?;
     let code = national_code::with_check_digit(123_456_789);
+    // Step 8: the submitted unit must be in scope to store the person.
+    attach_to(&user, unit.id).await?;
 
     let mut form = person_form(&code, tahsil.id, estekhdam.id, semat.id, radif.id);
     form.push(("u_id".to_string(), unit.id.to_string()));
@@ -1546,6 +1655,10 @@ async fn update_changes_the_unit_and_can_clear_it(app: Application) -> laravel::
     )
     .await?;
     assert_eq!(person.u_id, None);
+    // Step 8: both units must be in scope — the stored unit and
+    // the submitted unit are both checked on update.
+    attach_to(&user, unit_a.id).await?;
+    attach_to(&user, unit_b.id).await?;
 
     let mut form = person_form(&code, tahsil.id, estekhdam.id, semat.id, radif.id);
     form.push(("u_id".to_string(), unit_a.id.to_string()));
@@ -1588,6 +1701,9 @@ async fn create_page_includes_the_unit_tree(app: Application) -> laravel::Result
         unit_type: UnitType::factory(),
     })
     .await?;
+    // Step 8: the tree only offers accessible units — attaching to
+    // the root brings its active descendants along.
+    attach_to(&user, root.id).await?;
 
     app.get("/kargozini/persons/create")
         .acting_as(&user)
@@ -1639,6 +1755,11 @@ async fn update_sets_the_persons_users_primary_unit(app: Application) -> laravel
     let (tahsil, estekhdam, semat, radif) = create_reference_rows().await?;
     let unit_a = make_unit("واحد الف").await?;
     let unit_b = make_unit("واحد ب").await?;
+    // Step 8: the stored unit (the seed person's factory unit) and
+    // both submitted units must be in scope for the updates.
+    attach_to_persons_unit(&user, person.id).await?;
+    attach_to(&user, unit_a.id).await?;
+    attach_to(&user, unit_b.id).await?;
 
     assert!(user.primary_unit().await?.is_none());
 
@@ -1689,6 +1810,11 @@ async fn store_with_a_unit_but_no_account_creates_no_user_unit(app: Application)
     let (tahsil, estekhdam, semat, radif) = create_reference_rows().await?;
     let unit = make_unit("واحد تستی").await?;
     let code = national_code::with_check_digit(123_456_789);
+    // Step 8: the submitted unit must be in scope to store the
+    // person — the count below is taken after this attach, so it
+    // only holds the actor's own membership.
+    attach_to(&user, unit.id).await?;
+    let units_before = db::table("user_units").count().await?;
 
     let mut form = person_form(&code, tahsil.id, estekhdam.id, semat.id, radif.id);
     form.push(("u_id".to_string(), unit.id.to_string()));
@@ -1707,7 +1833,7 @@ async fn store_with_a_unit_but_no_account_creates_no_user_unit(app: Application)
         .await?
         .expect("the person was stored");
     assert_eq!(stored.u_id, Some(unit.id));
-    assert_eq!(db::table("user_units").count().await?, 0);
+    assert_eq!(db::table("user_units").count().await?, units_before);
 
     Ok(())
 }

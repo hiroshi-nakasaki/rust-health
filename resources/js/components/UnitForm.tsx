@@ -2,7 +2,9 @@
 // Same fields as h-dashboard's `saveUnit()` form
 // (resources/views/livewire/units/index.blade.php in h-dashboard,
 // fork branch beta): name, unit type, region, parent unit,
-// description, and the ticket-receiving flag.
+// description, and the ticket-receiving flag. Step 8 of the units
+// section adds the province select, shown only to admins (units
+// plan, decision 12).
 //
 // `parent_id` is required unless the selected type is the ministry
 // root type — the server enforces this with `required_unless`, and
@@ -24,6 +26,10 @@ export interface UnitFormData {
     name: string;
     unit_type_id: number | null;
     region_id: number | null;
+    // The province the stored region belongs to (the region itself
+    // when it is a province), prefilled by the edit handler for
+    // admins — `null` otherwise.
+    province_id: number | null;
     parent_id: number | null;
     description: string | null;
     can_receive_tickets: boolean;
@@ -33,9 +39,17 @@ interface Props {
     unit?: UnitFormData | null;
     unit_types: ReferenceOption[];
     regions: ReferenceOption[];
+    // Provinces (`regions` with `type = 'province'`) for the
+    // admin-only province select.
+    provinces: ReferenceOption[];
     parents: UnitTreeOption[];
     // True only for holders of `manage_unit_tickets`.
     can_manage_unit_tickets: boolean;
+    // True only for the `admin` role (units plan, decision 12):
+    // only admins see the province field — for everyone else the
+    // stored region comes from their primary unit, so a submitted
+    // province would be ignored by the server anyway.
+    is_admin: boolean;
     // The ministry type id (`UnitType::ROOT_ID`, 1) — the only type
     // whose units may sit at the root without a parent.
     root_unit_type_id: number;
@@ -50,8 +64,10 @@ export default function UnitForm({
     unit,
     unit_types,
     regions,
+    provinces,
     parents,
     can_manage_unit_tickets,
+    is_admin,
     root_unit_type_id,
 }: Props) {
     const isEdit = unit !== null && unit !== undefined;
@@ -126,6 +142,31 @@ export default function UnitForm({
                             {errors.region_id && <p className="mt-1 text-sm text-red-600">{errors.region_id}</p>}
                         </div>
                     </div>
+
+                    {/* Province — admins only (units plan, decision
+                        12). The stored region is the selected region
+                        when one is picked, else this province. */}
+                    {is_admin && (
+                        <div>
+                            <label htmlFor="province_id" className={labelClass}>
+                                استان
+                            </label>
+                            <select
+                                id="province_id"
+                                name="province_id"
+                                defaultValue={unit?.province_id ?? ''}
+                                className={inputClass}
+                            >
+                                <option value="">انتخاب نشده</option>
+                                {provinces.map((option) => (
+                                    <option key={option.id} value={option.id}>
+                                        {option.name}
+                                    </option>
+                                ))}
+                            </select>
+                            {errors.province_id && <p className="mt-1 text-sm text-red-600">{errors.province_id}</p>}
+                        </div>
+                    )}
 
                     {/* Parent unit — required for every type except the
                         ministry root type. A unit may not sit under

@@ -172,11 +172,33 @@ impl Unit {
     /// link can never hide a unit from the form.
     pub async fn tree_options() -> laravel::Result<Vec<UnitTreeOption>> {
         let units = Unit::query().order_by(Unit::name.asc()).get().await?;
+        Ok(Self::build_tree_options(&units))
+    }
 
+    /// The same tree, restricted to the given ids — the pickers in
+    /// the unit and personnel forms only offer units inside the
+    /// caller's accessible set, like h-dashboard (its personnel
+    /// picker queries `whereIn('id', $accessibleIds)` and its unit
+    /// picker filters through the same set). A unit whose parent is
+    /// outside the set is listed as a root, so it stays reachable
+    /// instead of vanishing with its parent.
+    pub async fn tree_options_in(ids: &[i64]) -> laravel::Result<Vec<UnitTreeOption>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let units = Unit::query()
+            .filter(Unit::id.is_in(ids.to_vec()))
+            .order_by(Unit::name.asc())
+            .get()
+            .await?;
+        Ok(Self::build_tree_options(&units))
+    }
+
+    fn build_tree_options(units: &[Unit]) -> Vec<UnitTreeOption> {
         // Children grouped by parent, in name order (the query above
         // already sorts by name, so insertion order is the order).
         let mut children: std::collections::HashMap<Option<i64>, Vec<&Unit>> = std::collections::HashMap::new();
-        for unit in &units {
+        for unit in units {
             children.entry(unit.parent_id).or_default().push(unit);
         }
 
@@ -187,7 +209,7 @@ impl Unit {
         // they are listed as roots instead of being hidden. Sorted
         // by name, pushed in reverse so the first pops first.
         let mut roots: Vec<&Unit> = children.remove(&None).unwrap_or_default();
-        for unit in &units {
+        for unit in units {
             if unit
                 .parent_id
                 .is_some_and(|parent| !units.iter().any(|other| other.id == parent))
@@ -221,7 +243,7 @@ impl Unit {
         }
         // Anything left was unreachable — a `parent_id` cycle with no
         // root — list it as a root rather than dropping it.
-        for unit in &units {
+        for unit in units {
             if !visited.contains(&unit.id) {
                 out.push(UnitTreeOption {
                     id: unit.id,
@@ -231,7 +253,7 @@ impl Unit {
                 });
             }
         }
-        Ok(out)
+        out
     }
 }
 
@@ -242,10 +264,10 @@ impl Unit {
 /// permission — the same grant gates reading and writing here. Only
 /// the ticket-receiving toggle has its own gate,
 /// `manage_unit_tickets` (PHP comment #1679). Fail-closed, like
-/// `PersonPolicy`: no permission, no access. There is deliberately
-/// no organizational scope yet — `user_units` does not exist, so
-/// every holder of `organization` sees every unit until step 8
-/// adds the scope (see the units plan).
+/// `PersonPolicy`: no permission, no access. The organizational
+/// scope is enforced in the handlers (`crate::support::access`,
+/// step 8): the list shows only the caller's accessible units, and
+/// the form refuses a unit or a parent outside that set with 403.
 pub struct UnitPolicy;
 
 #[policy]

@@ -1,5 +1,6 @@
 use app::models::{Person, Region, Unit, UnitPolicy, UnitType, UnitTypeRelationship, User, UserUnit};
 use app::seeders;
+use app::support::access;
 use app::support::national_code;
 use laravel::db::{self, col, values};
 use laravel::model::{create, joined};
@@ -521,6 +522,35 @@ async fn assign_role(user: &User, role: &str) -> laravel::Result<()> {
     Ok(())
 }
 
+/// Attach the user to a unit (role `staff`), so the unit — and its
+/// active descendants — are inside the user's accessible set
+/// (step 8). The scope service reads memberships only, so a test
+/// that needs a user to see or act on a unit must attach them.
+async fn attach_to(user: &User, unit_id: i64) -> laravel::Result<()> {
+    user.units()
+        .attach((
+            unit_id,
+            joined!(UserUnit {
+                role: "staff",
+                is_primary: false
+            }),
+        ))
+        .await?;
+    Ok(())
+}
+
+/// The unit of the seeded test user's person — the `Person`
+/// factory gives every person a unit, and the list tests count it
+/// as a visible row once the user is a member of it.
+async fn seed_users_unit() -> laravel::Result<i64> {
+    let person = Person::query()
+        .filter(Person::n_code.eq("0012345679"))
+        .first()
+        .await?
+        .expect("the seeded test user has a person row");
+    Ok(person.u_id.expect("the factory gives the person a unit"))
+}
+
 #[laravel::test]
 async fn unit_policy_read_and_write_need_organization(_app: Application) -> laravel::Result<()> {
     let user = seed_user().await?;
@@ -611,6 +641,9 @@ async fn organization_users_reach_all_unit_routes(app: Application) -> laravel::
     // instead of reaching a placeholder. The chart handler is still
     // a stub (step 10), so a 200 means the request reached it.
     let unit = create_unit("واحد تستی").await?;
+    // Step 8: the edit form only loads for a unit inside the
+    // caller's accessible set.
+    attach_to(&user, unit.id).await?;
 
     app.get("/units").with_cookies_from(&response).await.assert_ok();
     app.get("/units/create").with_cookies_from(&response).await.assert_ok();
@@ -681,6 +714,9 @@ async fn units_list_shows_relation_names(app: Application) -> laravel::Result<()
     })
     .await?;
     let parent = create_unit("واحد بالادستی").await?;
+    // The tested unit sits under the parent, so membership in the
+    // parent covers it (step 8: descendants are accessible).
+    attach_to(&user, parent.id).await?;
     create!(Unit {
         name: "واحد تستی".to_string(),
         description: Some("توضیح تستی".to_string()),
@@ -715,8 +751,10 @@ async fn units_list_shows_relation_names(app: Application) -> laravel::Result<()
 #[laravel::test]
 async fn units_search_matches_name_words(app: Application) -> laravel::Result<()> {
     let user = list_user().await?;
-    create_unit("مرکز بهداشت شمال").await?;
-    create_unit("مرکز بهداشت جنوب").await?;
+    let north = create_unit("مرکز بهداشت شمال").await?;
+    let south = create_unit("مرکز بهداشت جنوب").await?;
+    attach_to(&user, north.id).await?;
+    attach_to(&user, south.id).await?;
 
     let search = |query: &str| app.get(format!("/units?search={}", encode(query))).acting_as(&user);
 
@@ -762,12 +800,20 @@ async fn units_filters_narrow_the_list(app: Application) -> laravel::Result<()> 
     .await?;
     // A second unit with none of the matching references, and
     // inactive, so each filter can only match the first one.
-    create!(Unit {
+    let other = create!(Unit {
         name: "واحد دیگر".to_string(),
         unit_type: UnitType::factory(),
         is_active: false,
     })
     .await?;
+    // Step 8: the list only shows accessible units — the parent
+    // (which covers the matching child), the seed user's unit, and
+    // the inactive unit, so the old counts still hold. The anchor
+    // of `descendant_ids` is not filtered by `is_active`, so the
+    // inactive unit is accessible as a membership itself.
+    attach_to(&user, parent.id).await?;
+    attach_to(&user, seed_users_unit().await?).await?;
+    attach_to(&user, other.id).await?;
 
     for (param, id) in [
         ("filter_unit_type_id", unit_type.id),
@@ -836,6 +882,10 @@ async fn units_sorting_uses_the_allowlist(app: Application) -> laravel::Result<(
     .await?;
     let parent_alef = create_unit("الف").await?;
     let parent_beh = create_unit("ب").await?;
+    // The sorted rows sit under these parents, so membership in
+    // the parents covers them (step 8).
+    attach_to(&user, parent_alef.id).await?;
+    attach_to(&user, parent_beh.id).await?;
     // The shared first word narrows the list to these two rows; each
     // row carries the "الف" reference in one column and "ب" in the
     // others, so the sort direction decides which comes first.
@@ -924,12 +974,16 @@ async fn units_pagination_defaults_to_twenty_and_honors_per_page(app: Applicatio
     // `Person` factory — 26 rows, which still pages 2 / 3 / 1 at
     // 20 / 10 / 50 per page.
     for index in 0..25 {
-        create!(Unit {
+        let unit = create!(Unit {
             name: format!("واحد {index}"),
             unit_type: UnitType::factory(),
         })
         .await?;
+        // Step 8: every row must be accessible to be listed.
+        attach_to(&user, unit.id).await?;
     }
+    // The seed user's unit is the 26th row, like before step 8.
+    attach_to(&user, seed_users_unit().await?).await?;
 
     let list = |query: &str| app.get(format!("/units{query}")).acting_as(&user);
 
@@ -985,6 +1039,8 @@ async fn units_list_page_includes_filter_options(app: Application) -> laravel::R
     })
     .await?;
     let parent = create_unit("ریشه").await?;
+    // Step 8: the parent picker only offers accessible units.
+    attach_to(&user, parent.id).await?;
     create_unit("فرزند").await?;
 
     app.get("/units")
@@ -1112,6 +1168,9 @@ async fn unit_form_pages_render_with_options(app: Application) -> laravel::Resul
         unit_type_id: Some(ministry.id),
     })
     .await?;
+    // Step 8: the parent picker and the edit form only work inside
+    // the caller's accessible set.
+    attach_to(&user, parent.id).await?;
 
     // The create form offers the ticket checkbox only to holders of
     // `manage_unit_tickets`.
@@ -1165,11 +1224,17 @@ async fn store_creates_a_unit_and_redirects_to_the_list(app: Application) -> lar
         region_type: "county".to_string(),
     })
     .await?;
+    // The parent carries the region the form submits, and it is the
+    // actor's primary unit — so the stored region comes from the
+    // primary unit (step 8, decision 12), not from the payload.
     let parent = create!(Unit {
         name: "وزارت بهداشت".to_string(),
         unit_type_id: Some(ministry.id),
+        region_id: Some(region.id),
     })
     .await?;
+    attach_to(&user, parent.id).await?;
+    user.set_primary_unit(parent.id).await?;
 
     let mut form = unit_form("دانشگاه علوم پزشکی زنجان", university.id, parent.id, region.id);
     form.push(("can_receive_tickets".to_string(), "on".to_string()));
@@ -1296,6 +1361,9 @@ async fn store_rejects_a_parent_type_outside_the_matrix(app: Application) -> lar
         unit_type_id: Some(hospital.id),
     })
     .await?;
+    // The parent is in scope, so the matrix rule — not the scope
+    // check — is what rejects the form (step 8).
+    attach_to(&user, hospital_unit.id).await?;
     let _ministry_unit = create!(Unit {
         name: "وزارت بهداشت".to_string(),
         unit_type_id: Some(ministry.id),
@@ -1341,6 +1409,7 @@ async fn store_accepts_the_self_edges_of_the_type_matrix(app: Application) -> la
         unit_type_id: Some(setadi.id),
     })
     .await?;
+    attach_to(&user, parent.id).await?;
 
     let form = unit_form("ستاد فرعی", setadi.id, parent.id, region.id);
     app.post("/units")
@@ -1420,6 +1489,9 @@ async fn update_allows_a_root_unit_to_stay_a_root_for_non_admins(app: Applicatio
     seeders::units().await?;
     let user = write_user().await?;
     let ministry = Unit::query().find_or_fail(1).await?;
+    // Step 8: the root unit itself must be in scope to edit it —
+    // membership in the root covers the whole tree.
+    attach_to(&user, ministry.id).await?;
 
     let form = vec![
         ("name".to_string(), "وزارت بهداشت مرکزی".to_string()),
@@ -1479,6 +1551,9 @@ async fn update_rejects_moving_a_unit_under_itself_or_a_descendant(app: Applicat
         parent_id: Some(child.id),
     })
     .await?;
+    // Membership in the child covers the child and the grandchild,
+    // so the cycle rule — not the scope check — rejects the moves.
+    attach_to(&user, child.id).await?;
 
     // Under its own descendant.
     let form = unit_form("دانشگاه", university.id, grandchild.id, region.id);
@@ -1519,6 +1594,10 @@ async fn can_receive_tickets_is_only_written_with_the_ticket_permission(app: App
         unit_type_id: Some(ministry.id),
     })
     .await?;
+    // Both actors are members of the parent, so the scope checks
+    // pass and the ticket-permission rule is what decides.
+    attach_to(&plain, parent.id).await?;
+    attach_to(&ticket_holder, parent.id).await?;
 
     // A submitted checkbox from a user without the permission is
     // dropped: the unit is created without ticket acceptance.
@@ -1804,6 +1883,366 @@ async fn user_units_seeder_derives_from_persons_u_id(_app: Application) -> larav
     seeders::user_units().await?;
     assert_eq!(db::table("user_units").count().await?, 2);
     assert_eq!(user_a.primary_unit().await?.expect("primary").id, unit_a.id);
+
+    Ok(())
+}
+
+// Units section, step 8 of 11: the organizational scope —
+// `accessible_unit_ids` (the equivalent of h-dashboard's
+// `AccessService::accessibleUnitIds()`), the scoped units list,
+// the scope checks on the unit form, and the region rule
+// (decision 12).
+
+#[laravel::test]
+async fn accessible_unit_ids_is_memberships_plus_descendants(_app: Application) -> laravel::Result<()> {
+    // A tree: root → child → grandchild, plus an unrelated sibling.
+    let root = create_unit("ریشه").await?;
+    let child = make_unit_under("فرزند", root.id).await?;
+    let grandchild = make_unit_under("نوه", child.id).await?;
+    let sibling = create_unit("واحد دیگر").await?;
+    let inactive_child = create!(Unit {
+        name: "فرزند غیرفعال".to_string(),
+        unit_type: UnitType::factory(),
+        parent_id: Some(root.id),
+        is_active: false,
+    })
+    .await?;
+
+    let user = seed_user().await?;
+    // No memberships: in scope of nothing — never "all units".
+    assert_eq!(access::accessible_unit_ids(&user).await?, Vec::<i64>::new());
+
+    // An admin role without memberships is no different: PHP has no
+    // admin shortcut in `accessibleUnitIds()` either — an admin sees
+    // all units only when their memberships include the root.
+    assign_role(&user, "admin").await?;
+    assert_eq!(access::accessible_unit_ids(&user).await?, Vec::<i64>::new());
+
+    attach_to(&user, root.id).await?;
+    let mut ids = access::accessible_unit_ids(&user).await?;
+    ids.sort_unstable();
+    // The root, the active child and grandchild — but not the
+    // sibling, and not the inactive child: the recursive step only
+    // follows into active units, like PHP's `descendantIds()`.
+    let mut expected = vec![root.id, child.id, grandchild.id];
+    expected.sort_unstable();
+    assert_eq!(ids, expected);
+    assert!(!ids.contains(&sibling.id));
+    assert!(!ids.contains(&inactive_child.id));
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn units_list_shows_only_accessible_units(app: Application) -> laravel::Result<()> {
+    let user = list_user().await?;
+    let root = create_unit("ریشه").await?;
+    let child = make_unit_under("فرزند", root.id).await?;
+    let other = create_unit("واحد دیگر").await?;
+    attach_to(&user, root.id).await?;
+
+    app.get("/units")
+        .acting_as(&user)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("units/Index")
+        .satisfies("units.total", |total: u64| total == 2)
+        .satisfies("units.data", |rows: Vec<serde_json::Value>| {
+            let ids: Vec<i64> = rows.iter().filter_map(|row| row.get("id")?.as_i64()).collect();
+            ids.contains(&root.id) && ids.contains(&child.id) && !ids.contains(&other.id)
+        });
+
+    // A user with no memberships sees an empty list — a 200, not a
+    // 403: the permission gate passed, the scope is just empty.
+    let stranger = write_user_with(&national_code::with_check_digit(123_456_788)).await?;
+    app.get("/units")
+        .acting_as(&stranger)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .satisfies("units.total", |total: u64| total == 0);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn units_create_form_offers_only_accessible_parents(app: Application) -> laravel::Result<()> {
+    let user = write_user().await?;
+    let root = create_unit("ریشه").await?;
+    let other = create_unit("واحد دیگر").await?;
+    attach_to(&user, root.id).await?;
+
+    app.get("/units/create")
+        .acting_as(&user)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("units/Create")
+        .satisfies("parents", |parents: Vec<serde_json::Value>| {
+            let ids: Vec<i64> = parents.iter().filter_map(|row| row.get("id")?.as_i64()).collect();
+            ids.contains(&root.id) && !ids.contains(&other.id)
+        });
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn store_rejects_a_parent_outside_the_scope(app: Application) -> laravel::Result<()> {
+    let user = write_user().await?;
+    let (ministry, university) = create_type_matrix().await?;
+    let region = create!(Region {
+        name: "زنجان".to_string(),
+        region_type: "county".to_string(),
+    })
+    .await?;
+    let inside = create!(Unit {
+        name: "وزارت بهداشت".to_string(),
+        unit_type_id: Some(ministry.id),
+    })
+    .await?;
+    let outside = create!(Unit {
+        name: "واحد دیگر".to_string(),
+        unit_type_id: Some(ministry.id),
+    })
+    .await?;
+    attach_to(&user, inside.id).await?;
+
+    // The parent is outside the scope: a 403, not a validation
+    // error (h-dashboard issue #817).
+    let form = unit_form("دانشگاه", university.id, outside.id, region.id);
+    app.post("/units")
+        .acting_as(&user)
+        .from("/units/create")
+        .form(form)
+        .await
+        .assert_forbidden();
+    assert!(Unit::query().filter(Unit::name.eq("دانشگاه")).first().await?.is_none());
+
+    // The same form under an in-scope parent is accepted.
+    let form = unit_form("دانشگاه", university.id, inside.id, region.id);
+    app.post("/units")
+        .acting_as(&user)
+        .from("/units/create")
+        .form(form)
+        .await
+        .assert_redirect_to("/units");
+    assert!(Unit::query().filter(Unit::name.eq("دانشگاه")).first().await?.is_some());
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn edit_and_update_reject_a_unit_outside_the_scope(app: Application) -> laravel::Result<()> {
+    let user = write_user().await?;
+    let (ministry, _university) = create_type_matrix().await?;
+    let region = create!(Region {
+        name: "زنجان".to_string(),
+        region_type: "county".to_string(),
+    })
+    .await?;
+    let inside = create!(Unit {
+        name: "واحد در دسترس".to_string(),
+        unit_type_id: Some(ministry.id),
+    })
+    .await?;
+    let outside = create!(Unit {
+        name: "واحد دیگر".to_string(),
+        unit_type_id: Some(ministry.id),
+    })
+    .await?;
+    attach_to(&user, inside.id).await?;
+
+    // The edit form never loads for a unit outside the scope.
+    app.get(format!("/units/{}/edit", outside.id))
+        .acting_as(&user)
+        .await
+        .assert_forbidden();
+
+    // Updating the outside unit is refused even with a valid form.
+    let form = unit_form("واحد دیگر", ministry.id, inside.id, region.id);
+    app.put(format!("/units/{}", outside.id))
+        .acting_as(&user)
+        .from(&format!("/units/{}/edit", outside.id))
+        .form(form)
+        .await
+        .assert_forbidden();
+
+    // Updating the inside unit under an outside parent is refused too.
+    let form = unit_form("واحد در دسترس", ministry.id, outside.id, region.id);
+    app.put(format!("/units/{}", inside.id))
+        .acting_as(&user)
+        .from(&format!("/units/{}/edit", inside.id))
+        .form(form)
+        .await
+        .assert_forbidden();
+    assert_eq!(Unit::query().find_or_fail(inside.id).await?.parent_id, None);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn determine_region_id_uses_the_primary_unit_region_for_non_admins(app: Application) -> laravel::Result<()> {
+    let user = write_user().await?;
+    let (ministry, university) = create_type_matrix().await?;
+    let primary_region = create!(Region {
+        name: "تهران".to_string(),
+        region_type: "province".to_string(),
+    })
+    .await?;
+    let submitted_region = create!(Region {
+        name: "زنجان".to_string(),
+        region_type: "county".to_string(),
+    })
+    .await?;
+    let primary = create!(Unit {
+        name: "واحد اصلی".to_string(),
+        unit_type_id: Some(ministry.id),
+        region_id: Some(primary_region.id),
+    })
+    .await?;
+    let parent = create!(Unit {
+        name: "وزارت بهداشت".to_string(),
+        unit_type_id: Some(ministry.id),
+    })
+    .await?;
+    attach_to(&user, primary.id).await?;
+    attach_to(&user, parent.id).await?;
+    user.set_primary_unit(primary.id).await?;
+
+    // The submitted region is ignored: the stored region comes from
+    // the primary unit (decision 12) — the same "server ignores the
+    // payload" rule as the ticket flag.
+    let form = unit_form("دانشگاه", university.id, parent.id, submitted_region.id);
+    app.post("/units")
+        .acting_as(&user)
+        .from("/units/create")
+        .form(form)
+        .await
+        .assert_redirect_to("/units");
+    let stored = Unit::query()
+        .filter(Unit::name.eq("دانشگاه"))
+        .first()
+        .await?
+        .expect("the unit was stored");
+    assert_eq!(stored.region_id, Some(primary_region.id));
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn determine_region_id_uses_the_submitted_region_for_admins(app: Application) -> laravel::Result<()> {
+    let admin = write_user().await?;
+    assign_role(&admin, "admin").await?;
+    let (ministry, university) = create_type_matrix().await?;
+    let province = create!(Region {
+        name: "تهران".to_string(),
+        region_type: "province".to_string(),
+    })
+    .await?;
+    let county = create!(Region {
+        name: "زنجان".to_string(),
+        region_type: "county".to_string(),
+        parent_id: Some(province.id),
+    })
+    .await?;
+    let parent = create!(Unit {
+        name: "وزارت بهداشت".to_string(),
+        unit_type_id: Some(ministry.id),
+    })
+    .await?;
+    attach_to(&admin, parent.id).await?;
+
+    // An admin's submitted region wins (PHP's ministry branch:
+    // `region_id ?: province_id`).
+    let form = unit_form("دانشگاه الف", university.id, parent.id, county.id);
+    app.post("/units")
+        .acting_as(&admin)
+        .from("/units/create")
+        .form(form)
+        .await
+        .assert_redirect_to("/units");
+    assert_eq!(
+        Unit::query()
+            .filter(Unit::name.eq("دانشگاه الف"))
+            .first()
+            .await?
+            .expect("the unit was stored")
+            .region_id,
+        Some(county.id)
+    );
+
+    // With no region, the submitted province is the region.
+    let mut form = unit_form("دانشگاه ب", university.id, parent.id, county.id);
+    form.retain(|(key, _)| key != "region_id");
+    form.push(("province_id".to_string(), province.id.to_string()));
+    app.post("/units")
+        .acting_as(&admin)
+        .from("/units/create")
+        .form(form)
+        .await
+        .assert_redirect_to("/units");
+    assert_eq!(
+        Unit::query()
+            .filter(Unit::name.eq("دانشگاه ب"))
+            .first()
+            .await?
+            .expect("the unit was stored")
+            .region_id,
+        Some(province.id)
+    );
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn edit_form_prefills_province_id_from_the_stored_region(app: Application) -> laravel::Result<()> {
+    let admin = write_user().await?;
+    assign_role(&admin, "admin").await?;
+    let (ministry, _university) = create_type_matrix().await?;
+    let province = create!(Region {
+        name: "تهران".to_string(),
+        region_type: "province".to_string(),
+    })
+    .await?;
+    let county = create!(Region {
+        name: "زنجان".to_string(),
+        region_type: "county".to_string(),
+        parent_id: Some(province.id),
+    })
+    .await?;
+    // A unit in the county: the form shows its province.
+    let in_county = create!(Unit {
+        name: "واحد شهرستانی".to_string(),
+        unit_type_id: Some(ministry.id),
+        region_id: Some(county.id),
+    })
+    .await?;
+    // A unit in the province itself: the form shows the region.
+    let in_province = create!(Unit {
+        name: "واحد استانی".to_string(),
+        unit_type_id: Some(ministry.id),
+        region_id: Some(province.id),
+    })
+    .await?;
+    attach_to(&admin, in_county.id).await?;
+    attach_to(&admin, in_province.id).await?;
+
+    app.get(format!("/units/{}/edit", in_county.id))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("units/Edit")
+        .equals("unit.province_id", province.id);
+
+    app.get(format!("/units/{}/edit", in_province.id))
+        .acting_as(&admin)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("units/Edit")
+        .equals("unit.province_id", province.id);
 
     Ok(())
 }

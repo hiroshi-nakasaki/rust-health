@@ -83,10 +83,11 @@ impl Person {
 /// (create/edit/delete) on `manage_personnel` — the gate is read-only, so
 /// writes are checked separately inside the component (issue #805).
 /// These abilities check the same grants in Rust. Fail-closed, like
-/// `UserPolicy`: no permission, no access. There is deliberately no
-/// organizational scope yet — `units` and `user_units` do not exist, so
-/// every holder of `kargozini|manage_personnel` sees every person until
-/// the units module adds the scope (see the personnel plan).
+/// `UserPolicy`: no permission, no access. The organizational scope
+/// is enforced in the handlers (`crate::support::access`, units
+/// section step 8): the list shows only persons whose unit is in
+/// the caller's accessible set, and the form refuses a stored or
+/// submitted unit outside that set with 403.
 pub struct PersonPolicy;
 
 #[policy]

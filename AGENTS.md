@@ -147,10 +147,13 @@ on unique violation) — the `user_units` seeder derived from
 in the personnel `store`/`update` handlers that sets the person's
 unit as the primary unit of their login account (no account, no
 error; a soft-deleted account is not touched; clearing `u_id`
-leaves the primary untouched). The delete/toggle (step 9) and
-chart (step 10) handlers are still stubs. Tests in
-`tests/units.rs` and `tests/personnel.rs`. No organizational scope
-yet — that comes with step 8.
+leaves the primary untouched). Step 8 added the organizational
+scope (`src/support/access.rs`: `accessible_unit_ids` — memberships
+plus active descendants, no admin shortcut like PHP; scoped units
+and personnel lists, scoped pickers, 403 scope checks on both
+forms, and the decision-12 region rule). The delete/toggle (step 9)
+and chart (step 10) handlers are still stubs. Tests in
+`tests/units.rs` and `tests/personnel.rs`.
 
 Known deferred items (not personnel work): the frontend format job
 used to fail on `docker-compose.yml` and

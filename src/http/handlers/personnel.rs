@@ -9,8 +9,14 @@
 //! indicator — whether each person has an active login account — to the
 //! list and, read-only, to the edit form. Units section, step 7 of 11:
 //! after `store`/`update`, the person's unit becomes the primary unit
-//! of their login account (`sync_primary_unit` below).
+//! of their login account (`sync_primary_unit` below). Units section,
+//! step 8 of 11: the organizational scope (`crate::support::access`)
+//! — the list shows only persons whose unit is in the caller's
+//! accessible set (h-dashboard's `->accessible('u_id')`), the unit
+//! picker only offers accessible units, and the form refuses a
+//! stored or submitted unit outside that set with 403.
 
+use laravel::auth::Authenticated;
 use laravel::db::{self, Order, col};
 use laravel::inertia::{self, Page, props};
 use laravel::model::{create, update};
@@ -21,6 +27,7 @@ use serde::Serialize;
 
 use crate::http::handlers::auth::NationalCode;
 use crate::models::{Estekhdam, Person, Radif, Semat, Tahsil, Unit, User};
+use crate::support::access;
 use crate::support::national_code;
 
 /// Query-string filters for the personnel list.
@@ -116,12 +123,18 @@ pub struct AppliedFilters {
 /// search come from the units section (step 3 of 11): the search
 /// matches the unit name too (`exists_where`, the framework's
 /// `orWhereHas`), and sorting by `unit_name` uses the same
-/// correlated-subquery pattern as the other reference names. There
-/// is deliberately no organizational scope yet — `user_units` does
-/// not exist, so every holder of `kargozini|manage_personnel` sees
-/// every person until the units module adds the scope (see the
-/// personnel plan).
-pub async fn index(Query(filters): Query<PersonFilters>) -> laravel::Result<Page> {
+/// correlated-subquery pattern as the other reference names.
+///
+/// Units section, step 8 of 11: the list is scoped to the caller's
+/// accessible units — h-dashboard's `->accessible('u_id')`, a
+/// `whereIn` on `u_id` — so search, filters and pagination all run
+/// on that set. A person with no unit (`u_id` null) never matches
+/// a `whereIn`, so they are not listed, exactly like PHP; the unit
+/// picker is scoped the same way.
+pub async fn index(
+    Authenticated(user): Authenticated<User>,
+    Query(filters): Query<PersonFilters>,
+) -> laravel::Result<Page> {
     let per_page = match filters.per_page {
         Some(10) | Some(50) => filters.per_page.unwrap(),
         _ => 20,
@@ -136,6 +149,7 @@ pub async fn index(Query(filters): Query<PersonFilters>) -> laravel::Result<Page
         .split_whitespace()
         .collect();
 
+    let accessible_ids = access::accessible_unit_ids(&user).await?;
     let mut query = Person::query()
         .with((
             Person::tahsil,
@@ -145,6 +159,7 @@ pub async fn index(Query(filters): Query<PersonFilters>) -> laravel::Result<Page
             Person::unit,
             Person::user,
         ))
+        .filter(Person::u_id.is_in(accessible_ids.clone()))
         .filter(filters.filter_t_id.map(|id| Person::t_id.eq(id)))
         .filter(filters.filter_e_id.map(|id| Person::e_id.eq(id)))
         .filter(filters.filter_s_id.map(|id| Person::s_id.eq(id)))
@@ -194,7 +209,7 @@ pub async fn index(Query(filters): Query<PersonFilters>) -> laravel::Result<Page
     let estekhdams = reference_options("estekhdams").await?;
     let semats = reference_options("semats").await?;
     let radifs = reference_options("radifs").await?;
-    let units = Unit::tree_options().await?;
+    let units = Unit::tree_options_in(&accessible_ids).await?;
 
     Ok(inertia::render(
         "personnel/Index",
@@ -394,13 +409,16 @@ impl From<&Person> for PersonFormData {
     }
 }
 
-/// The create-person form (step 6 of 10).
-pub async fn create() -> laravel::Result<Page> {
+/// The create-person form (step 6 of 10). Units section, step 8
+/// of 11: the unit picker only offers units inside the caller's
+/// accessible set, like h-dashboard's scoped picker.
+pub async fn create(Authenticated(user): Authenticated<User>) -> laravel::Result<Page> {
+    let accessible_ids = access::accessible_unit_ids(&user).await?;
     let tahsils = reference_options("tahsils").await?;
     let estekhdams = reference_options("estekhdams").await?;
     let semats = reference_options("semats").await?;
     let radifs = reference_options("radifs").await?;
-    let units = Unit::tree_options().await?;
+    let units = Unit::tree_options_in(&accessible_ids).await?;
 
     Ok(inertia::render(
         "personnel/Create",
@@ -416,8 +434,15 @@ pub async fn create() -> laravel::Result<Page> {
 
 /// Store a new person (step 6 of 10). Units section, step 7 of 11:
 /// after the save, the person's unit becomes the primary unit of
-/// their login account (see `sync_primary_unit`).
-pub async fn store(Valid(mut form): Valid<StorePerson>) -> laravel::Result<Redirect> {
+/// their login account (see `sync_primary_unit`). Units section,
+/// step 8 of 11: the submitted unit must sit inside the caller's
+/// accessible set (h-dashboard's create check in `savePerson()`) —
+/// outside it, a 403, not a validation error. No unit (`None`) is
+/// allowed — `u_id` is nullable here, unlike PHP.
+pub async fn store(
+    Authenticated(user): Authenticated<User>,
+    Valid(mut form): Valid<StorePerson>,
+) -> laravel::Result<Redirect> {
     // Normalize Persian/Arabic digits before the uniqueness check and
     // the insert, so `۰۰۱۲۳۴۵۶۷۹` and `0012345679` are the same code.
     // The `unique` rule cannot do this — it queries with the raw
@@ -435,6 +460,8 @@ pub async fn store(Valid(mut form): Valid<StorePerson>) -> laravel::Result<Redir
     }
     form.n_code = n_code;
 
+    access::require_optional_unit_in_scope(&user, form.u_id, "شما مجاز به ثبت پرسنل در این واحد نیستید.").await?;
+
     let person = create!(Person { ..form }).await?;
     sync_primary_unit(&person.n_code, person.u_id).await?;
 
@@ -446,14 +473,20 @@ pub async fn store(Valid(mut form): Valid<StorePerson>) -> laravel::Result<Redir
 /// status as a read-only prop: creating accounts is not done from this
 /// page — user administration is a separate admin phase — so the form
 /// only shows whether an active account exists for this `n_code`.
-pub async fn edit(Params(id): Params<i64>) -> laravel::Result<Page> {
+/// Units section, step 8 of 11: the stored unit must sit inside the
+/// caller's accessible set (h-dashboard's `editPerson()` check) —
+/// outside it, the form never loads, with a 403; a person with no
+/// unit loads fine. The unit picker is scoped the same way.
+pub async fn edit(Params(id): Params<i64>, Authenticated(user): Authenticated<User>) -> laravel::Result<Page> {
     let person = Person::query().with(Person::user).find_or_fail(id).await?;
+    access::require_optional_unit_in_scope(&user, person.u_id, "شما مجاز به ویرایش این پرسنل نیستید.").await?;
+    let accessible_ids = access::accessible_unit_ids(&user).await?;
     let has_account = person.user.as_ref().is_some_and(|user| user.deleted_at.is_none());
     let tahsils = reference_options("tahsils").await?;
     let estekhdams = reference_options("estekhdams").await?;
     let semats = reference_options("semats").await?;
     let radifs = reference_options("radifs").await?;
-    let units = Unit::tree_options().await?;
+    let units = Unit::tree_options_in(&accessible_ids).await?;
 
     Ok(inertia::render(
         "personnel/Edit",
@@ -473,9 +506,23 @@ pub async fn edit(Params(id): Params<i64>) -> laravel::Result<Page> {
 /// `UpdatePerson`, so even a submitted value is ignored — the national
 /// code never changes on edit. Units section, step 7 of 11: after the
 /// save, the person's unit becomes the primary unit of their login
-/// account (see `sync_primary_unit`).
-pub async fn update(Params(id): Params<i64>, Valid(form): Valid<UpdatePerson>) -> laravel::Result<Redirect> {
+/// account (see `sync_primary_unit`). Units section, step 8 of 11:
+/// both the stored unit and the submitted unit must sit inside the
+/// caller's accessible set (h-dashboard's update checks in
+/// `savePerson()`, issue #805) — either one outside it is a 403
+/// with the transfer message. `None` on either side is allowed:
+/// a person with no unit stays editable, and clearing the unit is
+/// not a transfer to a unit outside the set.
+pub async fn update(
+    Params(id): Params<i64>,
+    Authenticated(user): Authenticated<User>,
+    Valid(form): Valid<UpdatePerson>,
+) -> laravel::Result<Redirect> {
     let mut person = Person::query().find_or_fail(id).await?;
+    access::require_optional_unit_in_scope(&user, person.u_id, "شما مجاز به انتقال این پرسنل به این واحد نیستید.")
+        .await?;
+    access::require_optional_unit_in_scope(&user, form.u_id, "شما مجاز به انتقال این پرسنل به این واحد نیستید.")
+        .await?;
     // `update!` moves the form, so read the unit first.
     let unit_id = form.u_id;
     update!(person { ..form }).await?;

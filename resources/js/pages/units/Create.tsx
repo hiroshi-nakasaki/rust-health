@@ -6,12 +6,22 @@ import type { UnitTreeOption } from '../../components/UnitTreePicker';
 interface Props {
     unit_types: ReferenceOption[];
     regions: ReferenceOption[];
+    provinces: ReferenceOption[];
     parents: UnitTreeOption[];
     can_manage_unit_tickets: boolean;
+    is_admin: boolean;
     root_unit_type_id: number;
 }
 
-export default function Create({ unit_types, regions, parents, can_manage_unit_tickets, root_unit_type_id }: Props) {
+export default function Create({
+    unit_types,
+    regions,
+    provinces,
+    parents,
+    can_manage_unit_tickets,
+    is_admin,
+    root_unit_type_id,
+}: Props) {
     return (
         <div dir="rtl" lang="fa" className="min-h-screen bg-zinc-50 font-sans text-zinc-800">
             <Head title="ایجاد واحد جدید" />
@@ -23,8 +33,10 @@ export default function Create({ unit_types, regions, parents, can_manage_unit_t
                     <UnitForm
                         unit_types={unit_types}
                         regions={regions}
+                        provinces={provinces}
                         parents={parents}
                         can_manage_unit_tickets={can_manage_unit_tickets}
+                        is_admin={is_admin}
                         root_unit_type_id={root_unit_type_id}
                     />
                 </div>

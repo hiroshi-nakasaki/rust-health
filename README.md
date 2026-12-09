@@ -398,8 +398,8 @@ explicitly.
   `000008`); `Person::unit` (BelongsTo) and `Unit::persons` (HasMany);
   the unit column, filter, name search and `unit_name` sorting in the
   personnel list; the shared `UnitTreePicker.tsx` in the personnel
-  form and the list filter. No organizational scope yet — that comes
-  with step 8 (`user_units`).
+  form and the list filter. Organizational scope comes with step 8
+  (below).
 - **`UnitPolicy` + routes (step 4):** `UnitPolicy` beside `Unit`
   (read and write: `organization`; ticket toggle:
   `manage_unit_tickets`); the seven `/units` routes in
@@ -417,9 +417,8 @@ explicitly.
   subqueries, the parent one aliased since the table is `units`
   itself), pagination 20 with 10/20/50 options; columns like
   h-dashboard (name, description, unit type, region, parent unit,
-  ticket acceptance, status). No organizational scope yet — that comes
-  with step 8 (`user_units`); the ticket toggle and delete come with
-  step 9.
+  ticket acceptance, status). Organizational scope comes with step 8
+  (below); the ticket toggle and delete come with step 9.
 - **Create/edit form (step 6):** `units::create` / `store` / `edit` /
   `update` in `src/http/handlers/units.rs` with `StoreUnit` /
   `UpdateUnit` (`Valid<T>`, mirroring `saveUnit()` in h-dashboard:
@@ -454,8 +453,24 @@ explicitly.
   after a person is stored/updated with a `u_id`, that unit becomes
   the primary unit of the person's login account (no account, no
   error). The legacy `User::unit()` BelongsTo is not carried over —
-  the `users` table has no `unit_id` column. No organizational scope
-  yet — that comes with step 8.
+  the `users` table has no `unit_id` column.
+- **Organizational scope (step 8):** `access::accessible_unit_ids`
+  in `src/support/access.rs` (the equivalent of h-dashboard's
+  `AccessService::accessibleUnitIds()`) — the user's `user_units`
+  memberships plus all active descendants via
+  `Unit::descendant_ids` (recursive CTE, depth cap 100); no admin
+  shortcut, like PHP: an admin with no memberships sees nothing, and
+  an admin sees all units only when their memberships include the
+  root. The units list and the personnel list show only accessible
+  rows (a person with no unit is never listed — PHP's `whereIn`
+  never matches NULL); the unit pickers offer only accessible units;
+  the personnel form refuses a stored or submitted unit outside the
+  set (403, PHP's transfer message), and the unit form refuses an
+  edited unit or a new parent outside the set (403). Region rule
+  (plan decision 12): an admin's `region_id ?: province_id`, anyone
+  else's primary unit's region — the `province_id` field only
+  reaches the form for admins. Tests in `tests/units.rs` and
+  `tests/personnel.rs`.
 
 ### Requirements
 
