@@ -6,11 +6,11 @@ import UnitTreePicker, { type UnitTreeOption } from '../../components/UnitTreePi
 // fork branch beta): same columns (#, name, description, unit type,
 // region, parent unit, ticket acceptance, status), text search in
 // the name, exact-match filters for type / region / parent / status,
-// allowlisted sorting and 10/20/50 pagination.
-// Differences from PHP, all deliberate: no organizational scope yet
-// (every holder of `organization` sees every unit until the units
-// module adds it in step 8); the ticket toggle and delete live in
-// step 9, so this page only links to the edit form (step 6).
+// allowlisted sorting and 10/20/50 pagination. Step 8 scopes the
+// list to the caller's accessible units; step 9 adds the
+// delete / deactivate / ticket-toggle buttons, each asking first
+// (the confirm texts are PHP's `wire:confirm` texts from the same
+// Livewire list).
 interface UnitRow {
     id: number;
     name: string;
@@ -62,6 +62,7 @@ interface Props {
     unit_types: ReferenceOption[];
     regions: ReferenceOption[];
     parents: UnitTreeOption[];
+    can_manage_unit_tickets: boolean;
 }
 
 const sortColumns: { key: string; label: string }[] = [
@@ -72,7 +73,7 @@ const sortColumns: { key: string; label: string }[] = [
     { key: 'parent_name', label: 'واحد بالادستی' },
 ];
 
-export default function Index({ units, filters, unit_types, regions, parents }: Props) {
+export default function Index({ units, filters, unit_types, regions, parents, can_manage_unit_tickets }: Props) {
     const { flash } = usePage<{ flash?: { status?: string; error?: string } }>().props;
 
     // A sort header keeps the active search and filters and flips the
@@ -284,12 +285,77 @@ export default function Index({ units, filters, unit_types, regions, parents }: 
                                             )}
                                         </td>
                                         <td className="px-4 py-3 whitespace-nowrap">
-                                            <Link
-                                                href={`/units/${unit.id}/edit`}
-                                                className="rounded-lg border border-zinc-300 px-3 py-1.5 text-xs font-medium transition hover:border-amber-500 hover:text-amber-600"
-                                            >
-                                                ویرایش
-                                            </Link>
+                                            <div className="flex flex-wrap gap-2">
+                                                <Link
+                                                    href={`/units/${unit.id}/edit`}
+                                                    className="rounded-lg border border-zinc-300 px-3 py-1.5 text-xs font-medium transition hover:border-amber-500 hover:text-amber-600"
+                                                >
+                                                    ویرایش
+                                                </Link>
+                                                {/* Deactivate / re-activate asks first:
+                                                    returning false from `onBefore`
+                                                    cancels the request. The target
+                                                    state rides as a hidden field —
+                                                    "1" to activate, "0" to deactivate. */}
+                                                <Form
+                                                    action={`/units/${unit.id}/set-inactive`}
+                                                    method="post"
+                                                    onBefore={() =>
+                                                        window.confirm(
+                                                            unit.is_active
+                                                                ? 'این واحد و تمام زیرمجموعه‌های فعال آن از دید مدیران بالادستی حذف می‌شود. اطلاعات آن حفظ می‌شود و هر زمان می‌توانید دوباره آن را فعال کنید. مطمئن هستید؟'
+                                                                : 'این واحد دوباره در دسترس مدیران بالادستی و در مسیرهای تیکت قرار می‌گیرد. مطمئن هستید؟',
+                                                        )
+                                                    }
+                                                >
+                                                    <input
+                                                        type="hidden"
+                                                        name="active"
+                                                        value={unit.is_active ? '0' : '1'}
+                                                    />
+                                                    <button
+                                                        type="submit"
+                                                        className="rounded-lg border border-zinc-300 px-3 py-1.5 text-xs font-medium transition hover:border-amber-500 hover:text-amber-600"
+                                                    >
+                                                        {unit.is_active ? 'غیرفعال کردن' : 'فعال کردن'}
+                                                    </button>
+                                                </Form>
+                                                {/* The ticket toggle is only offered
+                                                    to holders of `manage_unit_tickets`
+                                                    — the handler enforces the same
+                                                    gate. Toggling needs no confirm:
+                                                    it flips a flag, it destroys
+                                                    nothing. */}
+                                                {can_manage_unit_tickets && (
+                                                    <Form action={`/units/${unit.id}/toggle-tickets`} method="post">
+                                                        <button
+                                                            type="submit"
+                                                            title="تغییر وضعیت پذیرش تیکت"
+                                                            className="rounded-lg border border-zinc-300 px-3 py-1.5 text-xs font-medium transition hover:border-amber-500 hover:text-amber-600"
+                                                        >
+                                                            {unit.can_receive_tickets ? 'قطع پذیرش تیکت' : 'پذیرش تیکت'}
+                                                        </button>
+                                                    </Form>
+                                                )}
+                                                {/* Delete asks first: returning false from
+                                                    `onBefore` cancels the request. */}
+                                                <Form
+                                                    action={`/units/${unit.id}`}
+                                                    method="delete"
+                                                    onBefore={() =>
+                                                        window.confirm(
+                                                            'حذف واحد تنها وقتی انجام می‌شود که هیچ پرسنل، سخت‌افزار، وظیفه، تیکت یا حساب کاربری‌ای به آن وابسته نباشد؛ در غیر این صورت حذف رد می‌شود و دلیل آن اعلام می‌گردد. اگر قصد بازنشستگی واحد را دارید، به‌جای حذف آن را غیرفعال کنید. مطمئن هستید؟',
+                                                        )
+                                                    }
+                                                >
+                                                    <button
+                                                        type="submit"
+                                                        className="rounded-lg border border-red-300 px-3 py-1.5 text-xs font-medium text-red-600 transition hover:border-red-500 hover:text-red-700"
+                                                    >
+                                                        حذف
+                                                    </button>
+                                                </Form>
+                                            </div>
                                         </td>
                                     </tr>
                                 ))}

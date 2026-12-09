@@ -71,11 +71,13 @@ pub fn routes(route: &mut Router) {
                 route.delete("/kargozini/persons/{id}", personnel::destroy);
             });
 
-        // Units section (step 4 of 11): all seven routes behind
+        // Units section (step 4 of 11): all nine routes behind
         // `organization` — h-dashboard gates the whole `/units*`
         // group on `role_or_permission:organization`, and there is
-        // no `manage_units` permission in either app. The handlers
-        // are stubs in this step; steps 5, 6, 9 and 10 fill them in.
+        // no `manage_units` permission in either app. Steps 5, 6, 8
+        // and 9 filled in their handlers; only the chart (step 10)
+        // is still a stub. The ticket toggle has its own gate
+        // (`manage_unit_tickets`, enforced in the handler).
         route
             .middleware(PermissionMiddleware::<User>::new(
                 PermissionRegistrar::default(),
@@ -90,6 +92,8 @@ pub fn routes(route: &mut Router) {
                 route.post("/units", units::store);
                 route.put("/units/{id}", units::update);
                 route.delete("/units/{id}", units::destroy);
+                route.post("/units/{id}/set-inactive", units::set_inactive);
+                route.post("/units/{id}/toggle-tickets", units::toggle_tickets);
             });
     });
 

@@ -321,7 +321,7 @@ permissions" below).
 - [x] Tests + documentation
 - [x] Roles and permissions with spatie/laravel-permission-rust (post-auth phase)
 - [x] Personnel section (10 tasks) — persons migration (phone, birth_date, hire_date, status + indexes), tahsils/estekhdams/semats/radifs reference tables with seeders, Person model with relations, PersonPolicy and /kargozini/persons routes, list with search/filter/sort/pagination, create/edit form with validation, hard delete behind manage_personnel, account-link display, sample seeder + feature tests
-- [x] Units section, steps 1–7 of 11 — unit tables + models (unit_types, unit_type_relationships, regions, units, hierarchy via recursive CTE), seeders (23 types, 30 relationships, 9 regions, 834 units), `persons.u_id` with the unit column/filter/search/sort in the personnel list and the tree picker in the form, `UnitPolicy` + the seven `/units` routes (list, create, store, edit, update, destroy, chart) behind `organization`, the units list handler + `units/Index` page (name search, type / region / parent / status filters, allowlisted sorting incl. `parent_name` via an aliased correlated subquery, pagination 20 with 10/20/50 options), the create/edit form with validation mirroring `saveUnit()` (required parent unless the root type, parent-type matrix, no cycles, root only for admins, ticket flag only with `manage_unit_tickets`), and the `user_units` pivot (`role` responsible|staff, `is_primary`, partial unique index for one primary per user) with `User::units()` / `primary_unit()` / `set_primary_unit()` and the seeder derived from `persons.u_id`; saving a person with a unit sets that unit as the primary unit of their login account; the remaining handlers are still stubs, filled in by steps 9 and 10
+- [x] Units section, steps 1–9 of 11 — unit tables + models (unit_types, unit_type_relationships, regions, units, hierarchy via recursive CTE), seeders (23 types, 30 relationships, 9 regions, 834 units), `persons.u_id` with the unit column/filter/search/sort in the personnel list and the tree picker in the form, `UnitPolicy` + the seven `/units` routes (list, create, store, edit, update, destroy, chart) behind `organization`, the units list handler + `units/Index` page (name search, type / region / parent / status filters, allowlisted sorting incl. `parent_name` via an aliased correlated subquery, pagination 20 with 10/20/50 options), the create/edit form with validation mirroring `saveUnit()` (required parent unless the root type, parent-type matrix, no cycles, root only for admins, ticket flag only with `manage_unit_tickets`), the `user_units` pivot (`role` responsible|staff, `is_primary`, partial unique index for one primary per user) with `User::units()` / `primary_unit()` / `set_primary_unit()` and the seeder derived from `persons.u_id`; saving a person with a unit sets that unit as the primary unit of their login account; organizational scope (step 8: memberships + active descendants, scoped lists/pickers, 403 scope checks, decision-12 region rule); delete + deactivate + ticket toggle (step 9: impact service counting children/persons/accounts, hard delete refused with the impact message, `set_inactive`, ticket toggle gated by `manage_unit_tickets`, list buttons with confirm); only the chart handler is still a stub, filled in by step 10
 
 ### Roles and permissions
 
@@ -405,7 +405,8 @@ explicitly.
   `manage_unit_tickets`); the seven `/units` routes in
   `src/routes/web.rs` behind `PermissionMiddleware` (`organization`),
   with stub handlers in `src/http/handlers/units.rs` that return a
-  placeholder string — steps 9 and 10 fill the remaining ones in.
+  placeholder string — step 9 filled in delete / deactivate /
+  ticket-toggle, step 10 fills the chart in.
   Tests in `tests/units.rs` (policy per role, guest redirect, 403
   without the grant, 200 on all seven routes with it).
 - **List handler + page (step 5):** `units::index` in
@@ -418,7 +419,7 @@ explicitly.
   itself), pagination 20 with 10/20/50 options; columns like
   h-dashboard (name, description, unit type, region, parent unit,
   ticket acceptance, status). Organizational scope comes with step 8
-  (below); the ticket toggle and delete come with step 9.
+  (below); the ticket toggle and delete come with step 9 (below).
 - **Create/edit form (step 6):** `units::create` / `store` / `edit` /
   `update` in `src/http/handlers/units.rs` with `StoreUnit` /
   `UpdateUnit` (`Valid<T>`, mirroring `saveUnit()` in h-dashboard:
@@ -471,6 +472,32 @@ explicitly.
   else's primary unit's region — the `province_id` field only
   reaches the form for admins. Tests in `tests/units.rs` and
   `tests/personnel.rs`.
+- **Delete + deactivate + ticket toggle (step 9):**
+  `unit_deletion::impact` in `src/support/unit_deletion.rs` (the
+  equivalent of h-dashboard's `UnitDeletionService::impact()` and
+  `describeImpact()`) counts only what exists in rust-health —
+  child units (`units.parent_id`), personnel (`persons.u_id`) and
+  accounts (`user_units.unit_id`, only users with `deleted_at IS
+  NULL`, plan decision 11); tickets, disease cases, populations,
+  hardware and todos are not counted yet and join the service when
+  those modules land. `units::destroy` (hard delete, no soft
+  delete — plan decision 11) is gated by `organization` plus the
+  step-8 scope check, refuses with the impact message when a child,
+  person or account is attached (an explicit children guard first,
+  then the impact service; the `parent_id` FK is `restrict` as a
+  backstop), and otherwise deletes — the person's `u_id` stays set
+  exactly because the delete was refused. `units::set_inactive`
+  writes `is_active` directly (deactivation keeps `persons.u_id`
+  and `user_units` intact, unlike a delete); `units::toggle_tickets`
+  needs `manage_unit_tickets` on top of the scope check and flips
+  `can_receive_tickets` in one transaction with the row locked
+  (#1849). The list page (`resources/js/pages/units/Index.tsx`)
+  has delete / deactivate-or-reactivate / ticket-toggle buttons,
+  with a confirm before delete and deactivation. Tests in
+  `tests/units.rs` (impact counts incl. the soft-deleted account
+  not counting, destroy refused with child / person / account,
+  clean delete, `set_inactive` both ways, toggle gate and flip,
+  403 for all three outside the scope).
 
 ### Requirements
 

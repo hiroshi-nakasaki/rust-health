@@ -97,7 +97,7 @@ people's `u_id` to NULL. Soft-delete: Laravel Rust 0.1.4 does not
 filter soft-deleted rows automatically — check `deleted_at IS NULL`
 explicitly (the destroy path does this for the linked user account).
 
-## Units section (steps 1–7 of 11 done)
+## Units section (steps 1–9 of 11 done)
 
 `Unit`, `UnitType`, `UnitTypeRelationship` and `Region` in
 `src/models/{unit,unit_type,region}.rs` (hierarchy via recursive CTE,
@@ -151,9 +151,21 @@ leaves the primary untouched). Step 8 added the organizational
 scope (`src/support/access.rs`: `accessible_unit_ids` — memberships
 plus active descendants, no admin shortcut like PHP; scoped units
 and personnel lists, scoped pickers, 403 scope checks on both
-forms, and the decision-12 region rule). The delete/toggle (step 9)
-and chart (step 10) handlers are still stubs. Tests in
-`tests/units.rs` and `tests/personnel.rs`.
+forms, and the decision-12 region rule). Step 9 added the delete /
+deactivate / ticket-toggle path (`src/support/unit_deletion.rs`:
+the impact service, the equivalent of h-dashboard's
+`UnitDeletionService` — it counts only what exists here: child
+units, personnel on `persons.u_id`, accounts on
+`user_units.unit_id` with `deleted_at IS NULL` for the user; the
+`destroy` handler refuses the delete with `describe_impact` unless
+the impact is clear, with its own children-guard message first;
+`set_inactive` flips `is_active`; `toggle_tickets` is gated by
+`manage_unit_tickets` on top of the scope check and runs the
+read-invert-save in one transaction with the row locked (#1849);
+the list page has delete / deactivate / ticket-toggle buttons with
+a confirm before the destructive ones). Only the chart (step 10)
+handler is still a stub. Tests in `tests/units.rs` and
+`tests/personnel.rs`.
 
 Known deferred items (not personnel work): the frontend format job
 used to fail on `docker-compose.yml` and
