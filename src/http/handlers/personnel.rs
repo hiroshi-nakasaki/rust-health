@@ -7,7 +7,9 @@
 //! fills in `destroy` — hard delete with the `manage_personnel` gate
 //! and the FK-restrict guard for accounts. Step 8 adds the account-link
 //! indicator — whether each person has an active login account — to the
-//! list and, read-only, to the edit form.
+//! list and, read-only, to the edit form. Units section, step 7 of 11:
+//! after `store`/`update`, the person's unit becomes the primary unit
+//! of their login account (`sync_primary_unit` below).
 
 use laravel::db::{self, Order, col};
 use laravel::inertia::{self, Page, props};
@@ -412,7 +414,9 @@ pub async fn create() -> laravel::Result<Page> {
     ))
 }
 
-/// Store a new person (step 6 of 10).
+/// Store a new person (step 6 of 10). Units section, step 7 of 11:
+/// after the save, the person's unit becomes the primary unit of
+/// their login account (see `sync_primary_unit`).
 pub async fn store(Valid(mut form): Valid<StorePerson>) -> laravel::Result<Redirect> {
     // Normalize Persian/Arabic digits before the uniqueness check and
     // the insert, so `۰۰۱۲۳۴۵۶۷۹` and `0012345679` are the same code.
@@ -431,7 +435,8 @@ pub async fn store(Valid(mut form): Valid<StorePerson>) -> laravel::Result<Redir
     }
     form.n_code = n_code;
 
-    create!(Person { ..form }).await?;
+    let person = create!(Person { ..form }).await?;
+    sync_primary_unit(&person.n_code, person.u_id).await?;
 
     inertia::flash("status", "شخص جدید با موفقیت ایجاد شد.")?;
     Ok(Redirect::to("/kargozini/persons"))
@@ -466,13 +471,43 @@ pub async fn edit(Params(id): Params<i64>) -> laravel::Result<Page> {
 
 /// Update a person (step 6 of 10). `n_code` is not part of
 /// `UpdatePerson`, so even a submitted value is ignored — the national
-/// code never changes on edit.
+/// code never changes on edit. Units section, step 7 of 11: after the
+/// save, the person's unit becomes the primary unit of their login
+/// account (see `sync_primary_unit`).
 pub async fn update(Params(id): Params<i64>, Valid(form): Valid<UpdatePerson>) -> laravel::Result<Redirect> {
     let mut person = Person::query().find_or_fail(id).await?;
+    // `update!` moves the form, so read the unit first.
+    let unit_id = form.u_id;
     update!(person { ..form }).await?;
+    sync_primary_unit(&person.n_code, unit_id).await?;
 
     inertia::flash("status", "تغییرات شخص با موفقیت ذخیره شد.")?;
     Ok(Redirect::to("/kargozini/persons"))
+}
+
+/// After a person is saved with a unit (`u_id`), make that unit the
+/// primary unit of the person's login account — the equivalent of
+/// h-dashboard's `$user->setPrimaryUnit((int) $this->u_id)` after
+/// create/update in the personnel form.
+///
+/// Only when the person has a unit: a person with no `u_id` leaves
+/// the account's units untouched. A person with no account yet (no
+/// user row for the national code) gets nothing and no error, and a
+/// soft-deleted account is not touched either — login already rejects
+/// it, so it must not gain a primary unit.
+async fn sync_primary_unit(n_code: &str, unit_id: Option<i64>) -> laravel::Result<()> {
+    let Some(unit_id) = unit_id else {
+        return Ok(());
+    };
+    let Some(user) = User::query()
+        .filter(User::n_code.eq(n_code.to_string()))
+        .filter(User::deleted_at.is_null())
+        .first()
+        .await?
+    else {
+        return Ok(());
+    };
+    user.set_primary_unit(unit_id).await
 }
 
 /// Delete a person (step 7 of 10). Hard delete — `persons` has no soft

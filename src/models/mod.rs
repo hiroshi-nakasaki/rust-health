@@ -18,4 +18,4 @@ pub use semat::{Semat, SematFactory};
 pub use tahsil::{Tahsil, TahsilFactory};
 pub use unit::{Unit, UnitFactory, UnitPolicy, UnitTreeOption};
 pub use unit_type::{UnitType, UnitTypeFactory, UnitTypeRelationship, UnitTypeRelationshipFactory};
-pub use user::{User, UserFactory, UserPolicy};
+pub use user::{User, UserFactory, UserPolicy, UserUnit};

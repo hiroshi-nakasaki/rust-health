@@ -321,7 +321,7 @@ permissions" below).
 - [x] Tests + documentation
 - [x] Roles and permissions with spatie/laravel-permission-rust (post-auth phase)
 - [x] Personnel section (10 tasks) — persons migration (phone, birth_date, hire_date, status + indexes), tahsils/estekhdams/semats/radifs reference tables with seeders, Person model with relations, PersonPolicy and /kargozini/persons routes, list with search/filter/sort/pagination, create/edit form with validation, hard delete behind manage_personnel, account-link display, sample seeder + feature tests
-- [x] Units section, steps 1–6 of 11 — unit tables + models (unit_types, unit_type_relationships, regions, units, hierarchy via recursive CTE), seeders (23 types, 30 relationships, 9 regions, 834 units), `persons.u_id` with the unit column/filter/search/sort in the personnel list and the tree picker in the form, `UnitPolicy` + the seven `/units` routes (list, create, store, edit, update, destroy, chart) behind `organization`, the units list handler + `units/Index` page (name search, type / region / parent / status filters, allowlisted sorting incl. `parent_name` via an aliased correlated subquery, pagination 20 with 10/20/50 options), and the create/edit form with validation mirroring `saveUnit()` (required parent unless the root type, parent-type matrix, no cycles, root only for admins, ticket flag only with `manage_unit_tickets`); the remaining handlers are still stubs, filled in by steps 9 and 10
+- [x] Units section, steps 1–7 of 11 — unit tables + models (unit_types, unit_type_relationships, regions, units, hierarchy via recursive CTE), seeders (23 types, 30 relationships, 9 regions, 834 units), `persons.u_id` with the unit column/filter/search/sort in the personnel list and the tree picker in the form, `UnitPolicy` + the seven `/units` routes (list, create, store, edit, update, destroy, chart) behind `organization`, the units list handler + `units/Index` page (name search, type / region / parent / status filters, allowlisted sorting incl. `parent_name` via an aliased correlated subquery, pagination 20 with 10/20/50 options), the create/edit form with validation mirroring `saveUnit()` (required parent unless the root type, parent-type matrix, no cycles, root only for admins, ticket flag only with `manage_unit_tickets`), and the `user_units` pivot (`role` responsible|staff, `is_primary`, partial unique index for one primary per user) with `User::units()` / `primary_unit()` / `set_primary_unit()` and the seeder derived from `persons.u_id`; saving a person with a unit sets that unit as the primary unit of their login account; the remaining handlers are still stubs, filled in by steps 9 and 10
 
 ### Roles and permissions
 
@@ -439,6 +439,23 @@ explicitly.
   for `parent_id`, which is required unless the root type is
   selected) backs `resources/js/pages/units/Create.tsx` and
   `Edit.tsx`.
+- **`user_units` pivot + primary unit (step 7):** `user_units`
+  (migration `000009`) — `user_id`, `unit_id` (indexed), `role`
+  enum (`responsible | staff`, default `staff`), `is_primary`
+  boolean (default `false`), timestamps, `unique(user_id,
+  unit_id)`, both FKs `cascade` on delete, plus the partial unique
+  index `user_units_one_primary_per_user` (at most one primary unit
+  per user); `User::units()` (BelongsToMany with the `role` /
+  `is_primary` pivot), `primary_unit()` and `set_primary_unit()`
+  — the only sanctioned writer of `is_primary`, serialized per
+  user with row locks like h-dashboard (#2052); the seeder
+  (`laravel db:seed user_units`, also run by the default seeder)
+  derives the pivot from `persons.u_id` like `UserUnitSeeder.php`;
+  after a person is stored/updated with a `u_id`, that unit becomes
+  the primary unit of the person's login account (no account, no
+  error). The legacy `User::unit()` BelongsTo is not carried over —
+  the `users` table has no `unit_id` column. No organizational scope
+  yet — that comes with step 8.
 
 ### Requirements
 

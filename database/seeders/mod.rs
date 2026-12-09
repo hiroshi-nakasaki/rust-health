@@ -6,6 +6,7 @@ use crate::models::{Person, User};
 mod permissions;
 mod personnel;
 mod units;
+mod user_units;
 
 pub use permissions::{PERMISSIONS, ROLES, permissions};
 pub use personnel::{ESTEKHDAMS, RADIFS, SAMPLE_PERSONS, SEMATS, SamplePerson, TAHSILS, personnel, sample_persons};
@@ -13,6 +14,7 @@ pub use units::{
     REGIONS, RegionSeed, UNIT_TYPE_RELATIONSHIPS, UNIT_TYPES, UNITS, UnitSeed, regions, unit_type_relationships,
     unit_types, units,
 };
+pub use user_units::user_units;
 
 #[seeder(default, without_events)]
 pub async fn database() -> laravel::Result<()> {
@@ -43,6 +45,12 @@ pub async fn database() -> laravel::Result<()> {
         password: "password",
     })
     .await?;
+
+    // The pivot from `persons.u_id`, like PHP's `DatabaseSeeder`
+    // order (`UserUnitSeeder` runs after the persons and users):
+    // the test user above gets a `staff` row for the factory person's
+    // unit, promoted to their primary unit.
+    user_units().await?;
 
     Ok(())
 }

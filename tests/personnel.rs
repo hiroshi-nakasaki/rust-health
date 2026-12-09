@@ -1621,3 +1621,93 @@ async fn create_page_includes_the_unit_tree(app: Application) -> laravel::Result
 
     Ok(())
 }
+
+// Units section, step 7 of 11: after store/update, the person's unit
+// becomes the primary unit of their login account
+// (`sync_primary_unit` in the handlers).
+
+#[laravel::test]
+async fn update_sets_the_persons_users_primary_unit(app: Application) -> laravel::Result<()> {
+    let user = write_user().await?;
+    // The acting user is the seed user's account (n_code 0012345679);
+    // its person row is the one being edited.
+    let person = Person::query()
+        .filter(Person::n_code.eq("0012345679"))
+        .first()
+        .await?
+        .expect("the seed user's person exists");
+    let (tahsil, estekhdam, semat, radif) = create_reference_rows().await?;
+    let unit_a = make_unit("واحد الف").await?;
+    let unit_b = make_unit("واحد ب").await?;
+
+    assert!(user.primary_unit().await?.is_none());
+
+    let mut form = person_form("0012345679", tahsil.id, estekhdam.id, semat.id, radif.id);
+    form.push(("u_id".to_string(), unit_a.id.to_string()));
+    app.put(format!("/kargozini/persons/{}", person.id))
+        .acting_as(&user)
+        .form(form)
+        .await
+        .assert_redirect_to("/kargozini/persons");
+    assert_eq!(user.primary_unit().await?.expect("primary").id, unit_a.id);
+
+    // Moving the person moves the primary unit; the old row stays
+    // linked as a plain `staff` membership.
+    let mut form = person_form("0012345679", tahsil.id, estekhdam.id, semat.id, radif.id);
+    form.push(("u_id".to_string(), unit_b.id.to_string()));
+    app.put(format!("/kargozini/persons/{}", person.id))
+        .acting_as(&user)
+        .form(form)
+        .await
+        .assert_redirect_to("/kargozini/persons");
+    assert_eq!(user.primary_unit().await?.expect("primary").id, unit_b.id);
+    let old = user
+        .units()
+        .joined()
+        .find(unit_a.id)
+        .await?
+        .expect("the old row stays linked");
+    assert!(!old.join.is_primary);
+    assert_eq!(old.join.role, "staff");
+
+    // Clearing the unit leaves the primary untouched: there is no
+    // unit to promote, and the hook never clears one on its own.
+    let form = person_form("0012345679", tahsil.id, estekhdam.id, semat.id, radif.id);
+    app.put(format!("/kargozini/persons/{}", person.id))
+        .acting_as(&user)
+        .form(form)
+        .await
+        .assert_redirect_to("/kargozini/persons");
+    assert_eq!(user.primary_unit().await?.expect("primary").id, unit_b.id);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn store_with_a_unit_but_no_account_creates_no_user_unit(app: Application) -> laravel::Result<()> {
+    let user = write_user().await?;
+    let (tahsil, estekhdam, semat, radif) = create_reference_rows().await?;
+    let unit = make_unit("واحد تستی").await?;
+    let code = national_code::with_check_digit(123_456_789);
+
+    let mut form = person_form(&code, tahsil.id, estekhdam.id, semat.id, radif.id);
+    form.push(("u_id".to_string(), unit.id.to_string()));
+    app.post("/kargozini/persons")
+        .acting_as(&user)
+        .form(form)
+        .await
+        .assert_redirect_to("/kargozini/persons");
+
+    // The person is stored with the unit, but nobody has an account
+    // under this national code yet, so no pivot row is created and
+    // the store still succeeds.
+    let stored = Person::query()
+        .filter(Person::n_code.eq(code))
+        .first()
+        .await?
+        .expect("the person was stored");
+    assert_eq!(stored.u_id, Some(unit.id));
+    assert_eq!(db::table("user_units").count().await?, 0);
+
+    Ok(())
+}

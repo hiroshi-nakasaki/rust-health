@@ -97,7 +97,7 @@ people's `u_id` to NULL. Soft-delete: Laravel Rust 0.1.4 does not
 filter soft-deleted rows automatically — check `deleted_at IS NULL`
 explicitly (the destroy path does this for the linked user account).
 
-## Units section (steps 1–6 of 11 done)
+## Units section (steps 1–7 of 11 done)
 
 `Unit`, `UnitType`, `UnitTypeRelationship` and `Region` in
 `src/models/{unit,unit_type,region}.rs` (hierarchy via recursive CTE,
@@ -134,11 +134,23 @@ that is already a root stays editable) — and the
 `can_receive_tickets` flag, which is `#[fill(skip)]` and only
 written for holders of `manage_unit_tickets`; the shared
 `UnitForm.tsx` (with the tree picker for `parent_id`) backs
-`units/Create.tsx` and `units/Edit.tsx`. The delete/toggle (step 9)
-and chart (step 10) handlers are still stubs. Tests in
+`units/Create.tsx` and `units/Edit.tsx`. Step 7 added the
+`user_units` pivot (migration `000009`: `role` enum
+`responsible|staff` default `staff`, `is_primary` default `false`,
+`unique(user_id, unit_id)`, both FKs cascade, partial unique index
+`user_units_one_primary_per_user`), `User::units()`
+(BelongsToMany with the `UserUnit` join row), `primary_unit()`
+and `set_primary_unit()` — the only writer of `is_primary`,
+serialized per user with row locks like PHP (#2052, bounded retry
+on unique violation) — the `user_units` seeder derived from
+`persons.u_id` (also called by the default seeder), and the hook
+in the personnel `store`/`update` handlers that sets the person's
+unit as the primary unit of their login account (no account, no
+error; a soft-deleted account is not touched; clearing `u_id`
+leaves the primary untouched). The delete/toggle (step 9) and
+chart (step 10) handlers are still stubs. Tests in
 `tests/units.rs` and `tests/personnel.rs`. No organizational scope
-yet — that comes with step 8 (`user_units`); `setPrimaryUnit` after
-saving a person comes with step 7.
+yet — that comes with step 8.
 
 Known deferred items (not personnel work): the frontend format job
 used to fail on `docker-compose.yml` and

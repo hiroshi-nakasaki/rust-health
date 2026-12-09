@@ -1,8 +1,8 @@
-use app::models::{Person, Region, Unit, UnitPolicy, UnitType, UnitTypeRelationship, User};
+use app::models::{Person, Region, Unit, UnitPolicy, UnitType, UnitTypeRelationship, User, UserUnit};
 use app::seeders;
 use app::support::national_code;
-use laravel::db;
-use laravel::model::create;
+use laravel::db::{self, col, values};
+use laravel::model::{create, joined};
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use spatie_permission::PermissionRegistrar;
@@ -1584,6 +1584,226 @@ async fn can_receive_tickets_is_only_written_with_the_ticket_permission(app: App
         .await
         .assert_redirect_to("/units");
     assert!(!Unit::query().find_or_fail(second.id).await?.can_receive_tickets);
+
+    Ok(())
+}
+
+// Units section, step 7 of 11: the `user_units` pivot —
+// `User::units()` (BelongsToMany with the `role` / `is_primary`
+// pivot), `primary_unit()`, `set_primary_unit()` (the only writer
+// of `is_primary`), the partial unique index, the FK cascades, and
+// the seeder derived from `persons.u_id`.
+
+#[laravel::test]
+async fn primary_unit_is_none_without_memberships(_app: Application) -> laravel::Result<()> {
+    let user = seed_user().await?;
+
+    assert!(user.primary_unit().await?.is_none());
+    assert_eq!(user.units().count().await?, 0);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn set_primary_unit_attaches_as_staff_and_promotes(_app: Application) -> laravel::Result<()> {
+    let user = seed_user().await?;
+    let unit = create_unit("واحد تستی").await?;
+
+    user.set_primary_unit(unit.id).await?;
+
+    let primary = user.primary_unit().await?.expect("the unit is primary");
+    assert_eq!(primary.id, unit.id);
+    let joined = user.units().joined().find(unit.id).await?.expect("the row is linked");
+    assert_eq!(joined.join.role, "staff");
+    assert!(joined.join.is_primary);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn set_primary_unit_switches_the_primary_and_keeps_the_role(_app: Application) -> laravel::Result<()> {
+    let user = seed_user().await?;
+    let first = create_unit("واحد اول").await?;
+    let second = create_unit("واحد دوم").await?;
+
+    // The first unit is attached as `responsible` first, so the
+    // switch must preserve the existing role instead of resetting it.
+    user.units()
+        .attach((
+            first.id,
+            joined!(UserUnit {
+                role: "responsible",
+                is_primary: false
+            }),
+        ))
+        .await?;
+    user.set_primary_unit(first.id).await?;
+    assert_eq!(user.primary_unit().await?.expect("primary").id, first.id);
+
+    user.set_primary_unit(second.id).await?;
+    assert_eq!(user.primary_unit().await?.expect("primary").id, second.id);
+
+    let old = user
+        .units()
+        .joined()
+        .find(first.id)
+        .await?
+        .expect("the first row stays linked");
+    assert!(!old.join.is_primary);
+    assert_eq!(old.join.role, "responsible");
+    let new = user
+        .units()
+        .joined()
+        .find(second.id)
+        .await?
+        .expect("the second row is linked");
+    assert!(new.join.is_primary);
+    assert_eq!(new.join.role, "staff");
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn user_units_pair_is_unique(_app: Application) -> laravel::Result<()> {
+    let user = seed_user().await?;
+    let unit = create_unit("واحد تستی").await?;
+
+    user.units()
+        .attach((
+            unit.id,
+            joined!(UserUnit {
+                role: "staff",
+                is_primary: false
+            }),
+        ))
+        .await?;
+    let duplicate = user
+        .units()
+        .attach((
+            unit.id,
+            joined!(UserUnit {
+                role: "staff",
+                is_primary: false
+            }),
+        ))
+        .await;
+    assert!(duplicate.is_err());
+    assert!(db::is_unique_violation(&duplicate.unwrap_err()));
+    assert_eq!(user.units().count().await?, 1);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn partial_unique_index_rejects_a_second_primary(_app: Application) -> laravel::Result<()> {
+    let user = seed_user().await?;
+    let first = create_unit("واحد اول").await?;
+    let second = create_unit("واحد دوم").await?;
+
+    user.set_primary_unit(first.id).await?;
+
+    // A second primary written behind `set_primary_unit`'s back
+    // must fail at the database, not silently coexist.
+    let second_primary = db::table("user_units")
+        .insert(values! {
+            user_id: user.id,
+            unit_id: second.id,
+            role: "staff",
+            is_primary: true,
+            created_at: laravel::now(),
+            updated_at: laravel::now(),
+        })
+        .await;
+    assert!(second_primary.is_err());
+    assert!(db::is_unique_violation(&second_primary.unwrap_err()));
+    assert_eq!(user.primary_unit().await?.expect("primary").id, first.id);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn user_units_cascade_on_unit_and_user_delete(_app: Application) -> laravel::Result<()> {
+    let user = seed_user().await?;
+    let unit = create_unit("واحد تستی").await?;
+    user.set_primary_unit(unit.id).await?;
+    assert_eq!(user.units().count().await?, 1);
+
+    // Deleting the unit removes the pivot row (cascade).
+    unit.delete().await?;
+    assert_eq!(user.units().count().await?, 0);
+
+    // Deleting the user row removes their rows too. Users are
+    // soft-deleted by the model, so the hard delete goes through the
+    // query builder to exercise the FK itself.
+    let other = create_unit("واحد دیگر").await?;
+    user.set_primary_unit(other.id).await?;
+    db::table("users").filter(col("id").eq(user.id)).delete().await?;
+    assert_eq!(db::table("user_units").count().await?, 0);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn user_units_seeder_derives_from_persons_u_id(_app: Application) -> laravel::Result<()> {
+    let unit_a = create_unit("واحد الف").await?;
+    let unit_b = create_unit("واحد ب").await?;
+    let person_a = create!(Person {
+        n_code: national_code::with_check_digit(111_111_111),
+        f_name: "علی".to_string(),
+        l_name: "رضایی".to_string(),
+        u_id: Some(unit_a.id),
+    })
+    .await?;
+    let user_a = create!(User::factory() {
+        n_code: person_a.n_code,
+        password: "password",
+    })
+    .await?;
+    let person_b = create!(Person {
+        n_code: national_code::with_check_digit(222_222_222),
+        f_name: "مریم".to_string(),
+        l_name: "کریمی".to_string(),
+        u_id: Some(unit_b.id),
+    })
+    .await?;
+    let user_b = create!(User::factory() {
+        n_code: person_b.n_code,
+        password: "password",
+    })
+    .await?;
+    // A user whose person has no unit gets no pivot row.
+    let person_c = create!(Person {
+        n_code: national_code::with_check_digit(333_333_333),
+        f_name: "حسن".to_string(),
+        l_name: "محمدی".to_string(),
+        u_id: None,
+    })
+    .await?;
+    let user_c = create!(User::factory() {
+        n_code: person_c.n_code,
+        password: "password",
+    })
+    .await?;
+
+    seeders::user_units().await?;
+
+    assert_eq!(user_a.primary_unit().await?.expect("primary").id, unit_a.id);
+    assert_eq!(user_b.primary_unit().await?.expect("primary").id, unit_b.id);
+    assert!(user_c.primary_unit().await?.is_none());
+    assert_eq!(user_c.units().count().await?, 0);
+    let joined_a = user_a
+        .units()
+        .joined()
+        .find(unit_a.id)
+        .await?
+        .expect("the row is linked");
+    assert_eq!(joined_a.join.role, "staff");
+    assert!(joined_a.join.is_primary);
+
+    // Re-running changes nothing.
+    seeders::user_units().await?;
+    assert_eq!(db::table("user_units").count().await?, 2);
+    assert_eq!(user_a.primary_unit().await?.expect("primary").id, unit_a.id);
 
     Ok(())
 }
