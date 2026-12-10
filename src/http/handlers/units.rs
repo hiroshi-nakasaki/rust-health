@@ -11,9 +11,9 @@
 //! from the caller's primary unit unless they are an admin (units
 //! plan, decision 12). Step 9 fills in `destroy` (hard delete
 //! guarded by the impact service), `set_inactive` and
-//! `toggle_tickets`. Step 10 fills in the chart handler. A stub
-//! returns a placeholder string, so a 200 means the request reached
-//! the handler through the route table and the middleware.
+//! `toggle_tickets`. Step 10 fills in the chart handler — the org
+//! chart page (`units/Chart`), the equivalent of
+//! `units/chart.blade.php` in h-dashboard.
 
 use laravel::auth::Authenticated;
 use laravel::db::{self, Order, col, values};
@@ -705,6 +705,254 @@ pub async fn toggle_tickets(
     Ok(Redirect::to("/units"))
 }
 
-pub async fn chart() -> &'static str {
-    "units.chart (stub)"
+/// Query string for the org chart page: free-text search and the
+/// selected unit for the detail panel. Both optional; a bad value
+/// falls back cleanly (`#[laravel::query]` leniency).
+#[laravel::query]
+#[derive(Serialize)]
+pub struct ChartQuery {
+    #[validate(max_length(100))]
+    pub search: Option<String>,
+    pub selected: Option<i64>,
+}
+
+/// Search matches are capped at 50, like h-dashboard's
+/// `SEARCH_MATCH_LIMIT` — the tree is not filtered by the search,
+/// only branches are expanded, so the cap hides no match.
+const SEARCH_MATCH_LIMIT: usize = 50;
+
+/// Detail-panel roster rows are capped at 20, like h-dashboard's
+/// `ROSTER_LIMIT` (and the org chart, #1746/#1753). A `u64`: the
+/// table query builder's `limit` takes a `u64`.
+const ROSTER_LIMIT: u64 = 20;
+
+/// The chart opens with the first three levels expanded, like
+/// h-dashboard's `expandFirstNLevels(..., 3)`.
+const INITIAL_EXPAND_LEVELS: i64 = 3;
+
+/// One node of the org-chart tree, nested — the page renders it
+/// recursively, so no `parent_id` travels in the props.
+#[derive(Serialize)]
+pub struct ChartNode {
+    pub id: i64,
+    pub name: String,
+    pub children: Vec<ChartNode>,
+}
+
+/// The detail panel for one unit: names plus the two user counts
+/// and the capped roster rows.
+#[derive(Serialize)]
+pub struct ChartSelectedUnit {
+    pub id: i64,
+    pub name: String,
+    pub unit_type_name: Option<String>,
+    pub parent_name: Option<String>,
+    pub direct_user_count: u64,
+    pub descendant_user_count: u64,
+    pub assigned_users: Vec<AssignedUserRow>,
+}
+
+/// One roster row: the user id and the full name from their person.
+#[derive(Serialize)]
+pub struct AssignedUserRow {
+    pub id: i64,
+    pub name: String,
+}
+
+/// One row of the roster query, before the name is joined.
+#[derive(db::FromRow)]
+struct RosterRow {
+    pub id: i64,
+    pub f_name: String,
+    pub l_name: String,
+}
+
+/// The org chart (step 10 of 11) — `units/chart.blade.php` in
+/// h-dashboard, as an Inertia page.
+///
+/// The tree holds only the caller's accessible units (step 8:
+/// `access::accessible_unit_ids`, no admin shortcut), built with
+/// one query plus an in-memory nesting — `Unit::descendant_ids`
+/// and `Unit::ancestor_ids` already carry the recursive CTEs with
+/// the depth cap of 100, and the nesting below caps depth the
+/// same way, so a `parent_id` cycle can never loop the page.
+pub async fn chart(Authenticated(user): Authenticated<User>, Query(query): Query<ChartQuery>) -> laravel::Result<Page> {
+    let accessible_ids = access::accessible_unit_ids(&user).await?;
+    let units = Unit::query()
+        .filter(Unit::id.is_in(accessible_ids.clone()))
+        .order_by(Unit::name.asc())
+        .get()
+        .await?;
+    let (tree, initial_expanded) = build_chart_tree(&units);
+
+    // Search: more than 2 characters (counted as characters, like
+    // PHP's `mb_strlen`) expands the ancestors of the matches —
+    // the tree itself is not filtered. The cap is applied in Rust
+    // after an id-ordered fetch, so the cut is deterministic.
+    let term = query.search.as_deref().unwrap_or_default().trim().to_string();
+    let expanded = if term.chars().count() > 2 {
+        let matching: Vec<Unit> = Unit::query()
+            .filter(Unit::id.is_in(accessible_ids.clone()))
+            .filter(Unit::name.contains(term.clone()))
+            .order_by(Unit::id.asc())
+            .get()
+            .await?;
+        let matching_ids: Vec<i64> = matching
+            .into_iter()
+            .take(SEARCH_MATCH_LIMIT)
+            .map(|unit| unit.id)
+            .collect();
+        Unit::ancestor_ids(&matching_ids).await?
+    } else {
+        initial_expanded
+    };
+
+    let selected = match query.selected {
+        Some(id) => Some(selected_unit(&user, id).await?),
+        None => None,
+    };
+
+    Ok(inertia::render(
+        "units/Chart",
+        props! {
+            tree,
+            expanded,
+            search => if term.is_empty() { None } else { Some(term) },
+            selected,
+        },
+    ))
+}
+
+/// Nest the flat unit list into a tree, in name order (the query
+/// already sorts by name). Roots are units with no parent, plus
+/// orphans whose parent is outside the set and anything left over
+/// after a `parent_id` cycle — nothing is ever hidden. Depth is
+/// capped at `Unit::MAX_DEPTH`, like the CTEs.
+fn build_chart_tree(units: &[Unit]) -> (Vec<ChartNode>, Vec<i64>) {
+    let mut children: std::collections::HashMap<Option<i64>, Vec<&Unit>> = std::collections::HashMap::new();
+    for unit in units {
+        children.entry(unit.parent_id).or_default().push(unit);
+    }
+    let mut roots: Vec<&Unit> = children.remove(&None).unwrap_or_default();
+    for unit in units {
+        if unit
+            .parent_id
+            .is_some_and(|parent| !units.iter().any(|other| other.id == parent))
+        {
+            roots.push(unit);
+        }
+    }
+    roots.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let mut expanded = Vec::new();
+    let mut tree = Vec::new();
+    for root in roots {
+        tree.push(build_node(root, &mut children, 0, &mut expanded));
+    }
+    // Anything left was unreachable — a `parent_id` cycle with no
+    // root — list it as a root rather than dropping it.
+    let mut seen: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    collect_ids(&tree, &mut seen);
+    for unit in units {
+        if !seen.contains(&unit.id) {
+            tree.push(build_node(unit, &mut children, 0, &mut expanded));
+        }
+    }
+    (tree, expanded)
+}
+
+fn build_node(
+    unit: &Unit,
+    children: &mut std::collections::HashMap<Option<i64>, Vec<&Unit>>,
+    depth: i64,
+    expanded: &mut Vec<i64>,
+) -> ChartNode {
+    if depth < INITIAL_EXPAND_LEVELS {
+        expanded.push(unit.id);
+    }
+    let mut node = ChartNode {
+        id: unit.id,
+        name: unit.name.clone(),
+        children: Vec::new(),
+    };
+    if depth < Unit::MAX_DEPTH
+        && let Some(kids) = children.remove(&Some(unit.id))
+    {
+        for kid in kids {
+            node.children.push(build_node(kid, children, depth + 1, expanded));
+        }
+    }
+    node
+}
+
+fn collect_ids(nodes: &[ChartNode], seen: &mut std::collections::HashSet<i64>) {
+    for node in nodes {
+        seen.insert(node.id);
+        collect_ids(&node.children, seen);
+    }
+}
+
+/// The detail panel for one unit: the unit (with type and parent
+/// names), the direct and descendant user counts, and the capped
+/// roster. Outside the caller's scope: 403 with h-dashboard's
+/// message. Soft-deleted accounts are not counted (like the
+/// impact service, step 9).
+async fn selected_unit(user: &User, id: i64) -> laravel::Result<ChartSelectedUnit> {
+    access::require_unit_in_scope(user, id, "شما مجاز به مشاهده این واحد نیستید.").await?;
+    let unit = Unit::query()
+        .with((Unit::unit_type, Unit::parent))
+        .find_or_fail(id)
+        .await?;
+
+    let direct_user_count = db::table("user_units")
+        .join("users", col("users.id").eq(col("user_units.user_id")))
+        .filter(col("user_units.unit_id").eq(unit.id))
+        .filter(col("users.deleted_at").is_null())
+        .count()
+        .await?;
+
+    let descendant_ids: Vec<i64> = Unit::descendant_ids(&[unit.id])
+        .await?
+        .into_iter()
+        .filter(|descendant| *descendant != unit.id)
+        .collect();
+    let descendant_user_count = if descendant_ids.is_empty() {
+        0
+    } else {
+        db::table("user_units")
+            .join("users", col("users.id").eq(col("user_units.user_id")))
+            .filter(col("user_units.unit_id").is_in(descendant_ids))
+            .filter(col("users.deleted_at").is_null())
+            .count()
+            .await?
+    };
+
+    // Roster: at most 20 users of this unit, in `users.id` order,
+    // with the full name from their person.
+    let rows: Vec<RosterRow> = db::table("user_units")
+        .select([col("users.id"), col("persons.f_name"), col("persons.l_name")])
+        .join("users", col("users.id").eq(col("user_units.user_id")))
+        .join("persons", col("persons.n_code").eq(col("users.n_code")))
+        .filter(col("user_units.unit_id").eq(unit.id))
+        .filter(col("users.deleted_at").is_null())
+        .order_by("users.id")
+        .limit(ROSTER_LIMIT)
+        .get()
+        .await?;
+
+    Ok(ChartSelectedUnit {
+        id: unit.id,
+        name: unit.name.clone(),
+        unit_type_name: unit.unit_type.as_ref().map(|unit_type| unit_type.name.clone()),
+        parent_name: unit.parent.as_ref().map(|parent| parent.name.clone()),
+        direct_user_count,
+        descendant_user_count,
+        assigned_users: rows
+            .into_iter()
+            .map(|row| AssignedUserRow {
+                id: row.id,
+                name: format!("{} {}", row.f_name, row.l_name),
+            })
+            .collect(),
+    })
 }

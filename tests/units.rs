@@ -641,10 +641,10 @@ async fn organization_users_reach_all_unit_routes(app: Application) -> laravel::
     // The index handler renders the real list page since step 5, and
     // create/edit render the real form since step 6; store/update
     // validate, so an empty form is rejected with field errors
-    // instead of reaching a placeholder. The chart handler is still
-    // a stub (step 10), so a 200 means the request reached it.
-    // The child unit, the store/update forms and the delete all run
-    // against a unit inside the caller's accessible set (step 8).
+    // instead of reaching a placeholder. The chart renders the real
+    // org-chart page since step 10. The child unit, the store/update
+    // forms and the delete all run against a unit inside the caller's
+    // accessible set (step 8).
     // Step 9: the unit itself must carry no accounts, or the
     // destroy handler refuses the delete — so the membership sits
     // on the parent and the unit is in scope through it.
@@ -654,7 +654,12 @@ async fn organization_users_reach_all_unit_routes(app: Application) -> laravel::
 
     app.get("/units").with_cookies_from(&response).await.assert_ok();
     app.get("/units/create").with_cookies_from(&response).await.assert_ok();
-    app.get("/units/chart").with_cookies_from(&response).await.assert_ok();
+    app.get("/units/chart")
+        .with_cookies_from(&response)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("units/Chart");
     app.get(format!("/units/{}/edit", unit.id))
         .with_cookies_from(&response)
         .await
@@ -2607,6 +2612,208 @@ async fn units_list_page_passes_can_manage_unit_tickets(app: Application) -> lar
         .await
         .assert_inertia()
         .equals("can_manage_unit_tickets", true);
+
+    Ok(())
+}
+
+// Step 10 of 11: the org chart page — the scoped tree, the search
+// that expands the ancestors of its matches, and the detail panel
+// with the user counts and the capped roster.
+
+/// Every unit id in a nested `tree` prop, depth-first.
+fn collect_tree_ids(node: &serde_json::Value, ids: &mut Vec<i64>) {
+    if let Some(id) = node.get("id").and_then(serde_json::Value::as_i64) {
+        ids.push(id);
+    }
+    if let Some(children) = node.get("children").and_then(serde_json::Value::as_array) {
+        for child in children {
+            collect_tree_ids(child, ids);
+        }
+    }
+}
+
+#[laravel::test]
+async fn chart_renders_scoped_tree(app: Application) -> laravel::Result<()> {
+    let user = list_user().await?;
+    let parent = create_unit("واحد بالادستی").await?;
+    let child = make_unit_under("فرزند", parent.id).await?;
+    let outside = create_unit("واحد نامربوط").await?;
+    attach_to(&user, parent.id).await?;
+
+    app.get("/units/chart")
+        .acting_as(&user)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("units/Chart")
+        .satisfies("tree", |tree: Vec<serde_json::Value>| {
+            let mut ids = Vec::new();
+            for node in &tree {
+                collect_tree_ids(node, &mut ids);
+            }
+            ids.contains(&parent.id) && ids.contains(&child.id) && !ids.contains(&outside.id)
+        })
+        // The first three levels open: the parent and the child.
+        .satisfies("expanded", |expanded: Vec<i64>| {
+            expanded.contains(&parent.id) && expanded.contains(&child.id)
+        })
+        .equals("search", None::<String>)
+        .equals("selected", None::<serde_json::Value>);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn chart_search_expands_matching_branch(app: Application) -> laravel::Result<()> {
+    let user = list_user().await?;
+    let grandparent = create_unit("واحد پدربزرگ").await?;
+    let parent = make_unit_under("واحد بالادستی", grandparent.id).await?;
+    let deep = make_unit_under("واحد عمیق یکتا", parent.id).await?;
+    attach_to(&user, grandparent.id).await?;
+
+    // A term longer than 2 characters expands the ancestors of the
+    // match — the match itself is not in `expanded`, it becomes
+    // visible once its ancestors open.
+    app.get(format!("/units/chart?search={}", encode("عمیق یکتا")))
+        .acting_as(&user)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("units/Chart")
+        .satisfies("expanded", |expanded: Vec<i64>| {
+            expanded.contains(&grandparent.id) && expanded.contains(&parent.id) && !expanded.contains(&deep.id)
+        });
+
+    // Two characters or fewer: no search expansion, the first three
+    // levels stay open — grandparent, parent and the deep unit.
+    app.get(format!("/units/chart?search={}", encode("عم")))
+        .acting_as(&user)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("units/Chart")
+        .satisfies("expanded", |expanded: Vec<i64>| {
+            expanded.contains(&grandparent.id) && expanded.contains(&parent.id) && expanded.contains(&deep.id)
+        });
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn chart_search_caps_matches_at_fifty(app: Application) -> laravel::Result<()> {
+    let user = list_user().await?;
+    let parent = create_unit("واحد بالادستی").await?;
+    let intermediate = make_unit_under("زنجیره پنجاه‌ویکم", parent.id).await?;
+    attach_to(&user, parent.id).await?;
+
+    // Fifty units with the same name under the parent, then a
+    // fifty-first under the intermediate unit: the cap cuts the
+    // fifty-first match, so its ancestor chain never expands.
+    for _ in 0..50 {
+        make_unit_under("واحد هم‌نام", parent.id).await?;
+    }
+    make_unit_under("واحد هم‌نام", intermediate.id).await?;
+
+    app.get(format!("/units/chart?search={}", encode("هم‌نام")))
+        .acting_as(&user)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("units/Chart")
+        .satisfies("expanded", |expanded: Vec<i64>| {
+            expanded.contains(&parent.id) && !expanded.contains(&intermediate.id)
+        });
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn chart_selected_shows_counts_and_roster(app: Application) -> laravel::Result<()> {
+    let user = list_user().await?;
+    let parent = create_unit("واحد بالادستی").await?;
+    let child = make_unit_under("فرزند", parent.id).await?;
+    attach_to(&user, parent.id).await?;
+
+    // One user on the descendant...
+    let descendant_user = seed_user_with(&national_code::with_check_digit(123_456_789)).await?;
+    attach_to(&descendant_user, child.id).await?;
+    // ...and twenty-one directly on the unit, plus the actor's own
+    // membership: 22 direct users, so the 20-row roster leaves 2.
+    let mut direct_ids = vec![user.id];
+    for index in 0..21 {
+        let member = seed_user_with(&national_code::with_check_digit(200_000_000 + index)).await?;
+        attach_to(&member, parent.id).await?;
+        direct_ids.push(member.id);
+    }
+
+    app.get(format!("/units/chart?selected={}", parent.id))
+        .acting_as(&user)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("units/Chart")
+        .satisfies("selected.direct_user_count", |count: u64| count == 22)
+        .satisfies("selected.descendant_user_count", |count: u64| count == 1)
+        .satisfies("selected.assigned_users", |rows: Vec<serde_json::Value>| {
+            rows.len() == 20
+        })
+        // The roster is cut in `users.id` order: the actor (the
+        // lowest id) is first, the last member created is cut off.
+        .first("selected.assigned_users", |row| row.equals("id", user.id).etc())
+        .satisfies("selected.assigned_users", |rows: Vec<serde_json::Value>| {
+            let last = direct_ids[direct_ids.len() - 1];
+            !rows
+                .iter()
+                .any(|row| row.get("id").and_then(serde_json::Value::as_i64) == Some(last))
+        });
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn chart_selected_out_of_scope_is_forbidden(app: Application) -> laravel::Result<()> {
+    let user = list_user().await?;
+    let inside = create_unit("واحد در دسترس").await?;
+    let outside = create_unit("واحد دیگر").await?;
+    attach_to(&user, inside.id).await?;
+
+    app.get(format!("/units/chart?selected={}", outside.id))
+        .acting_as(&user)
+        .await
+        .assert_forbidden();
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn chart_soft_deleted_accounts_not_counted(app: Application) -> laravel::Result<()> {
+    let user = list_user().await?;
+    let unit = create_unit("واحد تستی").await?;
+    attach_to(&user, unit.id).await?;
+    let live = seed_user_with(&national_code::with_check_digit(123_456_789)).await?;
+    attach_to(&live, unit.id).await?;
+    let gone = seed_user_with(&national_code::with_check_digit(123_456_788)).await?;
+    attach_to(&gone, unit.id).await?;
+    db::table("users")
+        .filter(col("id").eq(gone.id))
+        .update(values! { deleted_at: laravel::now() })
+        .await?;
+
+    app.get(format!("/units/chart?selected={}", unit.id))
+        .acting_as(&user)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("units/Chart")
+        // The actor and the live account count; the soft-deleted
+        // account counts in neither the total nor the roster.
+        .satisfies("selected.direct_user_count", |count: u64| count == 2)
+        .satisfies("selected.assigned_users", |rows: Vec<serde_json::Value>| {
+            rows.len() == 2
+                && !rows
+                    .iter()
+                    .any(|row| row.get("id").and_then(serde_json::Value::as_i64) == Some(gone.id))
+        });
 
     Ok(())
 }

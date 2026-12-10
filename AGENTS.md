@@ -97,7 +97,7 @@ people's `u_id` to NULL. Soft-delete: Laravel Rust 0.1.4 does not
 filter soft-deleted rows automatically — check `deleted_at IS NULL`
 explicitly (the destroy path does this for the linked user account).
 
-## Units section (steps 1–9 of 11 done)
+## Units section (steps 1–10 of 11 done)
 
 `Unit`, `UnitType`, `UnitTypeRelationship` and `Region` in
 `src/models/{unit,unit_type,region}.rs` (hierarchy via recursive CTE,
@@ -163,8 +163,21 @@ the impact is clear, with its own children-guard message first;
 `manage_unit_tickets` on top of the scope check and runs the
 read-invert-save in one transaction with the row locked (#1849);
 the list page has delete / deactivate / ticket-toggle buttons with
-a confirm before the destructive ones). Only the chart (step 10)
-handler is still a stub. Tests in `tests/units.rs` and
+a confirm before the destructive ones). Step 10 filled in the org
+chart (`units::chart` in `src/http/handlers/units.rs` and
+`resources/js/pages/units/Chart.tsx`, the equivalent of
+`units/chart.blade.php` in h-dashboard): the tree holds only the
+caller's accessible units (step 8, no admin shortcut), nested in
+memory from one name-ordered query with the depth capped at
+`Unit::MAX_DEPTH` (100) — orphans and cycle leftovers list as
+roots, nothing is hidden; the first three levels open by default,
+a search term longer than 2 characters expands the ancestors of
+its matches (at most 50, id-ordered — the tree is never filtered);
+`?selected=<id>` fills the sticky detail panel with the type and
+parent names, the direct and descendant user counts (both with
+`deleted_at IS NULL`, decision 11) and at most 20 roster rows in
+`users.id` order, and a selected unit outside the scope is 403
+with h-dashboard's message. Tests in `tests/units.rs` and
 `tests/personnel.rs`.
 
 Known deferred items (not personnel work): the frontend format job

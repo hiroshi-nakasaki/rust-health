@@ -321,7 +321,7 @@ permissions" below).
 - [x] Tests + documentation
 - [x] Roles and permissions with spatie/laravel-permission-rust (post-auth phase)
 - [x] Personnel section (10 tasks) — persons migration (phone, birth_date, hire_date, status + indexes), tahsils/estekhdams/semats/radifs reference tables with seeders, Person model with relations, PersonPolicy and /kargozini/persons routes, list with search/filter/sort/pagination, create/edit form with validation, hard delete behind manage_personnel, account-link display, sample seeder + feature tests
-- [x] Units section, steps 1–9 of 11 — unit tables + models (unit_types, unit_type_relationships, regions, units, hierarchy via recursive CTE), seeders (23 types, 30 relationships, 9 regions, 834 units), `persons.u_id` with the unit column/filter/search/sort in the personnel list and the tree picker in the form, `UnitPolicy` + the seven `/units` routes (list, create, store, edit, update, destroy, chart) behind `organization`, the units list handler + `units/Index` page (name search, type / region / parent / status filters, allowlisted sorting incl. `parent_name` via an aliased correlated subquery, pagination 20 with 10/20/50 options), the create/edit form with validation mirroring `saveUnit()` (required parent unless the root type, parent-type matrix, no cycles, root only for admins, ticket flag only with `manage_unit_tickets`), the `user_units` pivot (`role` responsible|staff, `is_primary`, partial unique index for one primary per user) with `User::units()` / `primary_unit()` / `set_primary_unit()` and the seeder derived from `persons.u_id`; saving a person with a unit sets that unit as the primary unit of their login account; organizational scope (step 8: memberships + active descendants, scoped lists/pickers, 403 scope checks, decision-12 region rule); delete + deactivate + ticket toggle (step 9: impact service counting children/persons/accounts, hard delete refused with the impact message, `set_inactive`, ticket toggle gated by `manage_unit_tickets`, list buttons with confirm); only the chart handler is still a stub, filled in by step 10
+- [x] Units section, steps 1–10 of 11 — unit tables + models (unit_types, unit_type_relationships, regions, units, hierarchy via recursive CTE), seeders (23 types, 30 relationships, 9 regions, 834 units), `persons.u_id` with the unit column/filter/search/sort in the personnel list and the tree picker in the form, `UnitPolicy` + the seven `/units` routes (list, create, store, edit, update, destroy, chart) behind `organization`, the units list handler + `units/Index` page (name search, type / region / parent / status filters, allowlisted sorting incl. `parent_name` via an aliased correlated subquery, pagination 20 with 10/20/50 options), the create/edit form with validation mirroring `saveUnit()` (required parent unless the root type, parent-type matrix, no cycles, root only for admins, ticket flag only with `manage_unit_tickets`), the `user_units` pivot (`role` responsible|staff, `is_primary`, partial unique index for one primary per user) with `User::units()` / `primary_unit()` / `set_primary_unit()` and the seeder derived from `persons.u_id`; saving a person with a unit sets that unit as the primary unit of their login account; organizational scope (step 8: memberships + active descendants, scoped lists/pickers, 403 scope checks, decision-12 region rule); delete + deactivate + ticket toggle (step 9: impact service counting children/persons/accounts, hard delete refused with the impact message, `set_inactive`, ticket toggle gated by `manage_unit_tickets`, list buttons with confirm); the org chart (step 10: scoped tree, search expanding the ancestors of its matches, detail panel with direct/descendant user counts and a 20-row roster)
 
 ### Roles and permissions
 
@@ -406,7 +406,7 @@ explicitly.
   `src/routes/web.rs` behind `PermissionMiddleware` (`organization`),
   with stub handlers in `src/http/handlers/units.rs` that return a
   placeholder string — step 9 filled in delete / deactivate /
-  ticket-toggle, step 10 fills the chart in.
+  ticket-toggle, step 10 filled the chart in.
   Tests in `tests/units.rs` (policy per role, guest redirect, 403
   without the grant, 200 on all seven routes with it).
 - **List handler + page (step 5):** `units::index` in
@@ -498,6 +498,31 @@ explicitly.
   not counting, destroy refused with child / person / account,
   clean delete, `set_inactive` both ways, toggle gate and flip,
   403 for all three outside the scope).
+- **Chart handler + page (step 10):** `units::chart` in
+  `src/http/handlers/units.rs` and
+  `resources/js/pages/units/Chart.tsx` — the org chart
+  (`units/chart.blade.php` in h-dashboard, as an Inertia page).
+  The tree holds only the caller's accessible units (step 8, no
+  admin shortcut), nested in memory from one name-ordered query
+  with the depth capped at `Unit::MAX_DEPTH` (100), so a
+  `parent_id` cycle can never loop the page; orphans and
+  cycle leftovers list as roots rather than being dropped. The
+  first three levels open by default; a search term longer than
+  2 characters expands the ancestors of its matches (at most 50,
+  `SEARCH_MATCH_LIMIT`, id-ordered — the tree itself is never
+  filtered). `?selected=<id>` fills the sticky detail panel:
+  type and parent names, the direct and descendant user counts
+  (both joining `users` with `deleted_at IS NULL`, plan decision
+  11) and at most 20 roster rows (`ROSTER_LIMIT`, in `users.id`
+  order, full name from `person`); a selected unit outside the
+  scope is 403 with h-dashboard's message. The page is RTL
+  Persian with a GET search form, client-side expand/collapse,
+  `Link`-based selection that keeps the search, and a «و N کاربر
+  دیگر در این واحد» line when the direct count exceeds the
+  roster. The HR org chart (`/hr/org-chart`) stays out of scope.
+  Tests in `tests/units.rs` (scoped tree, search expansion and
+  the 50-match cap, counts + 20-row roster, 403 outside the
+  scope, soft-deleted accounts not counted).
 
 ### Requirements
 
