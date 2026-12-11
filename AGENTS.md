@@ -195,7 +195,7 @@ used to fail on `docker-compose.yml` and
 2026 (commit `06007a3f`), and `npm run check` is green now. The
 Docker smoke test still needs a server/CI environment.
 
-## API-first phase (task 1 of 12 done)
+## API-first phase (tasks 1–2 of 12 done)
 
 The v1 skeleton and the ADR-2 error envelope. All v1 routes live
 under `/api/v1` (`src/routes/api.rs` prefix group); so far only the
@@ -231,6 +231,25 @@ feature-tested in `tests/api.rs` through the testing-only probe
 `GET /api/v1/_probe/error/{kind}` (`src/http/handlers/api.rs`,
 404 outside the testing environment) — remove the probe in task 5
 when login/me provide the real 401/403/422/429 paths.
+
+Task 2 added the token data layer only — no issuing, guard,
+middleware or endpoint yet (tasks 3–5). Laravel Rust 0.1.4 has no
+Sanctum, so tokens are hand-built on `api_tokens` (migration
+`000010`, model `src/models/api_token.rs` with factory; reverse
+`User::api_tokens` has-many): `user_id` FK cascade (`at_user_fk`),
+`name`, `token_hash` (unique, 64-char SHA-256 hex — the plaintext
+is never stored, there is no plaintext column, and the hash is
+`#[serde(skip)]`), `abilities` jsonb (`Json<Vec<String>>`, read
+abilities only in v1), `family_id` uuid (refresh family, task 6),
+`expires_at` (required; 24h by plan), nullable `last_used_at` /
+`rotated_at` / `revoked_at`, timestamps; indexes on `user_id` and
+`family_id`. The factory needs a real user supplied
+(`for_(ApiToken::user, &user)`) — a factory user has no person row
+and the `users.n_code` FK rejects it. Migrations are forward-only
+(no `down` in the framework); local reset is `migrate:fresh`.
+Tests in `tests/api_tokens.rs` (factory, round-trip of
+abilities/family/user, unique hash, cascade on user delete, exact
+schema via `information_schema` + `pg_indexes`).
 
 ## Skills
 

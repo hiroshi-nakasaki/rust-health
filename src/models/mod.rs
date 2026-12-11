@@ -1,4 +1,5 @@
 mod activity_log;
+mod api_token;
 mod estekhdam;
 mod person;
 mod radif;
@@ -10,6 +11,7 @@ mod unit_type;
 mod user;
 
 pub use activity_log::ActivityLog;
+pub use api_token::{ApiToken, ApiTokenFactory};
 pub use estekhdam::{Estekhdam, EstekhdamFactory};
 pub use person::{Person, PersonFactory, PersonPolicy};
 pub use radif::{Radif, RadifFactory};

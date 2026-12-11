@@ -1,10 +1,10 @@
 use laravel::auth::{Authenticatable, RememberToken, policy};
 use laravel::db::{self, col};
 use laravel::hash::PasswordHash;
-use laravel::model::{BelongsTo, BelongsToMany, Faker, IntoCreate, create, factory, join_row, joined, model};
+use laravel::model::{BelongsTo, BelongsToMany, Faker, HasMany, IntoCreate, create, factory, join_row, joined, model};
 use laravel::time::Timestamp;
 
-use crate::models::{Person, Unit};
+use crate::models::{ApiToken, Person, Unit};
 use crate::support::authorization;
 use crate::support::national_code;
 
@@ -53,6 +53,11 @@ pub struct User {
     /// `persons.u_id` and this pivot (units plan, task 7).
     #[belongs_to_many]
     pub units: BelongsToMany<Unit, UserUnit>,
+
+    /// The API bearer tokens issued to this user (`api_tokens`,
+    /// API-first task 2). Deleting the user cascades to them.
+    #[has_many(foreign_key = "user_id")]
+    pub api_tokens: HasMany<ApiToken>,
 }
 
 impl User {
