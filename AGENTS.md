@@ -195,6 +195,43 @@ used to fail on `docker-compose.yml` and
 2026 (commit `06007a3f`), and `npm run check` is green now. The
 Docker smoke test still needs a server/CI environment.
 
+## API-first phase (task 1 of 12 done)
+
+The v1 skeleton and the ADR-2 error envelope. All v1 routes live
+under `/api/v1` (`src/routes/api.rs` prefix group); so far only the
+public `GET /api/v1/health` exists — no login/me, units or persons
+endpoint yet (tasks 2–5, 8, 11). `GET /api/version` stays outside
+v1, untouched. Every error under `/api/v1` renders exactly
+`{message, code, errors?}` (`errors` only on 422): `code` is the
+closed ADR-2 list in `src/support/api_error.rs`
+(`AUTH_INVALID_CREDENTIALS` 401 login, `AUTH_UNAUTHENTICATED` 401
+missing/invalid/expired/revoked token with no cause distinguished,
+`AUTH_FORBIDDEN` 403, `RESOURCE_NOT_FOUND` 404 including
+out-of-scope — never a separate out-of-scope code,
+`VALIDATION_FAILED` 422, `RATE_LIMITED` 429 + `Retry-After`,
+`TOKEN_REFRESH_TOO_EARLY` 400, `CONFLICT` 409 and
+`PRECONDITION_FAILED` 412 reserved for idempotency/`If-Match`,
+`SERVER_ERROR` 500 with no internal detail, even under
+`APP_DEBUG`). Adding a code is allowed; changing an existing
+code's meaning is not. `message` is Persian and changeable —
+clients branch on status + `code` + `errors` keys only.
+
+How it is wired: handlers raise `ApiError` (return
+`Err(error.into_error())`, never `?` — the framework's blanket
+conversion would lose the status) for the cases a status alone
+cannot tell apart; `api_error::respond`, registered with
+`errors.respond` in `src/app.rs`, rewrites every other rendered
+error (validation `InvalidInput`, `TooManyAttempts`, `abort!`,
+middleware, the API fallback, unexpected failures) into the
+envelope for `/api/v1` paths only, keeping status and headers.
+Framework error messages are replaced with the code's Persian
+default, so a specific message means raising `ApiError`.
+Web/Inertia errors render exactly as before. The envelope is
+feature-tested in `tests/api.rs` through the testing-only probe
+`GET /api/v1/_probe/error/{kind}` (`src/http/handlers/api.rs`,
+404 outside the testing environment) — remove the probe in task 5
+when login/me provide the real 401/403/422/429 paths.
+
 ## Skills
 
 Load the relevant skill under `.agents/skills/` when working on these areas:

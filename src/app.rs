@@ -5,6 +5,7 @@ use spatie_permission::{Role, service_provider};
 use crate::http::middleware::{HandleInertiaRequests, example_middleware};
 use crate::models::User;
 use crate::routes;
+use crate::support::api_error;
 
 pub fn configure() -> ApplicationBuilder {
     Application::configure()
@@ -25,6 +26,12 @@ pub fn configure() -> ApplicationBuilder {
                 .api(routes::api::routes)
                 .channels(routes::channels::routes)
                 .health("/up");
+        })
+        .with_errors(|errors, _| {
+            // ADR-2: errors under `/api/v1` render the
+            // `{message, code, errors?}` envelope; every other
+            // error (web/Inertia, `/api/version`) is untouched.
+            errors.respond(api_error::respond);
         })
         .with_middleware(|middleware, _| {
             middleware.web(|web| {
