@@ -1528,6 +1528,54 @@ async fn update_allows_a_root_unit_to_stay_a_root_for_non_admins(app: Applicatio
 }
 
 #[laravel::test]
+async fn update_rejects_moving_a_unit_to_the_root_for_non_admins(app: Application) -> laravel::Result<()> {
+    // The other half of the root rule: a unit that is already a root
+    // stays editable, but *moving* a non-root unit to the root needs
+    // an admin (`check_server_rules`, rule 1).
+    seeders::units().await?;
+    let user = write_user().await?;
+    let ministry = Unit::query().find_or_fail(1).await?;
+    let child = make_unit_under("دانشگاه", ministry.id).await?;
+    attach_to(&user, child.id).await?;
+
+    // No parent in the form: type 1 is the root type, so validation
+    // passes and only the server rule rejects the move.
+    let form = vec![
+        ("name".to_string(), "دانشگاه".to_string()),
+        ("unit_type_id".to_string(), "1".to_string()),
+    ];
+    app.put(format!("/units/{}", child.id))
+        .acting_as(&user)
+        .from(&format!("/units/{}/edit", child.id))
+        .form(form)
+        .await
+        .assert_redirect_back_with_errors(&["parent_id"]);
+
+    let reloaded = Unit::query().find_or_fail(child.id).await?;
+    assert_eq!(reloaded.parent_id, Some(ministry.id));
+
+    // An admin may move it to the root.
+    let admin = write_user_with(&national_code::with_check_digit(123_456_788)).await?;
+    assign_role(&admin, "admin").await?;
+    attach_to(&admin, child.id).await?;
+    let form = vec![
+        ("name".to_string(), "دانشگاه".to_string()),
+        ("unit_type_id".to_string(), "1".to_string()),
+    ];
+    app.put(format!("/units/{}", child.id))
+        .acting_as(&admin)
+        .from(&format!("/units/{}/edit", child.id))
+        .form(form)
+        .await
+        .assert_redirect_to("/units");
+
+    let reloaded = Unit::query().find_or_fail(child.id).await?;
+    assert_eq!(reloaded.parent_id, None);
+
+    Ok(())
+}
+
+#[laravel::test]
 async fn update_rejects_moving_a_unit_under_itself_or_a_descendant(app: Application) -> laravel::Result<()> {
     let user = write_user().await?;
     let (ministry, university) = create_type_matrix().await?;

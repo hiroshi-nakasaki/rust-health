@@ -97,7 +97,7 @@ people's `u_id` to NULL. Soft-delete: Laravel Rust 0.1.4 does not
 filter soft-deleted rows automatically — check `deleted_at IS NULL`
 explicitly (the destroy path does this for the linked user account).
 
-## Units section (steps 1–10 of 11 done)
+## Units section (steps 1–11 of 11 done)
 
 `Unit`, `UnitType`, `UnitTypeRelationship` and `Region` in
 `src/models/{unit,unit_type,region}.rs` (hierarchy via recursive CTE,
@@ -179,6 +179,15 @@ parent names, the direct and descendant user counts (both with
 `users.id` order, and a selected unit outside the scope is 403
 with h-dashboard's message. Tests in `tests/units.rs` and
 `tests/personnel.rs`.
+
+Step 11 closed the section with the two missing feature tests —
+personnel-list scope exclusion (out-of-scope and NULL-`u_id` persons
+not listed, `tests/personnel.rs`) and moving a non-root unit to the
+root on update refused for non-admins (`tests/units.rs`) — plus the
+README/AGENTS.md status updates; the full plan checklist (access,
+validation, parent-type matrix incl. self-edges, cycle guard,
+admin-only root, scope in both lists, delete impact, pagination,
+search, chart) is now covered.
 
 Known deferred items (not personnel work): the frontend format job
 used to fail on `docker-compose.yml` and

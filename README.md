@@ -321,7 +321,7 @@ permissions" below).
 - [x] Tests + documentation
 - [x] Roles and permissions with spatie/laravel-permission-rust (post-auth phase)
 - [x] Personnel section (10 tasks) — persons migration (phone, birth_date, hire_date, status + indexes), tahsils/estekhdams/semats/radifs reference tables with seeders, Person model with relations, PersonPolicy and /kargozini/persons routes, list with search/filter/sort/pagination, create/edit form with validation, hard delete behind manage_personnel, account-link display, sample seeder + feature tests
-- [x] Units section, steps 1–10 of 11 — unit tables + models (unit_types, unit_type_relationships, regions, units, hierarchy via recursive CTE), seeders (23 types, 30 relationships, 9 regions, 834 units), `persons.u_id` with the unit column/filter/search/sort in the personnel list and the tree picker in the form, `UnitPolicy` + the seven `/units` routes (list, create, store, edit, update, destroy, chart) behind `organization`, the units list handler + `units/Index` page (name search, type / region / parent / status filters, allowlisted sorting incl. `parent_name` via an aliased correlated subquery, pagination 20 with 10/20/50 options), the create/edit form with validation mirroring `saveUnit()` (required parent unless the root type, parent-type matrix, no cycles, root only for admins, ticket flag only with `manage_unit_tickets`), the `user_units` pivot (`role` responsible|staff, `is_primary`, partial unique index for one primary per user) with `User::units()` / `primary_unit()` / `set_primary_unit()` and the seeder derived from `persons.u_id`; saving a person with a unit sets that unit as the primary unit of their login account; organizational scope (step 8: memberships + active descendants, scoped lists/pickers, 403 scope checks, decision-12 region rule); delete + deactivate + ticket toggle (step 9: impact service counting children/persons/accounts, hard delete refused with the impact message, `set_inactive`, ticket toggle gated by `manage_unit_tickets`, list buttons with confirm); the org chart (step 10: scoped tree, search expanding the ancestors of its matches, detail panel with direct/descendant user counts and a 20-row roster)
+- [x] Units section, steps 1–11 of 11 — unit tables + models (unit_types, unit_type_relationships, regions, units, hierarchy via recursive CTE), seeders (23 types, 30 relationships, 9 regions, 834 units), `persons.u_id` with the unit column/filter/search/sort in the personnel list and the tree picker in the form, `UnitPolicy` + the seven `/units` routes (list, create, store, edit, update, destroy, chart) behind `organization`, the units list handler + `units/Index` page (name search, type / region / parent / status filters, allowlisted sorting incl. `parent_name` via an aliased correlated subquery, pagination 20 with 10/20/50 options), the create/edit form with validation mirroring `saveUnit()` (required parent unless the root type, parent-type matrix, no cycles, root only for admins, ticket flag only with `manage_unit_tickets`), the `user_units` pivot (`role` responsible|staff, `is_primary`, partial unique index for one primary per user) with `User::units()` / `primary_unit()` / `set_primary_unit()` and the seeder derived from `persons.u_id`; saving a person with a unit sets that unit as the primary unit of their login account; organizational scope (step 8: memberships + active descendants, scoped lists/pickers, 403 scope checks, decision-12 region rule); delete + deactivate + ticket toggle (step 9: impact service counting children/persons/accounts, hard delete refused with the impact message, `set_inactive`, ticket toggle gated by `manage_unit_tickets`, list buttons with confirm); the org chart (step 10: scoped tree, search expanding the ancestors of its matches, detail panel with direct/descendant user counts and a 20-row roster); feature-test completion + documentation (step 11: personnel-list scope exclusion incl. NULL `u_id`, moving a unit to the root on update refused for non-admins, full checklist coverage in `tests/units.rs` / `tests/personnel.rs`)
 
 ### Roles and permissions
 
@@ -523,6 +523,24 @@ explicitly.
   Tests in `tests/units.rs` (scoped tree, search expansion and
   the 50-match cap, counts + 20-row roster, 403 outside the
   scope, soft-deleted accounts not counted).
+
+- **Feature tests + documentation (step 11, closing the section):**
+  the plan checklist is covered end to end — access 302/403 with and
+  without `organization`, form validation, the parent-type matrix
+  (incl. the self-edges `[22, 22]` and `[17, 17]`), cycle rejection
+  (under itself / a descendant), root creation and moving a unit to
+  the root on update as admin-only (a unit that is already a root
+  stays editable), organizational scope in the units list *and* the
+  personnel list (out-of-scope persons and persons with NULL `u_id`
+  are not listed), delete refused with the impact message when a
+  child, person or account is connected, pagination and search, and
+  the chart. Deliberate deviations carried through the section: the
+  national-code check digit is validated in the personnel form, the
+  reference-table FKs are nullable for now, `persons.u_id` is
+  nullable in the personnel form, there is no admin shortcut in the
+  organizational scope, persons with NULL `u_id` are excluded from
+  the personnel list, and `unit_populations` / `boundaries` / `geom`
+  stay deferred to the GIS phase.
 
 ### Requirements
 

@@ -1552,6 +1552,75 @@ async fn search_matches_the_unit_name(app: Application) -> laravel::Result<()> {
 }
 
 #[laravel::test]
+async fn personnel_list_shows_only_accessible_persons(app: Application) -> laravel::Result<()> {
+    // Step 8 scope, exclusion side: a person whose unit is outside
+    // the caller's accessible set is not listed — and neither is a
+    // person with no unit at all (NULL `u_id` never matches the
+    // `whereIn`, like PHP).
+    let user = list_user().await?;
+    let unit_a = make_unit("مرکز بهداشت").await?;
+    let unit_b = make_unit("بیمارستان").await?;
+    let in_scope = create_person(
+        &national_code::with_check_digit(123_456_789),
+        "سارا",
+        "احمدی",
+        None,
+        None,
+        None,
+        None,
+    )
+    .await?;
+    set_person_unit(in_scope.id, unit_a.id).await?;
+    let out_of_scope = create_person(
+        &national_code::with_check_digit(123_456_788),
+        "علی",
+        "رضایی",
+        None,
+        None,
+        None,
+        None,
+    )
+    .await?;
+    set_person_unit(out_of_scope.id, unit_b.id).await?;
+    let _no_unit = create_person(
+        &national_code::with_check_digit(123_456_787),
+        "مریم",
+        "کریمی",
+        None,
+        None,
+        None,
+        None,
+    )
+    .await?;
+    attach_to(&user, unit_a.id).await?;
+
+    // In scope: found.
+    app.get(format!("/kargozini/persons?search={}", encode("احمدی")))
+        .acting_as(&user)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("personnel/Index")
+        .satisfies("persons.total", |total: u64| total == 1);
+    // Out of scope: not found, even by name.
+    app.get(format!("/kargozini/persons?search={}", encode("رضایی")))
+        .acting_as(&user)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .satisfies("persons.total", |total: u64| total == 0);
+    // No unit: not listed either.
+    app.get(format!("/kargozini/persons?search={}", encode("کریمی")))
+        .acting_as(&user)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .satisfies("persons.total", |total: u64| total == 0);
+
+    Ok(())
+}
+
+#[laravel::test]
 async fn sorting_by_unit_name_uses_the_allowlist(app: Application) -> laravel::Result<()> {
     let user = list_user().await?;
     let unit_alef = make_unit("الف").await?;
