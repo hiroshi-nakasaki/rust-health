@@ -8,8 +8,9 @@ use crate::models::User;
 /// One issued API bearer token (API-first phase, task 2 of 12 —
 /// migration `000010`). Laravel Rust 0.1.4 has no Sanctum, so the
 /// token system is hand-built: this model is only the data layer.
-/// Issuing/resolving and the guard come in task 3, the ability +
-/// permission middleware in task 4, login/logout/me in task 5.
+/// Issuing/resolving and the guard live in
+/// `support::api_tokens` (task 3); the ability + permission
+/// middleware is task 4, login/logout/me is task 5.
 ///
 /// Only the SHA-256 hash of the opaque token is stored
 /// (`token_hash`, unique); the plaintext is shown to the client
@@ -58,7 +59,7 @@ impl ApiTokenFactory {
             name: fake.word(),
             // Hash-shaped placeholder (64 chars, unique); real
             // hashes are SHA-256 hex, written by the issuing
-            // service in task 3.
+            // service in `support::api_tokens`.
             token_hash: fake.unique().alphanumeric(64),
             abilities: Json(vec!["units:read".to_string()]),
             family_id: str::uuid(),

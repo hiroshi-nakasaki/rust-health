@@ -195,12 +195,12 @@ used to fail on `docker-compose.yml` and
 2026 (commit `06007a3f`), and `npm run check` is green now. The
 Docker smoke test still needs a server/CI environment.
 
-## API-first phase (tasks 1–2 of 12 done)
+## API-first phase (tasks 1–3 of 12 done)
 
 The v1 skeleton and the ADR-2 error envelope. All v1 routes live
 under `/api/v1` (`src/routes/api.rs` prefix group); so far only the
 public `GET /api/v1/health` exists — no login/me, units or persons
-endpoint yet (tasks 2–5, 8, 11). `GET /api/version` stays outside
+endpoint yet (tasks 5, 8, 11). `GET /api/version` stays outside
 v1, untouched. Every error under `/api/v1` renders exactly
 `{message, code, errors?}` (`errors` only on 422): `code` is the
 closed ADR-2 list in `src/support/api_error.rs`
@@ -232,8 +232,7 @@ feature-tested in `tests/api.rs` through the testing-only probe
 404 outside the testing environment) — remove the probe in task 5
 when login/me provide the real 401/403/422/429 paths.
 
-Task 2 added the token data layer only — no issuing, guard,
-middleware or endpoint yet (tasks 3–5). Laravel Rust 0.1.4 has no
+Task 2 added the token data layer only. Laravel Rust 0.1.4 has no
 Sanctum, so tokens are hand-built on `api_tokens` (migration
 `000010`, model `src/models/api_token.rs` with factory; reverse
 `User::api_tokens` has-many): `user_id` FK cascade (`at_user_fk`),
@@ -250,6 +249,38 @@ and the `users.n_code` FK rejects it. Migrations are forward-only
 Tests in `tests/api_tokens.rs` (factory, round-trip of
 abilities/family/user, unique hash, cascade on user delete, exact
 schema via `information_schema` + `pg_indexes`).
+
+Task 3 added the token service and guard in
+`src/support/api_tokens.rs` (`hex` + `sha2` deps, as the
+framework's authentication guide prescribes). `issue(user, name,
+abilities)` generates a 64-char alphanumeric plaintext via
+`str::random` (OS CSPRNG, ≈381 bits), stores only its SHA-256
+hex, defaults `expires_at` to 24h and a fresh `family_id` per
+issue, and returns the plaintext once in `IssuedApiToken` (hand
+`Debug` redacts it; never log it). `resolve(plain)` hashes,
+looks up `token_hash`, and explicitly rejects expired,
+`revoked_at`-set (covers rotated) and soft-deleted-user tokens —
+every failure is `None`, and the guard renders one identical 401
+`AUTH_UNAUTHENTICATED` envelope for all of them (missing/malformed
+header included); success stamps `last_used_at` unconditionally
+(one write per authenticated request; a failed stamp is a 500,
+not a 401). `ApiTokenGuard` is a `#[singleton]` `RequestGuard`
+mounted with `Authenticate::via::<ApiTokenGuard>()` on the v1
+group in `src/routes/api.rs`. The current token reaches handlers
+and later middleware through the hidden per-request context:
+the guard `context::add_hidden`s a `CurrentApiToken { id,
+abilities }` (no plaintext, no hash) and downstream code reads
+`api_tokens::current()` — proven by the testing-only
+`GET /api/v1/_probe/authenticated` probe echoing user id + token
+id + abilities for a real `.token(...)` request (remove it with
+the error probe in task 5). Caveat for task 4:
+`Authenticate::via` skips the guard when a user is already on the
+request (`acting_as`), so `current()` is `None` there — the
+ability middleware must fail closed on `None`. Tests in
+`tests/api_token_guard.rs` (issue stores only the hash + 24h +
+fresh family, resolve success/rejections, guard admits a real
+token and exposes the current token, all seven failure shapes
+byte-identical 401s).
 
 ## Skills
 
