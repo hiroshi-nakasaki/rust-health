@@ -58,6 +58,19 @@ pub fn is_valid_national_code(input: &str) -> bool {
     digits[9] == expected_check_digit(&first_nine)
 }
 
+/// Mask a national code for API responses (ADR-3): the first three
+/// and last two digits stay visible, the middle five are stars —
+/// `0012345679` becomes `001*****79`, the h-dashboard `/me` shape
+/// (#2137). The full code never leaves the server in a response.
+/// Input is the stored ASCII form; anything that is not exactly
+/// 10 characters masks to all stars rather than leaking a prefix.
+pub fn mask_national_code(code: &str) -> String {
+    if code.len() != 10 || !code.is_ascii() {
+        return "**********".to_string();
+    }
+    format!("{}*****{}", &code[..3], &code[8..])
+}
+
 /// Build a valid 10-digit code from a 9-digit prefix, for factories and
 /// seeds. `prefix` is zero-padded on the left to nine digits.
 pub fn with_check_digit(prefix: u32) -> String {
@@ -109,6 +122,15 @@ mod tests {
         assert!(!is_valid_national_code("00123456790")); // 11 digits
         assert!(!is_valid_national_code("001234567a"));
         assert!(!is_valid_national_code(""));
+    }
+
+    #[test]
+    fn masking_keeps_first_three_and_last_two() {
+        assert_eq!(mask_national_code("0012345679"), "001*****79");
+        assert_eq!(mask_national_code("7731689956"), "773*****56");
+        // Malformed input leaks nothing.
+        assert_eq!(mask_national_code("123"), "**********");
+        assert_eq!(mask_national_code(""), "**********");
     }
 
     #[test]

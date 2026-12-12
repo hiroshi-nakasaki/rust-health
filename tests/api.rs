@@ -2,10 +2,12 @@ use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 
 // API-first phase, task 1 of 12: the `/api/v1` skeleton and the
-// ADR-2 error envelope `{message, code, errors?}`. No real endpoint
-// exists yet, so the envelope is pinned through the testing-only
-// error probe (`src/http/handlers/api.rs`) plus the unknown-route
-// 404; the probe goes away when login/me land (task 5).
+// ADR-2 error envelope `{message, code, errors?}`. The
+// testing-only error probe that pinned the envelope before any
+// real endpoint existed was removed in task 5; the envelope
+// shapes are now pinned through the real login/logout/me paths
+// (`tests/api_auth.rs`), the ability gate
+// (`tests/api_ability_gate.rs`) and the unknown-route 404 here.
 
 #[laravel::test]
 async fn the_api_reports_laravels_version(app: Application) {
@@ -24,8 +26,7 @@ async fn the_v1_health_route_answers_without_auth(app: Application) {
 }
 
 /// Assert the exact envelope: status, `code`, a non-empty Persian
-/// `message`, and no keys beyond `{message, code}` (plus `errors`
-/// on a 422, checked by its own test).
+/// `message`, and no keys beyond `{message, code}`.
 fn assert_envelope(response: &TestResponse, status: u16, code: &str) {
     response.assert_status(status);
     let body = response.json();
@@ -41,64 +42,20 @@ fn assert_envelope(response: &TestResponse, status: u16, code: &str) {
 }
 
 #[laravel::test]
-async fn v1_errors_render_the_adr2_envelope(app: Application) {
-    // (probe kind, status, code) — every ADR-2 code reachable
-    // before the real endpoints exist.
-    let cases = [
-        ("invalid-credentials", 401, "AUTH_INVALID_CREDENTIALS"),
-        ("unauthenticated", 401, "AUTH_UNAUTHENTICATED"),
-        ("forbidden", 403, "AUTH_FORBIDDEN"),
-        ("not-found", 404, "RESOURCE_NOT_FOUND"),
-        ("rate-limited", 429, "RATE_LIMITED"),
-        ("refresh-too-early", 400, "TOKEN_REFRESH_TOO_EARLY"),
-        ("conflict", 409, "CONFLICT"),
-        ("precondition-failed", 412, "PRECONDITION_FAILED"),
-        ("server-error", 500, "SERVER_ERROR"),
-    ];
-    for (kind, status, code) in cases {
-        let response = app.get(format!("/api/v1/_probe/error/{kind}")).await;
-        assert_envelope(&response, status, code);
-    }
-}
-
-#[laravel::test]
-async fn a_v1_validation_error_carries_field_errors(app: Application) {
-    let response = app.get("/api/v1/_probe/error/validation").await;
-    response.assert_status(422);
-    let body = response.json();
-    let object = body.as_object().expect("error body is a JSON object");
-    let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
-    keys.sort_unstable();
-    assert_eq!(keys, ["code", "errors", "message"]);
-    assert_eq!(body["code"], "VALIDATION_FAILED");
-    assert_eq!(body["errors"]["n_code"], json!(["کد ملی باید ۱۰ رقم و معتبر باشد."]));
-}
-
-#[laravel::test]
-async fn a_v1_rate_limit_error_carries_retry_after(app: Application) {
-    app.get("/api/v1/_probe/error/rate-limited")
-        .await
-        .assert_status(429)
-        .assert_header("retry-after", "60")
-        .assert_json_path("code", "RATE_LIMITED");
-}
-
-#[laravel::test]
-async fn a_v1_server_error_leaks_no_internal_detail(app: Application) {
-    // Tests run with APP_DEBUG on; the envelope must still hide the
-    // failure's own message.
-    let response = app.get("/api/v1/_probe/error/server-error").await;
-    assert_envelope(&response, 500, "SERVER_ERROR");
-    assert!(
-        !response.text().contains("internal detail"),
-        "the 500 body must not carry the failure message"
-    );
-}
-
-#[laravel::test]
 async fn an_unknown_v1_route_is_a_resource_not_found(app: Application) {
     let response = app.get("/api/v1/no-such-route").await;
     assert_envelope(&response, 404, "RESOURCE_NOT_FOUND");
+}
+
+#[laravel::test]
+async fn the_removed_probes_are_gone(app: Application) {
+    // Task 5 removed the error and authenticated probes when
+    // login/me landed; both paths are plain unknown routes now,
+    // in every environment.
+    for path in ["/api/v1/_probe/error/validation", "/api/v1/_probe/authenticated"] {
+        let response = app.get(path).await;
+        assert_envelope(&response, 404, "RESOURCE_NOT_FOUND");
+    }
 }
 
 #[laravel::test]

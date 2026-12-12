@@ -1,5 +1,5 @@
 //! Issuing and resolving API bearer tokens, the request guard, and
-//! the permission -> ability mapping (API-first phase, tasks 3-4
+//! the permission -> ability mapping (API-first phase, tasks 3-5
 //! of 12).
 //!
 //! Laravel Rust 0.1.4 has no Sanctum — only `RequestGuard` +
@@ -8,8 +8,9 @@
 //! and store only a hash. This module is that implementation, on
 //! the `api_tokens` table from task 2. The ability + permission
 //! gate itself is middleware (`http::middleware::require_api_access`,
-//! task 4); login/logout/me is task 5 and refresh/reuse is task 6,
-//! and neither lives here.
+//! task 4); the login/logout/me handlers are task 5
+//! (`http::handlers::api`) and refresh/reuse is task 6. The token
+//! cap and revocation those handlers need live here.
 //!
 //! How the current token reaches a handler or a later middleware:
 //! `RequestGuard::user` returns only the `User`, so the token
@@ -19,9 +20,8 @@
 //! hash) as a *hidden* context value (`context::add_hidden`, kept
 //! out of the logs), and anything running later in the same
 //! request reads it back with [`current`]. This is proven end to
-//! end by the testing-only `GET /api/v1/_probe/authenticated`
-//! route, which echoes the user id and the current token's id and
-//! abilities for a real bearer token. The predetermined fallback
+//! end by `GET /api/v1/me` (task 5), which echoes the current
+//! token's abilities for a real bearer token. The predetermined fallback
 //! (a dedicated API middleware resolving the token itself, with
 //! `Authenticate::via` only producing the 401) was therefore not
 //! needed.
@@ -54,6 +54,12 @@ const PLAIN_TEXT_LENGTH: usize = 64;
 /// Default token lifetime: 24 hours from issue, the h-dashboard
 /// rule carried into the API-first plan.
 const DEFAULT_LIFETIME_HOURS: i64 = 24;
+
+/// Live-token cap per user (task 5), the h-dashboard rule: issuing
+/// beyond it prunes the oldest live tokens. "Live" means not
+/// revoked and not expired — revoked/rotated and expired rows do
+/// not consume the budget.
+pub const MAX_LIVE_TOKENS_PER_USER: usize = 10;
 
 /// Hidden context key for the current token. Hidden values stay
 /// out of log lines, unlike `context::add`.
@@ -144,22 +150,45 @@ pub fn hash_token(plain_text_token: &str) -> String {
 
 /// Issue a token for `user` with the given device `name` and
 /// ready-made `abilities` (callers get them from
-/// [`api_token_abilities`], the only mapping). The plaintext is generated here, returned once in the
-/// [`IssuedApiToken`], and never persisted or logged; only its
-/// SHA-256 is stored. `expires_at` is 24 hours from now and
-/// `family_id` is a fresh uuid — every independent issue starts a
-/// new refresh family (rotation in task 6 inherits the family of
-/// the token it replaces, through its own path, not this one).
+/// [`api_token_abilities`], the only mapping). The plaintext is
+/// generated here, returned once in the [`IssuedApiToken`], and
+/// never persisted or logged; only its SHA-256 is stored.
+/// `expires_at` is 24 hours from now and `family_id` is a fresh
+/// uuid — every independent issue starts a new refresh family
+/// (rotation in task 6 inherits the family of the token it
+/// replaces, through its own path, not this one).
+///
+/// The live-token cap ([`MAX_LIVE_TOKENS_PER_USER`]) is enforced
+/// in the same transaction, mint first: the new row is created,
+/// then the oldest live tokens beyond the cap are pruned
+/// (hard-deleted — they were never rotated, so no reuse trail is
+/// lost), so the returned token is never the one removed. The
+/// user row is locked first, serializing concurrent logins for
+/// the same user so two of them cannot both prune past the cap.
 pub async fn issue(user: &User, name: &str, abilities: Vec<String>) -> laravel::Result<IssuedApiToken> {
     let plain_text_token = str::random(PLAIN_TEXT_LENGTH);
+    let name = name.to_string();
 
-    let token = create!(ApiToken {
-        user_id: user.id,
-        name: name.to_string(),
-        token_hash: hash_token(&plain_text_token),
-        abilities: Json(abilities),
-        family_id: str::uuid(),
-        expires_at: laravel::now() + DEFAULT_LIFETIME_HOURS.hours(),
+    let token = db::transaction(async |_| {
+        let _locked_user: Option<i64> = db::table("users")
+            .filter(col("id").eq(user.id))
+            .lock_for_update()
+            .value("id")
+            .await?;
+
+        let token = create!(ApiToken {
+            user_id: user.id,
+            name,
+            token_hash: hash_token(&plain_text_token),
+            abilities: Json(abilities),
+            family_id: str::uuid(),
+            expires_at: laravel::now() + DEFAULT_LIFETIME_HOURS.hours(),
+        })
+        .await?;
+
+        prune_beyond_cap(user.id, token.id).await?;
+
+        Ok(token)
     })
     .await?;
 
@@ -167,6 +196,41 @@ pub async fn issue(user: &User, name: &str, abilities: Vec<String>) -> laravel::
         token,
         plain_text_token,
     })
+}
+
+/// Delete the oldest live tokens of `user_id` beyond
+/// [`MAX_LIVE_TOKENS_PER_USER`], never touching `keep_id` (the
+/// token just minted). Runs inside `issue`'s transaction.
+async fn prune_beyond_cap(user_id: i64, keep_id: i64) -> laravel::Result<()> {
+    let now: Timestamp = laravel::now().into();
+    let live_ids: Vec<i64> = ApiToken::query()
+        .filter(ApiToken::user_id.eq(user_id) & ApiToken::revoked_at.is_null() & ApiToken::expires_at.gt(now))
+        .order_by(ApiToken::created_at.asc())
+        .order_by(ApiToken::id.asc())
+        .pluck(ApiToken::id)
+        .await?;
+
+    let excess = live_ids.len().saturating_sub(MAX_LIVE_TOKENS_PER_USER);
+    for id in live_ids.into_iter().take(excess) {
+        if id != keep_id {
+            db::table("api_tokens").filter(col("id").eq(id)).delete().await?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Revoke one token by id (logout, task 5): stamp `revoked_at` on
+/// its row, the same marker `resolve` already rejects. The row
+/// stays, unlike h-dashboard's hard delete, so the lifecycle
+/// tasks keep the trail. Other tokens of the same user are
+/// untouched.
+pub async fn revoke(token_id: i64) -> laravel::Result<()> {
+    db::table("api_tokens")
+        .filter(col("id").eq(token_id))
+        .update(values! { revoked_at: laravel::now() })
+        .await?;
+    Ok(())
 }
 
 /// Resolve a presented bearer token to its user, or `None` for

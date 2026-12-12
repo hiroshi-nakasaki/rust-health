@@ -195,12 +195,14 @@ used to fail on `docker-compose.yml` and
 2026 (commit `06007a3f`), and `npm run check` is green now. The
 Docker smoke test still needs a server/CI environment.
 
-## API-first phase (tasks 1–4 of 12 done)
+## API-first phase (tasks 1–5 of 12 done)
 
 The v1 skeleton and the ADR-2 error envelope. All v1 routes live
-under `/api/v1` (`src/routes/api.rs` prefix group); so far only the
-public `GET /api/v1/health` exists — no login/me, units or persons
-endpoint yet (tasks 5, 8, 11). `GET /api/version` stays outside
+under `/api/v1` (`src/routes/api.rs` prefix group): public
+`GET /api/v1/health` and `POST /api/v1/login`, plus the
+self-scoped `POST /api/v1/logout` and `GET /api/v1/me` behind
+the token guard (task 5); units and persons arrive in tasks 8
+and 11. `GET /api/version` stays outside
 v1, untouched. Every error under `/api/v1` renders exactly
 `{message, code, errors?}` (`errors` only on 422): `code` is the
 closed ADR-2 list in `src/support/api_error.rs`
@@ -226,11 +228,12 @@ middleware, the API fallback, unexpected failures) into the
 envelope for `/api/v1` paths only, keeping status and headers.
 Framework error messages are replaced with the code's Persian
 default, so a specific message means raising `ApiError`.
-Web/Inertia errors render exactly as before. The envelope is
-feature-tested in `tests/api.rs` through the testing-only probe
-`GET /api/v1/_probe/error/{kind}` (`src/http/handlers/api.rs`,
-404 outside the testing environment) — remove the probe in task 5
-when login/me provide the real 401/403/422/429 paths.
+Web/Inertia errors render exactly as before. The envelope was
+first feature-tested through a testing-only error probe; task 5
+removed it and the shapes are pinned on the real paths
+(`tests/api_auth.rs`, `tests/api_ability_gate.rs`, unknown-route
+404 in `tests/api.rs`). The 400/409/412/500 codes have no real
+path yet and are unit-tested in `src/support/api_error.rs`.
 
 Task 2 added the token data layer only. Laravel Rust 0.1.4 has no
 Sanctum, so tokens are hand-built on `api_tokens` (migration
@@ -270,10 +273,10 @@ group in `src/routes/api.rs`. The current token reaches handlers
 and later middleware through the hidden per-request context:
 the guard `context::add_hidden`s a `CurrentApiToken { id,
 abilities }` (no plaintext, no hash) and downstream code reads
-`api_tokens::current()` — proven by the testing-only
-`GET /api/v1/_probe/authenticated` probe echoing user id + token
-id + abilities for a real `.token(...)` request (remove it with
-the error probe in task 5). Caveat: `Authenticate::via` skips
+`api_tokens::current()` — proven end to end by
+`GET /api/v1/me` echoing the current token's abilities for a
+real `.token(...)` request (task 5 replaced the original
+testing-only authenticated probe). Caveat: `Authenticate::via` skips
 the guard when a user is already on the request (`acting_as`),
 so `current()` is `None` there — the ability gate fails closed
 on `None` (task 4). Tests in `tests/api_token_guard.rs` (issue
@@ -288,7 +291,7 @@ permission -> ability mapping is `ABILITY_PERMISSIONS` /
 `manage_personnel` -> `persons:read`, in table order, no
 duplicates, and nothing else — no write abilities and no
 `notifications:*` are issued in v1, so a leaked token can never
-write. Login (task 5) issues only through that function and the
+write. Login issues only through that function and the
 OpenAPI contract test (task 9) pins the same table. The gate is
 `require_api_access(ability, permissions)` in
 `src/http/middleware/api_access.rs`, mounted inside the guard
@@ -301,8 +304,8 @@ either half, including `current() == None` under `acting_as`,
 is 403 `AUTH_FORBIDDEN` in the ADR-2 envelope; a wildcard (`*`)
 ability is not supported and does not pass (decision recorded
 in the task 4 Notion output). The self-scoped routes (me,
-logout, refresh — tasks 5-6) sit inside the guard group but
-outside this gate. Proven through the testing-only
+logout — task 5; refresh — task 6) sit inside the guard group
+but outside this gate. Proven through the testing-only
 `GET /api/v1/_probe/gated/{units,persons}-read` probes with the
 exact pairings the real units (task 8) and persons (task 11)
 endpoints will use and real `.token(...)` requests; tests in
@@ -310,6 +313,49 @@ endpoints will use and real `.token(...)` requests; tests in
 combination, both/ability-only/permission-only/neither,
 wildcard and unrelated ability refused, persons any-of,
 `acting_as` fail-closed).
+
+Task 5 added the first real endpoints (`src/http/handlers/api.rs`,
+routes in `src/routes/api.rs`). `POST /api/v1/login` is public:
+`n_code` + `password` (+ optional `device_name`, max 100 chars,
+trimmed, default token name `api`), Persian/Arabic digits
+normalized and the check digit validated like the web login,
+422 in the envelope with `errors.<field>`. Throttle mirrors the
+web login — 5 *failed* attempts a minute per IP and per
+account, success clears the account budget — under separate
+`api-login:*` keys, refusing with 429 `RATE_LIMITED` +
+`Retry-After` and firing `LoginLockout`. Credential checking is
+manual, not `Auth::validate` (that needs the session guard):
+query by `n_code`, one bcrypt verification always — the
+account's hash, or a constant cost-12 dummy hash when the
+account does not exist — and wrong password, unknown account
+and soft-deleted account (`deleted_at` checked explicitly) are
+the identical 401 `AUTH_INVALID_CREDENTIALS`. A successful
+login rehashes when the configured cost rose (web parity),
+fires `UserLoggedIn`, and answers `{token, token_type:
+"Bearer", expires_at, expires_in, abilities}` with abilities
+only from `api_token_abilities`. The 10-live-token cap lives in
+`api_tokens::issue`: mint first, then prune (hard-delete) the
+oldest live tokens beyond 10 in the same transaction, user row
+locked; revoked/expired rows do not consume the budget and the
+returned token is never pruned. `POST /api/v1/logout` revokes
+only the current token (`revoked_at` stamp via
+`api_tokens::revoke`, row kept — not h-dashboard's hard
+delete), fires `UserLoggedOut`, answers `200 {message}`.
+`GET /api/v1/me` answers exactly `{id, name, n_code, abilities,
+units}`: name from the linked person, `n_code` masked by
+`national_code::mask_national_code` (first three + last two,
+`001*****79`), abilities from `api_tokens::current()` (the
+token's own, never rebuilt from permissions), units = every
+`user_units` membership `{id, name, role, is_primary}` in
+unit-id order; no raw roles/permissions, no full national
+code. Both self-scoped routes fail closed with 401
+`AUTH_UNAUTHENTICATED` when there is no current token
+(`acting_as`). The task-1 error probe and task-3 authenticated
+probe are deleted; the gated probes remain (404 outside
+testing) until tasks 8 and 11. Tests in `tests/api_auth.rs`
+(login shape/abilities/Persian digits, identical 401s, 422s,
+per-account and per-IP throttles, cap-10 prune, logout scope,
+exact `/me` shape, fail-closed, no `n_code` in any path).
 
 ## Skills
 

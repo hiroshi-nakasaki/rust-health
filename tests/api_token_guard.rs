@@ -8,12 +8,12 @@ use laravel::testing::prelude::*;
 use laravel::time::{Timestamp, ToSpan};
 
 // API-first phase, task 3 of 12: the token service (issue +
-// resolve) and the bearer request guard, on the `api_tokens`
-// table from task 2. No ability middleware (task 4) and no
-// login/logout/me endpoint (task 5) exists yet, so the guard is
-// feature-tested through the testing-only
-// `GET /api/v1/_probe/authenticated` route with real tokens
-// (`.token(...)`, never `acting_as`).
+// resolve) and the bearer-token guard, on the `api_tokens`
+// table from task 2. The guard was first feature-tested through
+// a testing-only probe; since task 5 it is tested through the
+// real `GET /api/v1/me` with real tokens (`.token(...)`, never
+// `acting_as`). Login/logout/me behavior itself is in
+// `tests/api_auth.rs`.
 
 async fn make_user() -> laravel::Result<User> {
     let person = Person::factory().create().await?;
@@ -167,18 +167,13 @@ async fn the_guard_admits_a_real_token_and_exposes_the_current_token(app: Applic
     )
     .await?;
 
-    // The probe echoes what the handler read: the guard's user
-    // and the current token (id + abilities) from the hidden
-    // request context — the channel task 4's middleware will use.
-    app.get("/api/v1/_probe/authenticated")
-        .token(&issued.plain_text_token)
-        .await
-        .assert_ok()
-        .assert_json(json!({
-            "user_id": user.id,
-            "token_id": issued.token.id,
-            "abilities": ["units:read", "persons:read"],
-        }));
+    // `/me` echoes what the handler read: the guard's user and
+    // the current token's abilities from the hidden request
+    // context — the channel the ability gate also uses.
+    let response = app.get("/api/v1/me").token(&issued.plain_text_token).await;
+    response.assert_ok();
+    assert_eq!(response.json()["id"], user.id);
+    assert_eq!(response.json()["abilities"], json!(["units:read", "persons:read"]));
 
     // The public health route stays public beside the guard.
     app.get("/api/v1/health")
@@ -224,17 +219,13 @@ async fn the_guard_rejects_every_failure_with_the_same_401(app: Application) -> 
     let mut bodies = Vec::new();
 
     // No Authorization header at all.
-    bodies.push(assert_unauthenticated(&app.get("/api/v1/_probe/authenticated").await));
+    bodies.push(assert_unauthenticated(&app.get("/api/v1/me").await));
     // Malformed headers: wrong scheme, and Bearer with no token.
     bodies.push(assert_unauthenticated(
-        &app.get("/api/v1/_probe/authenticated")
-            .header("authorization", "Token abc")
-            .await,
+        &app.get("/api/v1/me").header("authorization", "Token abc").await,
     ));
     bodies.push(assert_unauthenticated(
-        &app.get("/api/v1/_probe/authenticated")
-            .header("authorization", "Bearer")
-            .await,
+        &app.get("/api/v1/me").header("authorization", "Bearer").await,
     ));
     // Well-formed Bearer headers whose tokens all fail, each for
     // a different reason the client must not be able to tell apart.
@@ -244,9 +235,7 @@ async fn the_guard_rejects_every_failure_with_the_same_401(app: Application) -> 
         "revoked-plain",
         issued.plain_text_token.as_str(),
     ] {
-        bodies.push(assert_unauthenticated(
-            &app.get("/api/v1/_probe/authenticated").token(plain).await,
-        ));
+        bodies.push(assert_unauthenticated(&app.get("/api/v1/me").token(plain).await));
     }
 
     // Indistinguishable: byte-for-byte the same envelope body.
