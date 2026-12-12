@@ -1,14 +1,15 @@
-//! The `/api/v1` skeleton (API-first phase, tasks 1 and 3 of 12).
+//! The `/api/v1` skeleton (API-first phase, tasks 1, 3 and 4 of 12).
 //!
 //! No real endpoint lives here yet — login/me, units and persons
 //! arrive in later tasks. `health` is the public liveness route the
-//! skeleton is tested through; the two probes exist only so the
-//! ADR-2 envelope (task 1) and the token guard with its
-//! current-token channel (task 3) can be feature-tested before
-//! those endpoints exist, and both answer `404` outside the
-//! testing environment. Remove the probes when login/me land
-//! (task 5), where the real 401/403/422/429 paths take over their
-//! tests.
+//! skeleton is tested through; the probes exist only so the
+//! ADR-2 envelope (task 1), the token guard with its
+//! current-token channel (task 3) and the ability + permission
+//! gate (task 4) can be feature-tested before those endpoints
+//! exist, and they answer `404` outside the testing environment.
+//! Remove the probes when login/me land (task 5) and the real
+//! gated endpoints arrive (tasks 8 and 11), where the real
+//! 401/403/422/429 paths take over their tests.
 
 use laravel::auth::Authenticated;
 use laravel::config::app::Environment;
@@ -74,4 +75,18 @@ pub async fn error_probe(Params(kind): Params<String>) -> laravel::Result<Json<s
         "server-error" => laravel::Error::msg("probe failure: internal detail"),
         _ => ApiError::not_found().into_error(),
     })
+}
+
+/// `GET /api/v1/_probe/gated/{units,persons}-read` — testing
+/// only, behind the token guard and the ability + permission
+/// gate (`require_api_access`, task 4) with the exact pairings
+/// the real units (task 8) and persons (task 11) endpoints will
+/// use. Answers `404` outside the testing environment; remove it
+/// when those endpoints land.
+pub async fn gated_probe() -> laravel::Result<Json<serde_json::Value>> {
+    if laravel::config().app.env != Environment::Testing {
+        return Err(ApiError::not_found().into_error());
+    }
+
+    Ok(Json(json!({ "ok": true })))
 }

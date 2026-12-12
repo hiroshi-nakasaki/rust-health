@@ -1,13 +1,15 @@
-//! Issuing and resolving API bearer tokens, plus the request guard
-//! (API-first phase, task 3 of 12).
+//! Issuing and resolving API bearer tokens, the request guard, and
+//! the permission -> ability mapping (API-first phase, tasks 3-4
+//! of 12).
 //!
 //! Laravel Rust 0.1.4 has no Sanctum — only `RequestGuard` +
 //! `Authenticate::via::<G>()` + `request.bearer_token()` — and its
 //! authentication guide says to implement the token guard yourself
 //! and store only a hash. This module is that implementation, on
 //! the `api_tokens` table from task 2. The ability + permission
-//! middleware is task 4, login/logout/me is task 5, refresh/reuse
-//! is task 6; none of that lives here.
+//! gate itself is middleware (`http::middleware::require_api_access`,
+//! task 4); login/logout/me is task 5 and refresh/reuse is task 6,
+//! and neither lives here.
 //!
 //! How the current token reaches a handler or a later middleware:
 //! `RequestGuard::user` returns only the `User`, so the token
@@ -24,11 +26,11 @@
 //! `Authenticate::via` only producing the 401) was therefore not
 //! needed.
 //!
-//! One consequence to remember in task 4: `Authenticate::via`
-//! skips the guard when a user is already on the request (the
-//! testing `acting_as` helper), so on such a request [`current`]
-//! is `None`. The ability middleware must fail closed on `None`
-//! rather than treating "authenticated, no token" as allowed.
+//! One consequence: `Authenticate::via` skips the guard when a
+//! user is already on the request (the testing `acting_as`
+//! helper), so on such a request [`current`] is `None`. The
+//! ability gate (task 4) fails closed on `None` rather than
+//! treating "authenticated, no token" as allowed.
 
 use laravel::auth::RequestGuard;
 use laravel::container::singleton;
@@ -41,6 +43,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::models::{ApiToken, User};
+use crate::support::authorization;
 
 /// Plaintext token length. `str::random` draws letters and digits
 /// (62 symbols, ≈5.95 bits each) from the OS CSPRNG, so 64
@@ -55,6 +58,45 @@ const DEFAULT_LIFETIME_HOURS: i64 = 24;
 /// Hidden context key for the current token. Hidden values stay
 /// out of log lines, unlike `context::add`.
 const CURRENT_TOKEN_KEY: &str = "api.current_token";
+
+/// The v1 read ability for the units endpoints (task 8).
+pub const UNITS_READ: &str = "units:read";
+
+/// The v1 read ability for the persons endpoints (task 11).
+pub const PERSONS_READ: &str = "persons:read";
+
+/// The single permission -> ability mapping for v1 tokens: each
+/// ability is issued when the user holds ANY of its permissions.
+/// Only read abilities are issued in v1 — no `units:write`, no
+/// `persons:write`, no `notifications:*` — so a leaked v1 token
+/// can never write, whatever permissions its user holds. Login
+/// (task 5) issues abilities only through [`api_token_abilities`],
+/// and the OpenAPI contract test (task 9) pins this same table;
+/// adding a row is how a later phase widens the API, never by
+/// issuing an ability ad hoc at a call site.
+pub const ABILITY_PERMISSIONS: &[(&str, &[&str])] = &[
+    (UNITS_READ, &["organization"]),
+    (PERSONS_READ, &["kargozini", "manage_personnel"]),
+];
+
+/// The abilities a fresh v1 token for `user` carries, from
+/// [`ABILITY_PERMISSIONS`] in table order: deterministic and
+/// duplicate-free (each ability appears once in the table). A
+/// user with none of the mapped permissions gets an empty list —
+/// their token can still reach the self-scoped routes (me,
+/// logout, refresh), which do not use the ability gate.
+pub async fn api_token_abilities(user: &User) -> laravel::Result<Vec<String>> {
+    let mut abilities = Vec::new();
+    for (ability, permissions) in ABILITY_PERMISSIONS {
+        for permission in *permissions {
+            if authorization::has_permission(user, permission).await? {
+                abilities.push((*ability).to_string());
+                break;
+            }
+        }
+    }
+    Ok(abilities)
+}
 
 /// The token that authenticated the current request: its row id
 /// and its abilities. Deliberately carries neither the plaintext
@@ -101,8 +143,8 @@ pub fn hash_token(plain_text_token: &str) -> String {
 }
 
 /// Issue a token for `user` with the given device `name` and
-/// ready-made `abilities` (mapping permissions to abilities is
-/// task 4). The plaintext is generated here, returned once in the
+/// ready-made `abilities` (callers get them from
+/// [`api_token_abilities`], the only mapping). The plaintext is generated here, returned once in the
 /// [`IssuedApiToken`], and never persisted or logged; only its
 /// SHA-256 is stored. `expires_at` is 24 hours from now and
 /// `family_id` is a fresh uuid — every independent issue starts a
@@ -234,5 +276,22 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         assert_eq!(hash_token("abc").len(), 64);
+    }
+
+    #[test]
+    fn the_mapping_issues_only_the_two_v1_read_abilities() {
+        // The exact table task 9's contract invariant relies on.
+        assert_eq!(
+            ABILITY_PERMISSIONS,
+            [
+                ("units:read", &["organization"][..]),
+                ("persons:read", &["kargozini", "manage_personnel"][..]),
+            ]
+        );
+        for (ability, _) in ABILITY_PERMISSIONS {
+            assert!(ability.ends_with(":read"), "{ability} must be read-only");
+            assert!(!ability.starts_with("notifications:"), "{ability}");
+            assert_ne!(*ability, "*");
+        }
     }
 }

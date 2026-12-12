@@ -195,7 +195,7 @@ used to fail on `docker-compose.yml` and
 2026 (commit `06007a3f`), and `npm run check` is green now. The
 Docker smoke test still needs a server/CI environment.
 
-## API-first phase (tasks 1–3 of 12 done)
+## API-first phase (tasks 1–4 of 12 done)
 
 The v1 skeleton and the ADR-2 error envelope. All v1 routes live
 under `/api/v1` (`src/routes/api.rs` prefix group); so far only the
@@ -273,14 +273,43 @@ abilities }` (no plaintext, no hash) and downstream code reads
 `api_tokens::current()` — proven by the testing-only
 `GET /api/v1/_probe/authenticated` probe echoing user id + token
 id + abilities for a real `.token(...)` request (remove it with
-the error probe in task 5). Caveat for task 4:
-`Authenticate::via` skips the guard when a user is already on the
-request (`acting_as`), so `current()` is `None` there — the
-ability middleware must fail closed on `None`. Tests in
-`tests/api_token_guard.rs` (issue stores only the hash + 24h +
-fresh family, resolve success/rejections, guard admits a real
-token and exposes the current token, all seven failure shapes
-byte-identical 401s).
+the error probe in task 5). Caveat: `Authenticate::via` skips
+the guard when a user is already on the request (`acting_as`),
+so `current()` is `None` there — the ability gate fails closed
+on `None` (task 4). Tests in `tests/api_token_guard.rs` (issue
+stores only the hash + 24h + fresh family, resolve
+success/rejections, guard admits a real token and exposes the
+current token, all seven failure shapes byte-identical 401s).
+
+Task 4 added the ability + permission gate. The single
+permission -> ability mapping is `ABILITY_PERMISSIONS` /
+`api_token_abilities(user)` in `src/support/api_tokens.rs`:
+`organization` -> `units:read`, `kargozini` or
+`manage_personnel` -> `persons:read`, in table order, no
+duplicates, and nothing else — no write abilities and no
+`notifications:*` are issued in v1, so a leaked token can never
+write. Login (task 5) issues only through that function and the
+OpenAPI contract test (task 9) pins the same table. The gate is
+`require_api_access(ability, permissions)` in
+`src/http/middleware/api_access.rs`, mounted inside the guard
+group: it requires BOTH the exact ability on the current token
+(`api_tokens::current()`) AND any one of the named Spatie
+permissions on the user, checked fresh per request — an ability
+only attenuates, it never grants access alone, and revoking a
+permission closes the API to issued tokens at once. Missing
+either half, including `current() == None` under `acting_as`,
+is 403 `AUTH_FORBIDDEN` in the ADR-2 envelope; a wildcard (`*`)
+ability is not supported and does not pass (decision recorded
+in the task 4 Notion output). The self-scoped routes (me,
+logout, refresh — tasks 5-6) sit inside the guard group but
+outside this gate. Proven through the testing-only
+`GET /api/v1/_probe/gated/{units,persons}-read` probes with the
+exact pairings the real units (task 8) and persons (task 11)
+endpoints will use and real `.token(...)` requests; tests in
+`tests/api_ability_gate.rs` (mapping for every permission
+combination, both/ability-only/permission-only/neither,
+wildcard and unrelated ability refused, persons any-of,
+`acting_as` fail-closed).
 
 ## Skills
 
