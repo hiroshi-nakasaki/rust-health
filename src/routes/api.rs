@@ -1,21 +1,31 @@
+use laravel::auth::Authenticate;
 use laravel::prelude::*;
 use serde_json::json;
 
 use crate::http::handlers::api;
+use crate::support::api_tokens::ApiTokenGuard;
 
 pub fn routes(route: &mut Router) {
     // Outside v1 and untouched by the ADR-2 envelope (ADR-1).
     route.get("/version", async || Json(json!({ "laravel": laravel::VERSION })));
 
-    // The v1 skeleton (API-first task 1 of 12): every v1 route
-    // lives under this prefix from day one. Only the public health
-    // route and the testing-only error probe exist so far; the
-    // token guard, login/me, units and persons arrive in later
-    // tasks. Errors under `/api/v1` render the ADR-2 envelope via
-    // `support::api_error::respond` (registered in `src/app.rs`).
+    // The v1 skeleton (API-first tasks 1 and 3 of 12): every v1
+    // route lives under this prefix from day one. So far only the
+    // public health route, the testing-only error probe, and the
+    // testing-only authenticated probe behind the token guard
+    // exist; login/me, units and persons arrive in later tasks.
+    // Errors under `/api/v1` render the ADR-2 envelope via
+    // `support::api_error::respond` (registered in `src/app.rs`),
+    // including the guard's 401 — every token failure (missing,
+    // malformed, unknown, expired, revoked, soft-deleted user)
+    // is the same `AUTH_UNAUTHENTICATED`.
     route.prefix("/v1").group(|route| {
         route.get("/health", api::health);
         route.get("/_probe/error/{kind}", api::error_probe);
+
+        route.middleware(Authenticate::via::<ApiTokenGuard>()).group(|route| {
+            route.get("/_probe/authenticated", api::authenticated_probe);
+        });
     });
 
     // Unknown API paths are a plain 404 here; the envelope rewrite

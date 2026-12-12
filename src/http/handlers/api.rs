@@ -1,24 +1,51 @@
-//! The `/api/v1` skeleton (API-first phase, task 1 of 12).
+//! The `/api/v1` skeleton (API-first phase, tasks 1 and 3 of 12).
 //!
 //! No real endpoint lives here yet — login/me, units and persons
 //! arrive in later tasks. `health` is the public liveness route the
-//! skeleton is tested through; the error probe exists only so the
-//! ADR-2 envelope can be feature-tested for every status before
-//! those endpoints exist, and it answers `404` outside the testing
-//! environment. Remove the probe when login/me land (task 5), where
-//! the real 401/403/422/429 paths take over its tests.
+//! skeleton is tested through; the two probes exist only so the
+//! ADR-2 envelope (task 1) and the token guard with its
+//! current-token channel (task 3) can be feature-tested before
+//! those endpoints exist, and both answer `404` outside the
+//! testing environment. Remove the probes when login/me land
+//! (task 5), where the real 401/403/422/429 paths take over their
+//! tests.
 
+use laravel::auth::Authenticated;
 use laravel::config::app::Environment;
 use laravel::prelude::*;
 use laravel::validation::InvalidInput;
 use serde_json::json;
 
+use crate::models::User;
 use crate::support::api_error::ApiError;
+use crate::support::api_tokens;
 
-/// `GET /api/v1/health` — public, no auth (the token guard arrives
-/// in task 3).
+/// `GET /api/v1/health` — public, no auth.
 pub async fn health() -> Json<serde_json::Value> {
     Json(json!({ "status": "ok" }))
+}
+
+/// `GET /api/v1/_probe/authenticated` — testing only, behind the
+/// token guard (`Authenticate::via::<ApiTokenGuard>`, task 3).
+/// Echoes the authenticated user id and the current token's id
+/// and abilities, proving the guard → handler channel
+/// (`api_tokens::current`) with a real bearer token before any
+/// real endpoint exists. Answers `404` outside the testing
+/// environment; remove it with the error probe in task 5, when
+/// `me` takes over.
+pub async fn authenticated_probe(Authenticated(user): Authenticated<User>) -> laravel::Result<Json<serde_json::Value>> {
+    if laravel::config().app.env != Environment::Testing {
+        return Err(ApiError::not_found().into_error());
+    }
+
+    let current = api_tokens::current()
+        .ok_or_else(|| laravel::Error::msg("authenticated probe reached without a current token"))?;
+
+    Ok(Json(json!({
+        "user_id": user.id,
+        "token_id": current.id,
+        "abilities": current.abilities,
+    })))
 }
 
 /// `GET /api/v1/_probe/error/{kind}` — testing only. Each kind
