@@ -195,13 +195,14 @@ used to fail on `docker-compose.yml` and
 2026 (commit `06007a3f`), and `npm run check` is green now. The
 Docker smoke test still needs a server/CI environment.
 
-## API-first phase (tasks 1–5 of 12 done)
+## API-first phase (tasks 1–6 of 12 done)
 
 The v1 skeleton and the ADR-2 error envelope. All v1 routes live
 under `/api/v1` (`src/routes/api.rs` prefix group): public
 `GET /api/v1/health` and `POST /api/v1/login`, plus the
-self-scoped `POST /api/v1/logout` and `GET /api/v1/me` behind
-the token guard (task 5); units and persons arrive in tasks 8
+self-scoped `POST /api/v1/logout`, `POST /api/v1/token/refresh`
+and `GET /api/v1/me` behind the token guard (tasks 5–6); units
+and persons arrive in tasks 8
 and 11. `GET /api/version` stays outside
 v1, untouched. Every error under `/api/v1` renders exactly
 `{message, code, errors?}` (`errors` only on 422): `code` is the
@@ -356,6 +357,46 @@ testing) until tasks 8 and 11. Tests in `tests/api_auth.rs`
 (login shape/abilities/Persian digits, identical 401s, 422s,
 per-account and per-IP throttles, cap-10 prune, logout scope,
 exact `/me` shape, fail-closed, no `n_code` in any path).
+
+Task 6 added refresh + reuse detection (`api_tokens::refresh`
+in `src/support/api_tokens.rs`, handler `api::refresh`, route
+`POST /api/v1/token/refresh` inside the guard group, outside
+the ability gate). Refresh rotates only the caller's current
+token and only in the last 60 minutes of its life: earlier is
+400 `TOKEN_REFRESH_TOO_EARLY` with the token left valid;
+expired/invalid/missing is the guard's generic 401. Rotation
+is one transaction locked on the token row
+(`SELECT ... FOR UPDATE`, then re-check window/expiry/revoked
+under the lock): conditional soft-revoke of the old row
+(`rotated_at` + `revoked_at`, row kept), then mint the
+replacement with the same `family_id` and `name`, abilities
+rebuilt via `api_token_abilities` (never copied), 24-hour
+expiry, response exactly login's shape (shared
+`token_response` helper). A mint failure rolls the revoke
+back. Live count is unchanged, so the cap of 10 holds and
+nothing is pruned. Reuse detection lives in
+`api_tokens::resolve` (the guard), like h-dashboard #2176:
+presenting a row with `rotated_at` to any `/api/v1/*` route
+revokes every still-active token of that family (conditional
+`revoked_at IS NULL` update; only the request that revokes a
+row logs one `api.token.reuse_detected` warning with only
+token_id/user_id/family_id/timestamp) and answers the generic
+401. Carve-outs: an expired rotated row is plain expiration
+(no family revocation), and a merely revoked row (logout) is
+not reuse. The race/reuse distinction: two concurrent
+refreshes both pass the guard while the row is live, the row
+lock serialises them, and the loser finds the row rotated
+only after locking — clean 401, winner's token untouched;
+a sequential replay meets the rotated row at the guard and
+is reuse. No grace window, no Idempotency-Key. Soft-deleted
+users fail at the guard on every request (family unusable
+while deleted; sweeping the rows is task 7) and `acting_as`
+with no current token fails closed 401. Tests in
+`tests/api_auth.rs` (window incl. 61/60-minute boundary,
+rebuild-on-permission-change, identical 401s, reuse via
+refresh and via `/me`, other-family isolation, expired-rotated
+and logout non-reuse, concurrent-refresh race at the service
+level, cap-10 count unchanged).
 
 ## Skills
 

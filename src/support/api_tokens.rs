@@ -1,6 +1,6 @@
-//! Issuing and resolving API bearer tokens, the request guard, and
-//! the permission -> ability mapping (API-first phase, tasks 3-5
-//! of 12).
+//! Issuing, resolving and rotating API bearer tokens, the request
+//! guard, and the permission -> ability mapping (API-first phase,
+//! tasks 3-6 of 12).
 //!
 //! Laravel Rust 0.1.4 has no Sanctum — only `RequestGuard` +
 //! `Authenticate::via::<G>()` + `request.bearer_token()` — and its
@@ -10,7 +10,18 @@
 //! gate itself is middleware (`http::middleware::require_api_access`,
 //! task 4); the login/logout/me handlers are task 5
 //! (`http::handlers::api`) and refresh/reuse is task 6. The token
-//! cap and revocation those handlers need live here.
+//! cap, revocation and rotation those handlers need live here.
+//!
+//! Reuse detection (task 6, the h-dashboard #2176 shape) sits in
+//! [`resolve`], i.e. in the guard, so presenting a rotated token
+//! to *any* `/api/v1/*` route revokes its whole family. The one
+//! exception is the loser of two concurrent refreshes: both pass
+//! the guard while the row is still live, [`refresh`] serialises
+//! them on the row lock, and the loser — which finds the row
+//! already rotated only after taking the lock — gets a plain 401
+//! without touching the winner's token. A sequential replay
+//! instead meets the rotated row at the guard and is reuse. There
+//! is no grace window and no idempotency key for refresh.
 //!
 //! How the current token reaches a handler or a later middleware:
 //! `RequestGuard::user` returns only the `User`, so the token
@@ -60,6 +71,14 @@ const DEFAULT_LIFETIME_HOURS: i64 = 24;
 /// revoked and not expired — revoked/rotated and expired rows do
 /// not consume the budget.
 pub const MAX_LIVE_TOKENS_PER_USER: usize = 10;
+
+/// Refresh window (task 6): a token may rotate only in the last
+/// 60 minutes of its life (`expires_at - 60min ..= expires_at`),
+/// the h-dashboard #2138 rule. Earlier is
+/// `400 TOKEN_REFRESH_TOO_EARLY` and leaves the token untouched;
+/// an expired token cannot refresh at all (the guard's generic
+/// 401, like every other token failure).
+pub const REFRESH_WINDOW_MINUTES: i64 = 60;
 
 /// Hidden context key for the current token. Hidden values stay
 /// out of log lines, unlike `context::add`.
@@ -233,6 +252,172 @@ pub async fn revoke(token_id: i64) -> laravel::Result<()> {
     Ok(())
 }
 
+/// The outcome of a refresh attempt (task 6). `TooEarly` is the
+/// only distinguishable refusal (400 `TOKEN_REFRESH_TOO_EARLY`);
+/// every other failure — expired, already rotated by a concurrent
+/// refresh, soft-deleted user, a token that is not the caller's —
+/// is `Unauthenticated`, rendered as the same generic 401 as
+/// every token failure, with no hint which.
+pub enum RefreshOutcome {
+    Rotated(Box<IssuedApiToken>),
+    TooEarly,
+    Unauthenticated,
+}
+
+/// Rotate the caller's current token (task 6,
+/// `POST /api/v1/token/refresh`): mint a replacement in the same
+/// `family_id` with the same `name`, abilities rebuilt from the
+/// user's *current* permissions ([`api_token_abilities`], never
+/// copied from the old row), expiring 24 hours from now, and
+/// soft-revoke the old row (`rotated_at` + `revoked_at`, kept so
+/// a replay stays recognisable as reuse). The plaintext is
+/// returned once, only its SHA-256 is stored, and it is never
+/// logged. Rotation replaces one live token with one live token,
+/// so the live count and the [`MAX_LIVE_TOKENS_PER_USER`] budget
+/// are unchanged and no other token is ever pruned here.
+///
+/// The whole rotation is one transaction serialised on the
+/// current token's row (`SELECT ... FOR UPDATE`, then re-check):
+/// two concurrent refreshes of one token cannot both succeed.
+/// The loser passed the guard while the row was still live, waits
+/// on the lock, finds the row already rotated/revoked, and gets
+/// `Unauthenticated` — it is a race loser, not reuse, so the
+/// winner's fresh token stays valid (reuse is detected in
+/// [`resolve`], at the guard, before a sequential replay can
+/// reach this function). The window and expiry are re-checked
+/// under the lock too, so the decision uses the locked row, not
+/// the guard's earlier read.
+///
+/// Fail-closed: a token that does not belong to `user`, or a
+/// soft-deleted user, never mints. (The guard already refuses
+/// both, and `acting_as` never reaches here — the handler has no
+/// current token to rotate — but the service does not rely on
+/// that.)
+pub async fn refresh(user: &User, current_token_id: i64) -> laravel::Result<RefreshOutcome> {
+    if user.deleted_at.is_some() {
+        return Ok(RefreshOutcome::Unauthenticated);
+    }
+
+    let abilities = api_token_abilities(user).await?;
+    let plain_text_token = str::random(PLAIN_TEXT_LENGTH);
+
+    let outcome = db::transaction(async |_| {
+        let _locked: Option<i64> = db::table("api_tokens")
+            .filter(col("id").eq(current_token_id))
+            .lock_for_update()
+            .value("id")
+            .await?;
+
+        let Some(current) = ApiToken::query()
+            .filter(ApiToken::id.eq(current_token_id))
+            .first()
+            .await?
+        else {
+            return Ok(RefreshOutcome::Unauthenticated);
+        };
+
+        if current.user_id != user.id || current.revoked_at.is_some() || current.rotated_at.is_some() {
+            return Ok(RefreshOutcome::Unauthenticated);
+        }
+
+        let now: Timestamp = laravel::now().into();
+        let remaining_secs = current.expires_at.as_second() - now.as_second();
+        if remaining_secs <= 0 {
+            return Ok(RefreshOutcome::Unauthenticated);
+        }
+        if remaining_secs > REFRESH_WINDOW_MINUTES * 60 {
+            return Ok(RefreshOutcome::TooEarly);
+        }
+
+        // Conditional soft-revoke of the locked row first, then
+        // mint, all in this transaction: a mint failure rolls the
+        // revoke back, so the caller is never left tokenless, and
+        // a revoke that changes no row (the row changed despite
+        // the lock) mints nothing.
+        let revoked: u64 = db::table("api_tokens")
+            .filter(col("id").eq(current.id) & col("revoked_at").is_null())
+            .update(values! {
+                rotated_at: laravel::now(),
+                revoked_at: laravel::now(),
+                updated_at: laravel::now(),
+            })
+            .await?;
+        if revoked != 1 {
+            return Ok(RefreshOutcome::Unauthenticated);
+        }
+
+        let token = create!(ApiToken {
+            user_id: user.id,
+            name: current.name.clone(),
+            token_hash: hash_token(&plain_text_token),
+            abilities: Json(abilities),
+            family_id: current.family_id,
+            expires_at: laravel::now() + DEFAULT_LIFETIME_HOURS.hours(),
+        })
+        .await?;
+
+        Ok(RefreshOutcome::Rotated(Box::new(IssuedApiToken {
+            token,
+            plain_text_token: plain_text_token.clone(),
+        })))
+    })
+    .await?;
+
+    if let RefreshOutcome::Rotated(issued) = &outcome {
+        // Audit after commit, ids only — never the token, its
+        // hash, or the national code.
+        tracing::info!(
+            event = "api.token.rotated",
+            token_id = current_token_id,
+            new_token_id = issued.token.id,
+            user_id = user.id,
+            "API token rotated"
+        );
+    }
+
+    Ok(outcome)
+}
+
+/// Revoke every still-active token of `token`'s family (reuse,
+/// task 6) and log exactly one structured warning — only
+/// `token_id`, `user_id`, `family_id` and `timestamp`, never the
+/// presented token, its hash, the `Authorization` header or the
+/// national code. The conditional update (`revoked_at IS NULL`)
+/// is the idempotency boundary for concurrent replays: only the
+/// request that actually revokes a row logs. Other families of
+/// the same user are untouched.
+async fn revoke_family(token: &ApiToken) -> laravel::Result<()> {
+    let active_ids: Vec<i64> = ApiToken::query()
+        .filter(ApiToken::family_id.eq(token.family_id) & ApiToken::revoked_at.is_null())
+        .pluck(ApiToken::id)
+        .await?;
+    if active_ids.is_empty() {
+        return Ok(());
+    }
+
+    let revoked: u64 = db::table("api_tokens")
+        .filter(col("id").is_in(&active_ids) & col("revoked_at").is_null())
+        .update(values! {
+            revoked_at: laravel::now(),
+            updated_at: laravel::now(),
+        })
+        .await?;
+    if revoked == 0 {
+        return Ok(());
+    }
+
+    tracing::warn!(
+        event = "api.token.reuse_detected",
+        token_id = token.id,
+        user_id = token.user_id,
+        family_id = %token.family_id,
+        timestamp = %laravel::now(),
+        "Rotated API token presented again; family revoked"
+    );
+
+    Ok(())
+}
+
 /// Resolve a presented bearer token to its user, or `None` for
 /// every failure — unknown or malformed token, expired
 /// (`expires_at` passed), revoked (`revoked_at` set, which also
@@ -242,6 +427,18 @@ pub async fn revoke(token_id: i64) -> laravel::Result<()> {
 /// cannot tell the causes apart, and neither can the client: the
 /// guard turns every `None` into the same 401
 /// `AUTH_UNAUTHENTICATED` envelope.
+///
+/// Reuse (task 6): presenting a token whose row carries
+/// `rotated_at` — it was already consumed by a refresh — revokes
+/// every still-active token of its family before returning
+/// `None`, on any `/api/v1/*` route, because this runs in the
+/// guard. Two carve-outs, both from h-dashboard (#2176): an
+/// *expired* rotated token is plain expiration and does not
+/// revoke the live replacement, and a token that is only revoked
+/// (logout, no `rotated_at`) is not reuse and revokes nothing.
+/// A soft-deleted user's tokens all fail here on every request,
+/// so the family is unusable while the account is deleted; the
+/// rows themselves are swept by the lifecycle task (7), not here.
 ///
 /// On success `last_used_at` is stamped, as Sanctum does. That is
 /// one small write per authenticated API request; it is kept
@@ -263,6 +460,14 @@ pub async fn resolve(plain_text_token: &str) -> laravel::Result<Option<ResolvedA
     };
 
     let now: Timestamp = laravel::now().into();
+    if token.rotated_at.is_some() {
+        // Reuse — unless the rotated row has also expired, which
+        // is plain expiration and must not kill its replacement.
+        if token.expires_at > now {
+            revoke_family(&token).await?;
+        }
+        return Ok(None);
+    }
     if token.expires_at <= now || token.revoked_at.is_some() {
         return Ok(None);
     }

@@ -1,10 +1,14 @@
-//! The `/api/v1` endpoints (API-first phase, tasks 1, 3, 4 and 5
-//! of 12).
+//! The `/api/v1` endpoints (API-first phase, tasks 1, 3, 4, 5
+//! and 6 of 12).
 //!
 //! `health` is the public liveness route. Task 5 adds the first
 //! real endpoints: `POST /login` (public, issues a token),
 //! `POST /logout` and `GET /me` (self-scoped, behind the token
-//! guard but outside the ability gate). The error-envelope and
+//! guard but outside the ability gate). Task 6 adds the
+//! self-scoped `POST /token/refresh` (rotation in the last 60
+//! minutes; reuse detection lives in the guard's resolve, so a
+//! replayed rotated token revokes its family on any route). The
+//! error-envelope and
 //! authenticated probes from tasks 1 and 3 are gone — the real
 //! 401/422/429 paths carry those tests now. The gated probes
 //! (task 4) stay until the real units/persons endpoints land
@@ -137,7 +141,7 @@ pub async fn login(form: ValidRequest<ApiLogin>) -> laravel::Result<Json<serde_j
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .unwrap_or(DEFAULT_TOKEN_NAME);
-    let issued = api_tokens::issue(&user, name, abilities.clone()).await?;
+    let issued = api_tokens::issue(&user, name, abilities).await?;
 
     // Same audit trail as the web login; a failing listener must
     // not turn a successful login into a 500.
@@ -150,16 +154,25 @@ pub async fn login(form: ValidRequest<ApiLogin>) -> laravel::Result<Json<serde_j
         laravel::report(error);
     }
 
+    Ok(token_response(issued))
+}
+
+/// The one token-issuing response shape, shared by login (task 5)
+/// and refresh (task 6) so the two cannot drift: exactly
+/// `{token, token_type: "Bearer", expires_at, expires_in,
+/// abilities}`, the plaintext shown this once, `expires_at`
+/// ISO-8601 UTC and `expires_in` its remaining seconds.
+fn token_response(issued: api_tokens::IssuedApiToken) -> Json<serde_json::Value> {
     let now: Timestamp = laravel::now().into();
     let expires_in = (issued.token.expires_at.as_second() - now.as_second()).max(0);
 
-    Ok(Json(json!({
+    Json(json!({
         "token": issued.plain_text_token,
         "token_type": "Bearer",
         "expires_at": issued.token.expires_at,
         "expires_in": expires_in,
-        "abilities": abilities,
-    })))
+        "abilities": issued.token.abilities.0,
+    }))
 }
 
 /// `POST /api/v1/logout` — self-scoped, behind the token guard,
@@ -189,6 +202,32 @@ pub async fn logout(
     }
 
     Ok(Json(json!({ "message": "با موفقیت خارج شدید." })))
+}
+
+/// `POST /api/v1/token/refresh` — self-scoped, behind the token
+/// guard, no ability gate (task 6). Rotates only the caller's
+/// current token, and only in the last 60 minutes of its life:
+/// earlier is `400 TOKEN_REFRESH_TOO_EARLY` with the current
+/// token left valid; success answers exactly like login (the new
+/// plaintext once, same family and name, abilities rebuilt from
+/// current permissions, 24-hour expiry). An expired, unknown or
+/// missing token never reaches here (the guard's generic 401),
+/// a replayed rotated token is reuse and the guard revokes its
+/// family before this runs, and the loser of two concurrent
+/// refreshes gets the same generic 401 without harming the
+/// winner's token. Authenticated without a token (`acting_as`)
+/// fails closed with that 401 — there is nothing to rotate. No
+/// grace window, no `Idempotency-Key`.
+pub async fn refresh(Authenticated(user): Authenticated<User>) -> laravel::Result<Json<serde_json::Value>> {
+    let Some(current) = api_tokens::current() else {
+        return Err(ApiError::unauthenticated().into_error());
+    };
+
+    match api_tokens::refresh(&user, current.id).await? {
+        api_tokens::RefreshOutcome::Rotated(issued) => Ok(token_response(*issued)),
+        api_tokens::RefreshOutcome::TooEarly => Err(ApiError::token_refresh_too_early().into_error()),
+        api_tokens::RefreshOutcome::Unauthenticated => Err(ApiError::unauthenticated().into_error()),
+    }
 }
 
 /// `GET /api/v1/me` — self-scoped, behind the token guard, no

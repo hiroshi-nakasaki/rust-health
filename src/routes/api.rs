@@ -10,10 +10,13 @@ pub fn routes(route: &mut Router) {
     // Outside v1 and untouched by the ADR-2 envelope (ADR-1).
     route.get("/version", async || Json(json!({ "laravel": laravel::VERSION })));
 
-    // The v1 API (API-first tasks 1, 3, 4 and 5 of 12): every v1
-    // route lives under this prefix from day one. Public: health
-    // and login (issues a token). Behind the token guard, the
-    // self-scoped logout/me need a valid token but no ability;
+    // The v1 API (API-first tasks 1, 3, 4, 5 and 6 of 12): every
+    // v1 route lives under this prefix from day one. Public:
+    // health and login (issues a token). Behind the token guard,
+    // the self-scoped logout/me/token-refresh need a valid token
+    // but no ability — and the guard's resolve is also where a
+    // replayed rotated token is caught as reuse and its family
+    // revoked (task 6), on any of these routes;
     // the gated units/persons endpoints (tasks 8 and 11) will
     // add `require_api_access` inside the same guard group, as
     // the two testing-only gated probes already do. Errors under
@@ -28,6 +31,7 @@ pub fn routes(route: &mut Router) {
 
         route.middleware(Authenticate::via::<ApiTokenGuard>()).group(|route| {
             route.post("/logout", api::logout);
+            route.post("/token/refresh", api::refresh);
             route.get("/me", api::me);
             route
                 .get("/_probe/gated/units-read", api::gated_probe)

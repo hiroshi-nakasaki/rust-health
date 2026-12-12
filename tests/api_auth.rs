@@ -9,8 +9,9 @@ use laravel::testing::prelude::*;
 use laravel::time::{Timestamp, ToSpan};
 use spatie_permission::PermissionRegistrar;
 
-// API-first phase, task 5 of 12: the first real v1 endpoints —
-// `POST /api/v1/login`, `POST /api/v1/logout`, `GET /api/v1/me`.
+// API-first phase, tasks 5-6 of 12: the first real v1 endpoints —
+// `POST /api/v1/login`, `POST /api/v1/logout`, `GET /api/v1/me`,
+// and `POST /api/v1/token/refresh` with reuse detection.
 // Feature tests with real tokens (`.token(...)`) throughout;
 // `acting_as` appears only to pin the fail-closed behavior when
 // no current token exists. The error-envelope shapes that the
@@ -437,6 +438,316 @@ async fn no_v1_auth_route_carries_a_national_code_in_its_path(app: Application) 
     }
     // The code the path test used is a real, valid one.
     assert!(national_code::is_valid_national_code("0012345679"));
+
+    Ok(())
+}
+
+// ---- Task 6 of 12: refresh + reuse ----
+
+async fn stored_token(plain: &str) -> laravel::Result<ApiToken> {
+    Ok(ApiToken::query()
+        .filter(ApiToken::token_hash.eq(hash_token(plain)))
+        .first()
+        .await?
+        .expect("the token row exists"))
+}
+
+/// Move a token's expiry to `minutes` from now (negative = past),
+/// so refresh-window tests do not wait a day.
+async fn set_expiry_minutes(plain: &str, minutes: i64) -> laravel::Result<()> {
+    let expires_at: Timestamp = if minutes >= 0 {
+        (laravel::now() + minutes.minutes()).into()
+    } else {
+        (laravel::now() - (-minutes).minutes()).into()
+    };
+    db::table("api_tokens")
+        .filter(col("token_hash").eq(hash_token(plain)))
+        .update(values! { expires_at: expires_at })
+        .await?;
+    Ok(())
+}
+
+async fn refresh(app: &Application, plain: &str) -> TestResponse {
+    app.post("/api/v1/token/refresh").token(plain).await
+}
+
+async fn live_token_count(user: &User) -> laravel::Result<u64> {
+    let now: Timestamp = laravel::now().into();
+    ApiToken::query()
+        .filter(ApiToken::user_id.eq(user.id) & ApiToken::revoked_at.is_null() & ApiToken::expires_at.gt(now))
+        .count()
+        .await
+}
+
+#[laravel::test]
+async fn refresh_in_the_last_hour_rotates_and_rebuilds_abilities(app: Application) -> laravel::Result<()> {
+    let user = seed_user().await?;
+    grant(&user, &["organization"]).await?;
+    let response = app
+        .post("/api/v1/login")
+        .json(json!({
+            "n_code": "0012345679",
+            "password": "password",
+            "device_name": "Pixel 9",
+        }))
+        .await;
+    let old_plain = token_of(&response);
+    assert_eq!(response.json()["abilities"], json!(["units:read"]));
+    let old_row = stored_token(&old_plain).await?;
+
+    // A permission granted after login must appear in the rotated
+    // token: abilities are rebuilt, never copied from the old row.
+    grant(&user, &["kargozini"]).await?;
+    set_expiry_minutes(&old_plain, 30).await?;
+
+    let response = refresh(&app, &old_plain).await;
+    response.assert_status(200);
+    let body = response.json();
+    let object = body.as_object().expect("refresh body is a JSON object");
+    let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        ["abilities", "expires_at", "expires_in", "token", "token_type"],
+        "refresh answers exactly like login"
+    );
+    assert_eq!(body["token_type"], "Bearer");
+    assert_eq!(body["abilities"], json!(["units:read", "persons:read"]));
+    let expires_in = body["expires_in"].as_i64().expect("expires_in is seconds");
+    assert!((86_390..=86_400).contains(&expires_in), "expires_in {expires_in}");
+    assert!(
+        body["expires_at"].as_str().is_some_and(|at| at.ends_with('Z')),
+        "expires_at is UTC ISO-8601"
+    );
+
+    let new_plain = token_of(&response);
+    assert_ne!(new_plain, old_plain);
+    let new_row = stored_token(&new_plain).await?;
+    assert_eq!(new_row.family_id, old_row.family_id, "same refresh family");
+    assert_eq!(new_row.name, "Pixel 9", "same token name");
+    assert_eq!(new_row.abilities.0, vec!["units:read", "persons:read"]);
+    assert!(new_row.rotated_at.is_none() && new_row.revoked_at.is_none());
+
+    // The old row is kept, stamped rotated + revoked.
+    let old_row = stored_token(&old_plain).await?;
+    assert!(old_row.rotated_at.is_some(), "old row rotated_at stamped");
+    assert!(old_row.revoked_at.is_some(), "old row revoked_at stamped");
+
+    // The new token works; the old one is a generic 401 (and that
+    // presentation is reuse, so it also revokes the family).
+    app.get("/api/v1/me").token(&new_plain).await.assert_ok();
+    let replay = app.get("/api/v1/me").token(&old_plain).await;
+    assert_envelope(&replay, 401, "AUTH_UNAUTHENTICATED");
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn refresh_before_the_last_hour_is_too_early_and_keeps_the_token(app: Application) -> laravel::Result<()> {
+    seed_user().await?;
+    let plain = token_of(&login(&app, "0012345679", "password").await);
+
+    // Fresh token (24h left) and 61 minutes left: both too early,
+    // the token stays valid and nothing is minted or revoked.
+    for minutes in [None, Some(61)] {
+        if let Some(minutes) = minutes {
+            set_expiry_minutes(&plain, minutes).await?;
+        }
+        let response = refresh(&app, &plain).await;
+        assert_envelope(&response, 400, "TOKEN_REFRESH_TOO_EARLY");
+        app.get("/api/v1/me").token(&plain).await.assert_ok();
+        let row = stored_token(&plain).await?;
+        assert!(row.rotated_at.is_none() && row.revoked_at.is_none());
+    }
+    assert_eq!(ApiToken::query().count().await?, 1, "no token was minted");
+
+    // At the 60-minute boundary the window is open.
+    set_expiry_minutes(&plain, 60).await?;
+    let response = refresh(&app, &plain).await;
+    response.assert_status(200);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn refresh_with_an_expired_invalid_or_missing_token_is_the_same_401(app: Application) -> laravel::Result<()> {
+    let user = seed_user().await?;
+    let plain = token_of(&login(&app, "0012345679", "password").await);
+    set_expiry_minutes(&plain, -10).await?;
+
+    // Expired token, unknown token, no token, and `acting_as`
+    // (authenticated with no current token): one identical 401.
+    let expired = refresh(&app, &plain).await;
+    let body = assert_envelope(&expired, 401, "AUTH_UNAUTHENTICATED");
+    let unknown = refresh(&app, "not-a-real-token").await;
+    assert_eq!(assert_envelope(&unknown, 401, "AUTH_UNAUTHENTICATED"), body);
+    let missing = app.post("/api/v1/token/refresh").await;
+    assert_eq!(assert_envelope(&missing, 401, "AUTH_UNAUTHENTICATED"), body);
+    let acting_as = app.post("/api/v1/token/refresh").acting_as(&user).await;
+    assert_eq!(assert_envelope(&acting_as, 401, "AUTH_UNAUTHENTICATED"), body);
+
+    // A soft-deleted user cannot refresh, even inside the window.
+    let deleted = make_user().await?;
+    let deleted_plain = token_of(&login(&app, &deleted.n_code, "password").await);
+    set_expiry_minutes(&deleted_plain, 30).await?;
+    db::table("users")
+        .filter(col("id").eq(deleted.id))
+        .update(values! { deleted_at: laravel::now() })
+        .await?;
+    let response = refresh(&app, &deleted_plain).await;
+    assert_eq!(assert_envelope(&response, 401, "AUTH_UNAUTHENTICATED"), body);
+    let me = app.get("/api/v1/me").token(&deleted_plain).await;
+    assert_envelope(&me, 401, "AUTH_UNAUTHENTICATED");
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn replaying_a_rotated_token_to_refresh_revokes_only_its_family(app: Application) -> laravel::Result<()> {
+    seed_user().await?;
+    let first = token_of(&login(&app, "0012345679", "password").await);
+    let other_family = token_of(&login(&app, "0012345679", "password").await);
+
+    set_expiry_minutes(&first, 30).await?;
+    let rotated = token_of(&refresh(&app, &first).await);
+    app.get("/api/v1/me").token(&rotated).await.assert_ok();
+
+    // Reuse: the consumed token presented again is a generic 401
+    // with no hint, and the family's live replacement dies too.
+    let replay = refresh(&app, &first).await;
+    assert_envelope(&replay, 401, "AUTH_UNAUTHENTICATED");
+    let me = app.get("/api/v1/me").token(&rotated).await;
+    assert_envelope(&me, 401, "AUTH_UNAUTHENTICATED");
+    assert!(stored_token(&rotated).await?.revoked_at.is_some());
+
+    // The other login family of the same user is untouched.
+    app.get("/api/v1/me").token(&other_family).await.assert_ok();
+    assert!(stored_token(&other_family).await?.revoked_at.is_none());
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn replaying_a_rotated_token_to_any_route_revokes_its_family(app: Application) -> laravel::Result<()> {
+    seed_user().await?;
+    let first = token_of(&login(&app, "0012345679", "password").await);
+    set_expiry_minutes(&first, 30).await?;
+    let rotated = token_of(&refresh(&app, &first).await);
+    app.get("/api/v1/me").token(&rotated).await.assert_ok();
+
+    // Reuse detection is in the guard, not only the refresh
+    // handler: a replay against /me revokes the family too.
+    let replay = app.get("/api/v1/me").token(&first).await;
+    assert_envelope(&replay, 401, "AUTH_UNAUTHENTICATED");
+    let me = app.get("/api/v1/me").token(&rotated).await;
+    assert_envelope(&me, 401, "AUTH_UNAUTHENTICATED");
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn an_expired_rotated_token_is_not_reuse(app: Application) -> laravel::Result<()> {
+    seed_user().await?;
+    let first = token_of(&login(&app, "0012345679", "password").await);
+    set_expiry_minutes(&first, 30).await?;
+    let rotated = token_of(&refresh(&app, &first).await);
+
+    // Once the rotated row itself has expired, presenting it is
+    // plain expiration: 401, and the replacement stays valid.
+    set_expiry_minutes(&first, -10).await?;
+    let replay = app.get("/api/v1/me").token(&first).await;
+    assert_envelope(&replay, 401, "AUTH_UNAUTHENTICATED");
+    app.get("/api/v1/me").token(&rotated).await.assert_ok();
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_logged_out_token_is_not_reuse(app: Application) -> laravel::Result<()> {
+    let user = seed_user().await?;
+    let first = token_of(&login(&app, "0012345679", "password").await);
+    set_expiry_minutes(&first, 30).await?;
+    let rotated = token_of(&refresh(&app, &first).await);
+    let family_id = stored_token(&rotated).await?.family_id;
+
+    // A live sibling in the same family, to prove a logout replay
+    // does not revoke the family.
+    let future: Timestamp = (laravel::now() + 24.hours()).into();
+    create!(ApiToken {
+        user_id: user.id,
+        name: "sibling".to_string(),
+        token_hash: hash_token("sibling-plain-token"),
+        abilities: Json(vec![]),
+        family_id,
+        expires_at: future,
+    })
+    .await?;
+
+    app.post("/api/v1/logout").token(&rotated).await.assert_ok();
+    let row = stored_token(&rotated).await?;
+    assert!(
+        row.revoked_at.is_some() && row.rotated_at.is_none(),
+        "logout stamps revoked only"
+    );
+
+    // Presenting the logged-out token again: generic 401, family
+    // sibling untouched.
+    let replay = refresh(&app, &rotated).await;
+    assert_envelope(&replay, 401, "AUTH_UNAUTHENTICATED");
+    app.get("/api/v1/me").token("sibling-plain-token").await.assert_ok();
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn concurrent_refreshes_have_one_winner_and_the_loser_is_not_reuse(app: Application) -> laravel::Result<()> {
+    let user = seed_user().await?;
+    let issued = api_tokens::issue(&user, "race", vec![]).await?;
+    set_expiry_minutes(&issued.plain_text_token, 30).await?;
+
+    // Service/transaction-level race: both refreshes start from
+    // the same live row; the row lock serialises them.
+    let (one, two) = tokio::join!(
+        api_tokens::refresh(&user, issued.token.id),
+        api_tokens::refresh(&user, issued.token.id),
+    );
+    let mut winners = Vec::new();
+    let mut losers = 0;
+    for outcome in [one?, two?] {
+        match outcome {
+            api_tokens::RefreshOutcome::Rotated(issued) => winners.push(issued.plain_text_token),
+            api_tokens::RefreshOutcome::Unauthenticated => losers += 1,
+            api_tokens::RefreshOutcome::TooEarly => panic!("inside the window, never too early"),
+        }
+    }
+    assert_eq!(winners.len(), 1, "exactly one refresh wins");
+    assert_eq!(losers, 1, "the other is a clean 401 outcome");
+
+    // The loser was not treated as reuse: the winner's token and
+    // its family are still valid.
+    app.get("/api/v1/me").token(&winners[0]).await.assert_ok();
+    assert_eq!(live_token_count(&user).await?, 1);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn refresh_at_the_live_cap_keeps_the_count_and_other_tokens(app: Application) -> laravel::Result<()> {
+    let user = seed_user().await?;
+    let mut tokens = Vec::new();
+    for _ in 0..10 {
+        tokens.push(token_of(&login(&app, "0012345679", "password").await));
+    }
+    assert_eq!(live_token_count(&user).await?, 10);
+
+    // Rotation replaces, it does not add: the count stays at the
+    // cap and no other live token is pruned to make room.
+    set_expiry_minutes(&tokens[0], 30).await?;
+    let rotated = token_of(&refresh(&app, &tokens[0]).await);
+    assert_eq!(live_token_count(&user).await?, 10);
+    app.get("/api/v1/me").token(&rotated).await.assert_ok();
+    app.get("/api/v1/me").token(&tokens[1]).await.assert_ok();
+    app.get("/api/v1/me").token(&tokens[9]).await.assert_ok();
 
     Ok(())
 }
