@@ -10,7 +10,7 @@ pub fn routes(route: &mut Router) {
     // Outside v1 and untouched by the ADR-2 envelope (ADR-1).
     route.get("/version", async || Json(json!({ "laravel": laravel::VERSION })));
 
-    // The v1 API (API-first tasks 1, 3, 4, 5, 6 and 7 of 12):
+    // The v1 API (API-first tasks 1, 3, 4, 5, 6, 7 and 8 of 12):
     // every v1 route lives under this prefix from day one.
     // Public: health and login (issues a token) — both exempt
     // from the general rate limit, login keeping its own
@@ -21,10 +21,11 @@ pub fn routes(route: &mut Router) {
     // on any of these routes. Inside the guard, the general
     // 60-a-minute per-user rate limit (task 7) wraps everything,
     // and the ability gate sits inside it, so the order is
-    // auth -> rate limit -> ability and a gated 403 still counts;
-    // the gated units/persons endpoints (tasks 8 and 11) will
-    // add `require_api_access` inside the same groups, as the
-    // two testing-only gated probes already do. Errors under
+    // auth -> rate limit -> ability and a gated 403 still counts.
+    // Task 8 adds the read-only units group behind
+    // `require_api_access(UNITS_READ, ["organization"])` and
+    // removes its gated probe; the persons group (task 11) will
+    // join the same way, as its testing-only gated probe does. Errors under
     // `/api/v1` render the ADR-2 envelope via
     // `support::api_error::respond` (registered in `src/app.rs`),
     // including the guard's 401 — every token failure (missing,
@@ -40,7 +41,10 @@ pub fn routes(route: &mut Router) {
                 route.post("/token/refresh", api::refresh);
                 route.get("/me", api::me);
                 route
-                    .get("/_probe/gated/units-read", api::gated_probe)
+                    .get("/units", api::units_index)
+                    .middleware(require_api_access(UNITS_READ, &["organization"]));
+                route
+                    .get("/units/{id}", api::units_show)
                     .middleware(require_api_access(UNITS_READ, &["organization"]));
                 route
                     .get("/_probe/gated/persons-read", api::gated_probe)

@@ -223,7 +223,7 @@ async fn general_rate_limit_is_60_a_minute_per_user(app: Application) -> laravel
     // Ten gated requests the ability gate refuses (403) still
     // count: the order is auth -> rate limit -> ability.
     for _ in 0..10 {
-        let response = app.get("/api/v1/_probe/gated/units-read").token(&first).await;
+        let response = app.get("/api/v1/units").token(&first).await;
         assert_envelope(&response, 403, "AUTH_FORBIDDEN");
     }
 

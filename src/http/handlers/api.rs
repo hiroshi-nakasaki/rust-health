@@ -1,5 +1,5 @@
-//! The `/api/v1` endpoints (API-first phase, tasks 1, 3, 4, 5
-//! and 6 of 12).
+//! The `/api/v1` endpoints (API-first phase, tasks 1, 3, 4, 5,
+//! 6 and 8 of 12).
 //!
 //! `health` is the public liveness route. Task 5 adds the first
 //! real endpoints: `POST /login` (public, issues a token),
@@ -10,20 +10,22 @@
 //! replayed rotated token revokes its family on any route). The
 //! error-envelope and
 //! authenticated probes from tasks 1 and 3 are gone — the real
-//! 401/422/429 paths carry those tests now. The gated probes
-//! (task 4) stay until the real units/persons endpoints land
-//! (tasks 8 and 11); they answer `404` outside the testing
-//! environment, so no probe is reachable in production.
+//! 401/422/429 paths carry those tests now. Task 8 adds the
+//! read-only units group (`GET /units`, `GET /units/{id}`) and
+//! removes its gated probe; the persons gated probe (task 4)
+//! stays until task 11 and answers `404` outside testing, so no
+//! probe is reachable in production.
 //!
 //! Every error here is raised as `ApiError` (or mapped by
 //! `support::api_error::respond`) so it renders the ADR-2
 //! envelope `{message, code, errors?}`.
 
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 
 use laravel::auth::Authenticated;
 use laravel::config::app::Environment;
-use laravel::db::{self, col, values};
+use laravel::db::{self, Order, col, values};
 use laravel::hash::{self, Password};
 use laravel::prelude::*;
 use laravel::rate_limit::{self, Limit};
@@ -34,6 +36,7 @@ use serde_json::json;
 use crate::events::{LoginLockout, UserLoggedIn, UserLoggedOut};
 use crate::http::handlers::auth::NationalCode;
 use crate::models::{Unit, User};
+use crate::support::access;
 use crate::support::api_error::ApiError;
 use crate::support::{api_tokens, national_code};
 
@@ -268,12 +271,342 @@ pub async fn me(Authenticated(user): Authenticated<User>) -> laravel::Result<Jso
     })))
 }
 
-/// `GET /api/v1/_probe/gated/{units,persons}-read` — testing
-/// only, behind the token guard and the ability + permission
-/// gate (`require_api_access`, task 4) with the exact pairings
-/// the real units (task 8) and persons (task 11) endpoints will
-/// use. Answers `404` outside the testing environment; remove it
-/// when those endpoints land.
+/// One unit as the v1 API returns it (task 8) — an explicit DTO,
+/// never the model serialized directly, so no internal column can
+/// leak by accident. Exactly these keys, in list and show alike;
+/// relation names are `null` when the relation is absent and the
+/// timestamps serialize as ISO-8601 UTC.
+#[derive(serde::Serialize)]
+pub struct ApiUnit {
+    pub id: i64,
+    pub name: String,
+    pub description: Option<String>,
+    pub unit_type_id: Option<i64>,
+    pub unit_type_name: Option<String>,
+    pub region_id: Option<i64>,
+    pub region_name: Option<String>,
+    pub parent_id: Option<i64>,
+    pub parent_name: Option<String>,
+    pub lat: Option<f64>,
+    pub lng: Option<f64>,
+    pub is_active: bool,
+    pub can_receive_tickets: bool,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+impl From<Unit> for ApiUnit {
+    fn from(unit: Unit) -> Self {
+        Self {
+            id: unit.id,
+            name: unit.name,
+            description: unit.description,
+            unit_type_id: unit.unit_type_id,
+            unit_type_name: unit.unit_type.as_ref().map(|unit_type| unit_type.name.clone()),
+            region_id: unit.region_id,
+            region_name: unit.region.as_ref().map(|region| region.name.clone()),
+            parent_id: unit.parent_id,
+            parent_name: unit.parent.as_ref().map(|parent| parent.name.clone()),
+            lat: unit.lat,
+            lng: unit.lng,
+            is_active: unit.is_active,
+            can_receive_tickets: unit.can_receive_tickets,
+            created_at: unit.created_at,
+            updated_at: unit.updated_at,
+        }
+    }
+}
+
+/// The validated query of `GET /api/v1/units`. Parsing is strict
+/// by design (unlike the web list's lenient `#[laravel::query]`):
+/// an invalid `page`/`per_page`, filter, sort or direction is a
+/// 422 naming the field, never a silent clamp or fallback.
+struct UnitsQuery {
+    search: Option<String>,
+    unit_type_id: Option<i64>,
+    region_id: Option<i64>,
+    parent_id: Option<i64>,
+    is_active: Option<bool>,
+    sort: String,
+    descending: bool,
+    per_page: u64,
+}
+
+const UNITS_SORTS: [&str; 5] = ["id", "name", "unit_type_name", "region_name", "parent_name"];
+
+fn parse_units_query(request: &Request) -> Result<UnitsQuery, ApiError> {
+    let params = query_params(request);
+    let mut errors: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut invalid = |field: &str| {
+        errors
+            .entry(field.to_string())
+            .or_default()
+            .push("مقدار این فیلد معتبر نیست.".to_string());
+    };
+
+    // page is read by the paginator from the request itself; here
+    // it is only validated, strictly: a positive whole number.
+    if let Some(page) = params.get("page")
+        && page
+            .parse::<u64>()
+            .map_or(true, |page| page == 0 || page > u64::from(u32::MAX))
+    {
+        invalid("page");
+    }
+
+    let per_page = match params.get("per_page") {
+        None => 20,
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(value) if (1..=100).contains(&value) => value,
+            _ => {
+                invalid("per_page");
+                20
+            }
+        },
+    };
+
+    let mut id_filter = |field: &str| match params.get(field) {
+        None => None,
+        Some(raw) => match raw.parse::<i64>() {
+            Ok(value) if value > 0 => Some(value),
+            _ => {
+                invalid(field);
+                None
+            }
+        },
+    };
+    let unit_type_id = id_filter("unit_type_id");
+    let region_id = id_filter("region_id");
+    let parent_id = id_filter("parent_id");
+
+    let is_active = match params.get("is_active").map(String::as_str) {
+        None => None,
+        Some("true") | Some("1") => Some(true),
+        Some("false") | Some("0") => Some(false),
+        Some(_) => {
+            invalid("is_active");
+            None
+        }
+    };
+
+    let sort = match params.get("sort") {
+        None => "id".to_string(),
+        Some(raw) if UNITS_SORTS.contains(&raw.as_str()) => raw.clone(),
+        Some(_) => {
+            invalid("sort");
+            "id".to_string()
+        }
+    };
+    let descending = match params.get("direction").map(String::as_str) {
+        None | Some("asc") => false,
+        Some("desc") => true,
+        Some(_) => {
+            invalid("direction");
+            false
+        }
+    };
+
+    if errors.is_empty() {
+        Ok(UnitsQuery {
+            search: params.get("search").cloned().filter(|term| !term.trim().is_empty()),
+            unit_type_id,
+            region_id,
+            parent_id,
+            is_active,
+            sort,
+            descending,
+            per_page,
+        })
+    } else {
+        Err(ApiError::validation(errors))
+    }
+}
+
+/// The raw query parameters (last value wins), percent-decoded.
+/// Read directly instead of `Query<T>` so invalid values reach
+/// the strict validation above instead of falling back silently.
+fn query_params(request: &Request) -> BTreeMap<String, String> {
+    let mut params = BTreeMap::new();
+    let Some(query) = request.uri().query() else {
+        return params;
+    };
+    for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        params.insert(percent_decode(key), percent_decode(value));
+    }
+    params
+}
+
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'+' => {
+                out.push(b' ');
+                index += 1;
+            }
+            b'%' if index + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).unwrap_or("");
+                match u8::from_str_radix(hex, 16) {
+                    Ok(byte) => {
+                        out.push(byte);
+                        index += 3;
+                    }
+                    Err(_) => {
+                        out.push(bytes[index]);
+                        index += 1;
+                    }
+                }
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The ordering for a units sort key — the same allowlist and
+/// correlated-subquery pattern as the web list
+/// (`handlers::units`), duplicated here because the web handler's
+/// helper is private to that module. User input never reaches
+/// SQL: the key is allowlisted in `parse_units_query` first.
+fn units_sort_order(sort: &str, descending: bool) -> Order {
+    match sort {
+        "name" => {
+            if descending {
+                Unit::name.desc()
+            } else {
+                Unit::name.asc()
+            }
+        }
+        "unit_type_name" => reference_name_order("unit_types", "unit_type_id", descending),
+        "region_name" => reference_name_order("regions", "region_id", descending),
+        "parent_name" => {
+            let name = db::table("units as parent_units")
+                .select([col("parent_units.name")])
+                .filter(col("parent_units.id").eq(col("units.parent_id")));
+            if descending { name.desc() } else { name.asc() }
+        }
+        _ => {
+            if descending {
+                Unit::id.desc()
+            } else {
+                Unit::id.asc()
+            }
+        }
+    }
+}
+
+fn reference_name_order(table: &str, foreign_key: &str, descending: bool) -> Order {
+    let name = db::table(table)
+        .select([col("name")])
+        .filter(col(format!("{table}.id")).eq(col(format!("units.{foreign_key}"))));
+    if descending { name.desc() } else { name.asc() }
+}
+
+/// `GET /api/v1/units` — read-only units list (task 8, the end
+/// of the server-side walking skeleton), behind the token guard,
+/// the general rate limit and the `units:read` + `organization`
+/// gate. Scoped fail-closed to the caller's accessible units
+/// (`access::accessible_unit_ids`, no admin shortcut): an empty
+/// scope is an empty list, and search/filters only ever narrow
+/// that set (always ANDed with it). Pagination is the one v1
+/// shape `{data, meta:{current_page, per_page, total,
+/// last_page}, links:{first, last, prev, next}}` — `per_page`
+/// defaults to 20 and caps at 100, invalid pagination/filter/
+/// sort values are 422, and the default order is `id` ascending.
+pub async fn units_index(
+    Authenticated(user): Authenticated<User>,
+    request: Request,
+) -> laravel::Result<Json<serde_json::Value>> {
+    let query = match parse_units_query(&request) {
+        Ok(query) => query,
+        Err(error) => return Err(error.into_error()),
+    };
+
+    let accessible_ids = access::accessible_unit_ids(&user).await?;
+    let mut units = Unit::query()
+        .with((Unit::unit_type, Unit::region, Unit::parent))
+        .filter(Unit::id.is_in(accessible_ids))
+        .filter(query.unit_type_id.map(|id| Unit::unit_type_id.eq(id)))
+        .filter(query.region_id.map(|id| Unit::region_id.eq(id)))
+        .filter(query.parent_id.map(|id| Unit::parent_id.eq(id)))
+        .filter(query.is_active.map(|active| Unit::is_active.eq(active)));
+
+    if let Some(search) = &query.search {
+        let words: Vec<&str> = search.split_whitespace().collect();
+        if !words.is_empty() {
+            units = units.filter(db::all(words.into_iter().map(|word| Unit::name.contains(word))));
+        }
+    }
+
+    units = units.order_by(units_sort_order(&query.sort, query.descending));
+    if query.sort != "id" {
+        // Deterministic pages: the sort column alone may tie.
+        units = units.order_by(Unit::id.asc());
+    }
+
+    let page = units
+        .paginate(query.per_page)
+        .await?
+        .with_query_string()
+        .map(ApiUnit::from);
+
+    Ok(Json(json!({
+        "data": page.items(),
+        "meta": {
+            "current_page": page.current_page(),
+            "per_page": page.per_page(),
+            "total": page.total(),
+            "last_page": page.last_page(),
+        },
+        "links": {
+            "first": page.url(1),
+            "last": page.url(page.last_page()),
+            "prev": page.previous_page_url(),
+            "next": page.next_page_url(),
+        },
+    })))
+}
+
+/// `GET /api/v1/units/{id}` — one unit in `{data: {...}}`, same
+/// gate and scope as the list. A unit outside the caller's
+/// scope, a missing id and a non-numeric id are all the exact
+/// same `404 RESOURCE_NOT_FOUND` envelope — existence never
+/// leaks, and there is no separate out-of-scope code.
+pub async fn units_show(
+    Params(id): Params<String>,
+    Authenticated(user): Authenticated<User>,
+) -> laravel::Result<Json<serde_json::Value>> {
+    let Ok(id) = id.parse::<i64>() else {
+        return Err(ApiError::not_found().into_error());
+    };
+    if id <= 0 || !access::accessible_unit_ids(&user).await?.contains(&id) {
+        return Err(ApiError::not_found().into_error());
+    }
+
+    let unit = Unit::query()
+        .with((Unit::unit_type, Unit::region, Unit::parent))
+        .find(id)
+        .await?;
+    let Some(unit) = unit else {
+        return Err(ApiError::not_found().into_error());
+    };
+
+    Ok(Json(json!({ "data": ApiUnit::from(unit) })))
+}
+
+/// `GET /api/v1/_probe/gated/persons-read` — testing only,
+/// behind the token guard and the ability + permission gate
+/// (`require_api_access`, task 4) with the exact pairing the
+/// real persons endpoints (task 11) will use. The units probe
+/// was removed in task 8 when the real units endpoints landed.
+/// Answers `404` outside the testing environment; remove it
+/// when the persons endpoints land.
 pub async fn gated_probe() -> laravel::Result<Json<serde_json::Value>> {
     if laravel::config().app.env != Environment::Testing {
         return Err(ApiError::not_found().into_error());

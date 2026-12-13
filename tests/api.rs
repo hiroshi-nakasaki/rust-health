@@ -50,9 +50,14 @@ async fn an_unknown_v1_route_is_a_resource_not_found(app: Application) {
 #[laravel::test]
 async fn the_removed_probes_are_gone(app: Application) {
     // Task 5 removed the error and authenticated probes when
-    // login/me landed; both paths are plain unknown routes now,
-    // in every environment.
-    for path in ["/api/v1/_probe/error/validation", "/api/v1/_probe/authenticated"] {
+    // login/me landed, and task 8 removed the gated units probe
+    // when the real units endpoints landed; all three paths are
+    // plain unknown routes now, in every environment.
+    for path in [
+        "/api/v1/_probe/error/validation",
+        "/api/v1/_probe/authenticated",
+        "/api/v1/_probe/gated/units-read",
+    ] {
         let response = app.get(path).await;
         assert_envelope(&response, 404, "RESOURCE_NOT_FOUND");
     }

@@ -195,15 +195,14 @@ used to fail on `docker-compose.yml` and
 2026 (commit `06007a3f`), and `npm run check` is green now. The
 Docker smoke test still needs a server/CI environment.
 
-## API-first phase (tasks 1–7 of 12 done)
+## API-first phase (tasks 1–8 of 12 done)
 
 The v1 skeleton and the ADR-2 error envelope. All v1 routes live
 under `/api/v1` (`src/routes/api.rs` prefix group): public
 `GET /api/v1/health` and `POST /api/v1/login`, plus the
 self-scoped `POST /api/v1/logout`, `POST /api/v1/token/refresh`
-and `GET /api/v1/me` behind the token guard (tasks 5–6); units
-and persons arrive in tasks 8
-and 11. `GET /api/version` stays outside
+and `GET /api/v1/me` behind the token guard (tasks 5–6), plus
+the read-only units group (task 8); persons arrive in task 11. `GET /api/version` stays outside
 v1, untouched. Every error under `/api/v1` renders exactly
 `{message, code, errors?}` (`errors` only on 422): `code` is the
 closed ADR-2 list in `src/support/api_error.rs`
@@ -453,3 +452,45 @@ Load the relevant skill under `.agents/skills/` when working on these areas:
 - `queues-and-workflows` — Queued jobs, durable workflows, events, listeners, and scheduled tasks.
 - `testing-laravel-rust-apps` — Writing feature tests, database/factory/seeder setup, faking subsystems, and testing jobs and scheduled code directly.
 - `inertia-frontend` — Building Inertia v3 + React + TypeScript pages, forms, shared props, and Vite Plus assets.
+
+Task 8 added the read-only units group (`units_index` /
+`units_show` in `src/http/handlers/api.rs`, routes in
+`src/routes/api.rs`), the end of the server-side walking
+skeleton: `GET /api/v1/units` and `GET /api/v1/units/{id}`
+behind the guard, the general rate limit and
+`require_api_access(UNITS_READ, ["organization"])` — both
+halves required, missing either (including no current token
+under `acting_as`) is 403 `AUTH_FORBIDDEN`, no token is the
+guard's generic 401. Scope is `access::accessible_unit_ids`
+fail-closed with no admin shortcut: the list holds only
+in-scope units, an empty scope is an empty list, and show of
+an out-of-scope unit, a missing id and a non-numeric id are
+the exact same 404 `RESOURCE_NOT_FOUND` (the id is taken as
+`Params<String>` and parsed in the handler). The list query
+is parsed strictly by hand from the raw query string (not
+the web list's lenient `#[laravel::query]`): `search` (every
+word must match `name`), filters `unit_type_id` / `region_id`
+/ `parent_id` (positive ids) / `is_active` (`true`/`false`/
+`1`/`0`), `sort` only from `id, name, unit_type_name,
+region_name, parent_name` with `direction` `asc`/`desc`
+(default `id` ascending, `id` ascending as tiebreak), and
+the one v1 pagination shape `{data, meta:{current_page,
+per_page, total, last_page}, links:{first, last, prev,
+next}}` with `per_page` default 20, cap 100 — any invalid
+`page`/`per_page`/filter/sort/direction is 422
+`VALIDATION_FAILED` with `errors.<field>`, never a silent
+clamp or fallback, and filters are always ANDed with the
+scope so they can never widen it. Responses are the explicit
+`ApiUnit` DTO with exactly `{id, name, description,
+unit_type_id, unit_type_name, region_id, region_name,
+parent_id, parent_name, lat, lng, is_active,
+can_receive_tickets, created_at, updated_at}` (relation
+names nullable, timestamps ISO-8601 UTC); show wraps the
+same DTO in `{data: {...}}`. The task-4 gated units probe is
+deleted and its gate tests moved to the real route
+(`tests/api_ability_gate.rs`, `tests/api_lifecycle.rs`); the
+persons probe remains until task 11. Tests in
+`tests/api_units.rs` (scope + exact DTO + identical 404s,
+empty scope, gate on both routes, pagination shape and
+strict 422s, search/filters/sorts and their 422s, filter +
+scope no-leak), all with real `.token(...)` requests.

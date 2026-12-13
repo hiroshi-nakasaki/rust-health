@@ -10,10 +10,11 @@ use spatie_permission::PermissionRegistrar;
 // issue from in task 5) and the ability + permission gate
 // (`require_api_access`). No production endpoint is gated yet —
 // units is task 8, persons is task 11 — so the gate is
-// feature-tested through the testing-only
-// `GET /api/v1/_probe/gated/{units,persons}-read` routes with
-// real tokens (`.token(...)`), carrying the exact pairings those
-// endpoints will use. An ability alone never grants access
+// feature-tested with real tokens (`.token(...)`): the units
+// pairing on the real `GET /api/v1/units` endpoint since task 8
+// removed its probe, the persons pairing still through the
+// testing-only `GET /api/v1/_probe/gated/persons-read` route
+// until task 11. An ability alone never grants access
 // (attenuation only): both halves are required, every request.
 
 async fn make_user() -> laravel::Result<User> {
@@ -104,33 +105,32 @@ async fn abilities_come_only_from_the_mapped_permissions(_app: Application) -> l
 
 #[laravel::test]
 async fn the_gate_needs_both_the_ability_and_the_permission(app: Application) -> laravel::Result<()> {
-    // Both halves: through.
+    // Both halves: through, to the real units list (empty
+    // scope, so an empty page — the gate is what is pinned).
     let (_user, token) = user_with_token(&["organization"], &[UNITS_READ]).await?;
-    app.get("/api/v1/_probe/gated/units-read")
-        .token(&token)
-        .await
-        .assert_ok()
-        .assert_json(json!({ "ok": true }));
+    let response = app.get("/api/v1/units").token(&token).await;
+    response.assert_ok();
+    assert_eq!(response.json()["data"], json!([]));
 
     // Ability only (attenuation: the token alone grants
     // nothing): 403.
     let (_user, token) = user_with_token(&[], &[UNITS_READ]).await?;
-    assert_forbidden(&app.get("/api/v1/_probe/gated/units-read").token(&token).await);
+    assert_forbidden(&app.get("/api/v1/units").token(&token).await);
 
     // Permission only — token with an unrelated ability, with
     // no abilities, and with a wildcard (not supported in v1):
     // all 403.
     for abilities in [&[PERSONS_READ][..], &[][..], &["*"][..]] {
         let (_user, token) = user_with_token(&["organization"], abilities).await?;
-        assert_forbidden(&app.get("/api/v1/_probe/gated/units-read").token(&token).await);
+        assert_forbidden(&app.get("/api/v1/units").token(&token).await);
     }
 
     // Neither half: 403.
     let (_user, token) = user_with_token(&[], &[]).await?;
-    assert_forbidden(&app.get("/api/v1/_probe/gated/units-read").token(&token).await);
+    assert_forbidden(&app.get("/api/v1/units").token(&token).await);
 
     // No token at all never reaches the gate: the guard's 401.
-    let response = app.get("/api/v1/_probe/gated/units-read").await;
+    let response = app.get("/api/v1/units").await;
     response.assert_status(401);
     assert_eq!(response.json()["code"], "AUTH_UNAUTHENTICATED");
 
@@ -170,7 +170,7 @@ async fn acting_as_without_a_token_fails_closed(app: Application) -> laravel::Re
     let user = make_user().await?;
     grant(&user, &["organization", "kargozini"]).await?;
 
-    assert_forbidden(&app.get("/api/v1/_probe/gated/units-read").acting_as(&user).await);
+    assert_forbidden(&app.get("/api/v1/units").acting_as(&user).await);
     assert_forbidden(&app.get("/api/v1/_probe/gated/persons-read").acting_as(&user).await);
 
     Ok(())
