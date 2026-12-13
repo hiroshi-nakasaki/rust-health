@@ -27,3 +27,6 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+[dev-dependencies]
+serde_yaml_ng = "0.10.0"

@@ -1,0 +1,807 @@
+openapi: 3.1.0
+info:
+  title: rust-health API
+  version: 1.0.0
+  description: |
+    The versioned `/api/v1` contract of rust-health (API-first phase,
+    task 9 of 12). `info.version` tracks the v1 surface: every
+    production `/api/v1` route is in this document, and the contract
+    test (`tests/api_contract.rs`) fails when a route is missing
+    here or documented here without existing. `GET /api/version`
+    sits outside v1 and is deliberately not part of this contract.
+
+    Authentication is an opaque bearer token issued by
+    `POST /api/v1/login` (24-hour expiry, at most 10 live tokens
+    per user). Abilities on a token are only ever an attenuation of
+    the user's current permissions: a gated route requires BOTH
+    the named token ability (`x-required-abilities`) AND any one of
+    the named permissions (`x-required-permissions`), checked fresh
+    per request. `x-access: public` routes need no token;
+    `x-access: self` routes need a valid token but no ability.
+    Authenticated routes share a general limit of 60 requests a
+    minute per user; login keeps its own throttle of 5 failed
+    attempts a minute per IP and per account, and health is exempt.
+
+    Every error under `/api/v1` is the ADR-2 envelope
+    `{message, code, errors?}`: `errors` is present only on 422 and
+    names each invalid field. `code` is the closed, machine-readable
+    list on the `ApiError` schema; clients branch on status + `code`
+    + `errors` keys, never on `message`, which is Persian and may
+    change. An entity outside the caller's scope is the same 404
+    `RESOURCE_NOT_FOUND` as a missing one, so existence never leaks.
+
+    Reserved, not implemented: the `Idempotency-Key` and `If-Match`
+    request headers and the 409 `CONFLICT` / 412
+    `PRECONDITION_FAILED` codes are part of this contract's
+    vocabulary (see `x-reserved-contract`) but no current operation
+    accepts those headers or answers those codes. They arrive with
+    the first write endpoint; until then a client must not send the
+    headers expecting them to take effect.
+
+    This document carries no examples, so no real or personal data
+    can leak through it.
+x-reserved-contract:
+  status: reserved-not-implemented
+  request_headers:
+    - Idempotency-Key
+    - If-Match
+  error_codes:
+    - CONFLICT
+    - PRECONDITION_FAILED
+  note: >-
+    Reserved by ADR for the first write endpoint (idempotent
+    creation and optimistic concurrency). No v1 operation today
+    reads these headers or returns 409/412.
+servers:
+  - url: /
+    description: Same origin as the web application; paths are absolute.
+tags:
+  - name: system
+    description: Public liveness.
+  - name: auth
+    description: Token issuing, rotation and the caller's own profile.
+  - name: units
+    description: Read-only organizational units, scoped to the caller.
+paths:
+  /api/v1/health:
+    get:
+      tags: [system]
+      operationId: getHealth
+      summary: Liveness check
+      description: >-
+        Public and permanent, exempt from every rate limit. It
+        proves the API process answers; it does not check the
+        database or any dependency.
+      x-access: public
+      security: []
+      responses:
+        '200':
+          description: The API is up.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+  /api/v1/login:
+    post:
+      tags: [auth]
+      operationId: login
+      summary: Exchange national code and password for a bearer token
+      description: >-
+        Public. Persian and Arabic digits in `n_code` are normalized
+        and the national-code check digit is validated. A wrong
+        password, an unknown national code and a soft-deleted
+        account are the identical 401 `AUTH_INVALID_CREDENTIALS`,
+        with no hint which. Failed attempts count against a throttle
+        of 5 a minute per IP and per account; a successful login
+        clears the account budget. The token's abilities are exactly
+        the projection of the user's current permissions, read
+        abilities only. The plaintext token is in this response once
+        and is never stored or shown again.
+      x-access: public
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: A fresh bearer token, valid for 24 hours.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TokenResponse'
+        '401':
+          description: >-
+            Credentials did not match (`AUTH_INVALID_CREDENTIALS`).
+            Wrong password, unknown national code and soft-deleted
+            account are indistinguishable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '422':
+          description: >-
+            Validation failed (`VALIDATION_FAILED`); `errors` names
+            each invalid field, for example a malformed national
+            code or a missing password.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '429':
+          description: >-
+            Login throttle exhausted (`RATE_LIMITED`): 5 failed
+            attempts a minute per IP or per account. Wait
+            `Retry-After` seconds.
+          headers:
+            Retry-After:
+              $ref: '#/components/headers/RetryAfter'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+  /api/v1/logout:
+    post:
+      tags: [auth]
+      operationId: logout
+      summary: Revoke the current token
+      description: >-
+        Self-scoped: any valid token, no ability gate. Only the
+        token presented with this request is revoked; the user's
+        other tokens keep working.
+      x-access: self
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: The current token is revoked.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LogoutResponse'
+        '401':
+          description: >-
+            No token, or a token that is invalid, expired or revoked
+            (`AUTH_UNAUTHENTICATED`); the cause is never
+            distinguished.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '429':
+          description: >-
+            General limit exhausted (`RATE_LIMITED`): 60
+            authenticated requests a minute per user. Wait
+            `Retry-After` seconds.
+          headers:
+            Retry-After:
+              $ref: '#/components/headers/RetryAfter'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+  /api/v1/token/refresh:
+    post:
+      tags: [auth]
+      operationId: refreshToken
+      summary: Rotate the current token in its last 60 minutes
+      description: >-
+        Self-scoped: any valid token, no ability gate. Rotation is
+        allowed only in the last 60 minutes of the token's life;
+        earlier is 400 `TOKEN_REFRESH_TOO_EARLY` and the current
+        token stays valid. Success answers exactly like login: a
+        new plaintext shown once, same token name, abilities rebuilt
+        from current permissions, 24-hour expiry, and the old token
+        revoked. Presenting a rotated token again to any v1 route
+        is reuse: every still-active token of its family is revoked
+        and the answer is the generic 401. There is no grace window.
+      x-access: self
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: A rotated bearer token, valid for 24 hours.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TokenResponse'
+        '400':
+          description: >-
+            Too early to refresh (`TOKEN_REFRESH_TOO_EARLY`): the
+            current token has more than 60 minutes left and stays
+            valid.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '401':
+          description: >-
+            No token, or a token that is invalid, expired, revoked
+            or replayed after rotation (`AUTH_UNAUTHENTICATED`);
+            the cause is never distinguished.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '429':
+          description: >-
+            General limit exhausted (`RATE_LIMITED`): 60
+            authenticated requests a minute per user. Wait
+            `Retry-After` seconds.
+          headers:
+            Retry-After:
+              $ref: '#/components/headers/RetryAfter'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+  /api/v1/me:
+    get:
+      tags: [auth]
+      operationId: getMe
+      summary: The caller's own profile, abilities and units
+      description: >-
+        Self-scoped: any valid token, no ability gate. `n_code` is
+        masked (first three and last two digits); the full national
+        code never leaves the server. `abilities` are the current
+        token's own, not rebuilt from permissions. `units` is every
+        membership of the caller, in unit-id order. No role or
+        permission names are returned.
+      x-access: self
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: The caller's profile.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MeResponse'
+        '401':
+          description: >-
+            No token, or a token that is invalid, expired or revoked
+            (`AUTH_UNAUTHENTICATED`); the cause is never
+            distinguished.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '429':
+          description: >-
+            General limit exhausted (`RATE_LIMITED`): 60
+            authenticated requests a minute per user. Wait
+            `Retry-After` seconds.
+          headers:
+            Retry-After:
+              $ref: '#/components/headers/RetryAfter'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+  /api/v1/units:
+    get:
+      tags: [units]
+      operationId: listUnits
+      summary: List the units in the caller's scope
+      description: >-
+        Requires the `units:read` token ability AND the
+        `organization` permission; missing either is 403. The list
+        holds only units in the caller's organizational scope
+        (memberships plus active descendants, no admin shortcut);
+        an empty scope is an empty list. Search and filters only
+        ever narrow that set, never widen it. Invalid pagination,
+        filter, sort or direction values are 422 naming the field,
+        never a silent clamp or fallback. Default order is `id`
+        ascending.
+      x-required-abilities:
+        - units:read
+      x-required-permissions:
+        - organization
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: search
+          in: query
+          required: false
+          description: >-
+            Every whitespace-separated word must match the unit
+            name. A blank value is ignored.
+          schema:
+            type: string
+        - name: unit_type_id
+          in: query
+          required: false
+          description: Only units of this type. Must be a positive id.
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - name: region_id
+          in: query
+          required: false
+          description: Only units in this region. Must be a positive id.
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - name: parent_id
+          in: query
+          required: false
+          description: Only direct children of this unit. Must be a positive id.
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - name: is_active
+          in: query
+          required: false
+          description: Only active or only inactive units.
+          schema:
+            type: string
+            enum: ['true', 'false', '1', '0']
+        - name: sort
+          in: query
+          required: false
+          description: Sort key, from this allowlist only.
+          schema:
+            type: string
+            enum: [id, name, unit_type_name, region_name, parent_name]
+            default: id
+        - name: direction
+          in: query
+          required: false
+          description: Sort direction.
+          schema:
+            type: string
+            enum: [asc, desc]
+            default: asc
+        - name: page
+          in: query
+          required: false
+          description: Page number, a positive whole number.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 4294967295
+            default: 1
+        - name: per_page
+          in: query
+          required: false
+          description: Page size; defaults to 20 and caps at 100.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+      responses:
+        '200':
+          description: One page of units in the caller's scope.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UnitListResponse'
+        '401':
+          description: >-
+            No token, or a token that is invalid, expired or revoked
+            (`AUTH_UNAUTHENTICATED`); the cause is never
+            distinguished.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '403':
+          description: >-
+            Authenticated, but the `units:read` ability or the
+            `organization` permission is missing
+            (`AUTH_FORBIDDEN`). An ability alone never grants access.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '422':
+          description: >-
+            Validation failed (`VALIDATION_FAILED`); `errors` names
+            each invalid query parameter.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '429':
+          description: >-
+            General limit exhausted (`RATE_LIMITED`): 60
+            authenticated requests a minute per user. Wait
+            `Retry-After` seconds.
+          headers:
+            Retry-After:
+              $ref: '#/components/headers/RetryAfter'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+  /api/v1/units/{id}:
+    get:
+      tags: [units]
+      operationId: getUnit
+      summary: One unit in the caller's scope
+      description: >-
+        Requires the `units:read` token ability AND the
+        `organization` permission; missing either is 403. A unit
+        outside the caller's scope, a missing id and a malformed id
+        are all the exact same 404 `RESOURCE_NOT_FOUND`, so the
+        existence of an out-of-scope unit never leaks.
+      x-required-abilities:
+        - units:read
+      x-required-permissions:
+        - organization
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The unit id.
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        '200':
+          description: The unit.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UnitShowResponse'
+        '401':
+          description: >-
+            No token, or a token that is invalid, expired or revoked
+            (`AUTH_UNAUTHENTICATED`); the cause is never
+            distinguished.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '403':
+          description: >-
+            Authenticated, but the `units:read` ability or the
+            `organization` permission is missing
+            (`AUTH_FORBIDDEN`). An ability alone never grants access.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '404':
+          description: >-
+            No such unit in the caller's scope
+            (`RESOURCE_NOT_FOUND`). Out-of-scope, missing and
+            malformed ids are indistinguishable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '429':
+          description: >-
+            General limit exhausted (`RATE_LIMITED`): 60
+            authenticated requests a minute per user. Wait
+            `Retry-After` seconds.
+          headers:
+            Retry-After:
+              $ref: '#/components/headers/RetryAfter'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: opaque
+      description: >-
+        The opaque token issued by `POST /api/v1/login` or
+        `POST /api/v1/token/refresh`, sent as
+        `Authorization: Bearer <token>`. Only its SHA-256 hash is
+        stored server-side.
+  headers:
+    RetryAfter:
+      description: Seconds to wait before retrying.
+      schema:
+        type: integer
+        minimum: 1
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: >-
+        RESERVED, not implemented: no current operation reads this
+        header. It arrives with the first write endpoint, where a
+        replayed key with a different body is 409 `CONFLICT`.
+      schema:
+        type: string
+    IfMatch:
+      name: If-Match
+      in: header
+      required: false
+      description: >-
+        RESERVED, not implemented: no current operation reads this
+        header. It arrives with the first write endpoint, where a
+        stale precondition is 412 `PRECONDITION_FAILED`.
+      schema:
+        type: string
+  schemas:
+    HealthResponse:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [ok]
+    LoginRequest:
+      type: object
+      required: [n_code, password]
+      properties:
+        n_code:
+          type: string
+          minLength: 10
+          maxLength: 10
+          description: >-
+            The 10-digit national code. Persian and Arabic digits
+            are accepted and normalized; the check digit must be
+            valid.
+        password:
+          type: string
+          format: password
+          minLength: 1
+        device_name:
+          type: [string, 'null']
+          maxLength: 100
+          description: >-
+            Optional client-chosen token name (for example the
+            device model), stored on the token row. Absent or blank
+            means the token is named `api`.
+    Ability:
+      type: string
+      description: >-
+        A read ability a v1 token can carry. Abilities are issued
+        only as the projection of the user's permissions
+        (`organization` yields `units:read`; `kargozini` or
+        `manage_personnel` yields `persons:read`) and only ever
+        attenuate access, never grant it alone. No write abilities
+        are issued in v1.
+      enum: [units:read, persons:read]
+    TokenResponse:
+      type: object
+      additionalProperties: false
+      required: [token, token_type, expires_at, expires_in, abilities]
+      properties:
+        token:
+          type: string
+          description: >-
+            The plaintext bearer token, shown this once. Store it
+            securely; it cannot be retrieved again.
+        token_type:
+          type: string
+          enum: [Bearer]
+        expires_at:
+          type: string
+          format: date-time
+          description: When the token expires, ISO-8601 UTC (24 hours after issue).
+        expires_in:
+          type: integer
+          minimum: 0
+          description: Seconds until `expires_at`, at response time.
+        abilities:
+          type: array
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/Ability'
+    LogoutResponse:
+      type: object
+      additionalProperties: false
+      required: [message]
+      properties:
+        message:
+          type: string
+          description: A Persian confirmation message; do not branch on its text.
+    MeUnit:
+      type: object
+      additionalProperties: false
+      required: [id, name, role, is_primary]
+      properties:
+        id:
+          type: integer
+          format: int64
+        name:
+          type: string
+        role:
+          type: string
+          enum: [responsible, staff]
+        is_primary:
+          type: boolean
+    MeResponse:
+      type: object
+      additionalProperties: false
+      required: [id, name, n_code, abilities, units]
+      properties:
+        id:
+          type: integer
+          format: int64
+        name:
+          type: string
+          description: The caller's display name.
+        n_code:
+          type: string
+          pattern: '^([0-9]{3}\*{5}[0-9]{2}|\*{10})$'
+          description: >-
+            The national code masked to its first three and last
+            two digits. The full code is never returned.
+        abilities:
+          type: array
+          uniqueItems: true
+          description: The current token's own abilities.
+          items:
+            $ref: '#/components/schemas/Ability'
+        units:
+          type: array
+          description: Every unit membership of the caller, in unit-id order.
+          items:
+            $ref: '#/components/schemas/MeUnit'
+    Unit:
+      type: object
+      additionalProperties: false
+      description: >-
+        One organizational unit, exactly these 15 keys. Relation
+        names are null when the relation is absent; timestamps are
+        ISO-8601 UTC.
+      required:
+        - id
+        - name
+        - description
+        - unit_type_id
+        - unit_type_name
+        - region_id
+        - region_name
+        - parent_id
+        - parent_name
+        - lat
+        - lng
+        - is_active
+        - can_receive_tickets
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: integer
+          format: int64
+        name:
+          type: string
+        description:
+          type: [string, 'null']
+        unit_type_id:
+          type: [integer, 'null']
+          format: int64
+        unit_type_name:
+          type: [string, 'null']
+        region_id:
+          type: [integer, 'null']
+          format: int64
+        region_name:
+          type: [string, 'null']
+        parent_id:
+          type: [integer, 'null']
+          format: int64
+        parent_name:
+          type: [string, 'null']
+        lat:
+          type: [number, 'null']
+          format: double
+        lng:
+          type: [number, 'null']
+          format: double
+        is_active:
+          type: boolean
+        can_receive_tickets:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    PaginationMeta:
+      type: object
+      additionalProperties: false
+      required: [current_page, per_page, total, last_page]
+      properties:
+        current_page:
+          type: integer
+          minimum: 1
+        per_page:
+          type: integer
+          minimum: 1
+          maximum: 100
+        total:
+          type: integer
+          minimum: 0
+        last_page:
+          type: integer
+          minimum: 1
+    PaginationLinks:
+      type: object
+      additionalProperties: false
+      required: [first, last, prev, next]
+      properties:
+        first:
+          type: string
+          description: URL of the first page, keeping the query string.
+        last:
+          type: string
+          description: URL of the last page, keeping the query string.
+        prev:
+          type: [string, 'null']
+          description: URL of the previous page, or null on the first page.
+        next:
+          type: [string, 'null']
+          description: URL of the next page, or null on the last page.
+    UnitListResponse:
+      type: object
+      additionalProperties: false
+      description: >-
+        The one v1 pagination shape, shared by every list endpoint.
+      required: [data, meta, links]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Unit'
+        meta:
+          $ref: '#/components/schemas/PaginationMeta'
+        links:
+          $ref: '#/components/schemas/PaginationLinks'
+    UnitShowResponse:
+      type: object
+      additionalProperties: false
+      required: [data]
+      properties:
+        data:
+          $ref: '#/components/schemas/Unit'
+    ApiError:
+      type: object
+      additionalProperties: false
+      description: >-
+        The ADR-2 error envelope. `errors` is present only on 422
+        and names each invalid field. `code` is closed: a new code
+        may be added, an existing code's meaning never changes.
+        409 `CONFLICT` and 412 `PRECONDITION_FAILED` are reserved
+        for the first write endpoint and are not returned today;
+        500 `SERVER_ERROR` exposes no internal detail.
+      required: [message, code]
+      properties:
+        message:
+          type: string
+          description: >-
+            A Persian, human-readable message. It may change;
+            never branch on its text.
+        code:
+          type: string
+          enum:
+            - AUTH_INVALID_CREDENTIALS
+            - AUTH_UNAUTHENTICATED
+            - AUTH_FORBIDDEN
+            - RESOURCE_NOT_FOUND
+            - VALIDATION_FAILED
+            - RATE_LIMITED
+            - TOKEN_REFRESH_TOO_EARLY
+            - CONFLICT
+            - PRECONDITION_FAILED
+            - SERVER_ERROR
+        errors:
+          type: object
+          description: Field errors, present only on 422.
+          additionalProperties:
+            type: array
+            items:
+              type: string

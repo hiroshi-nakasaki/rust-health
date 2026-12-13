@@ -195,7 +195,7 @@ used to fail on `docker-compose.yml` and
 2026 (commit `06007a3f`), and `npm run check` is green now. The
 Docker smoke test still needs a server/CI environment.
 
-## API-first phase (tasks 1–8 of 12 done)
+## API-first phase (tasks 1–9 of 12 done)
 
 The v1 skeleton and the ADR-2 error envelope. All v1 routes live
 under `/api/v1` (`src/routes/api.rs` prefix group): public
@@ -494,3 +494,31 @@ persons probe remains until task 11. Tests in
 empty scope, gate on both routes, pagination shape and
 strict 422s, search/filters/sorts and their 422s, filter +
 scope no-leak), all with real `.token(...)` requests.
+
+Task 9 added the OpenAPI contract (`contracts/openapi.yaml`,
+OpenAPI 3.1, `info.version` tracking v1) and its contract test
+(`tests/api_contract.rs`, parsing via the `serde_yaml_ng`
+dev-dependency). The spec documents every production v1 route —
+health and login `x-access: public`, logout/refresh/me
+`x-access: self`, units with `x-required-abilities: [units:read]`
++ `x-required-permissions: [organization]` — with exact schemas
+from the task 5–8 implementation, the ADR-2 envelope as the
+shared `ApiError` schema with the closed 10-code enum,
+`Retry-After` on every 429, http bearer security only on
+authenticated routes, and `Idempotency-Key`/`If-Match` + 409/412
+as a documented reservation (`x-reserved-contract`, plus reserved
+parameter components) that no operation uses yet. No examples
+anywhere, so no real data can leak; `/api/version` is outside the
+contract. The test compares the spec against the framework's own
+route table (`app::create().routes()`, HEAD excluded) — 100%
+path+method coverage both ways, with the testing-only persons
+probe excluded by name (update that exclusion when task 11
+removes the probe) — and pins zero `n_code` path parameters,
+access metadata + security on every operation, the
+abilities↔permissions invariant against `ABILITY_PERMISSIONS`
+(the table `api_token_abilities` reads; the `Ability` enum is
+exactly its abilities), the error enum against both the ADR-2
+list and `ApiErrorCode`, exact response-schema key sets, and
+`Retry-After` on every 429. Deleting a path from the spec turns
+it red (verified by hand in task 9). No endpoint or behavior
+changed; the generated client is task 10, persons task 11.
