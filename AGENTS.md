@@ -195,7 +195,7 @@ used to fail on `docker-compose.yml` and
 2026 (commit `06007a3f`), and `npm run check` is green now. The
 Docker smoke test still needs a server/CI environment.
 
-## API-first phase (tasks 1–6 of 12 done)
+## API-first phase (tasks 1–7 of 12 done)
 
 The v1 skeleton and the ADR-2 error envelope. All v1 routes live
 under `/api/v1` (`src/routes/api.rs` prefix group): public
@@ -397,6 +397,50 @@ rebuild-on-permission-change, identical 401s, reuse via
 refresh and via `/me`, other-family isolation, expired-rotated
 and logout non-reuse, concurrent-refresh race at the service
 level, cap-10 count unchanged).
+
+Task 7 added the lifecycle revocations and the general rate
+limit. `api_tokens::revoke_all_for_access_change(user)` hard-
+deletes every `api_tokens` row of the user (h-dashboard's
+Sanctum `tokens()->delete()`, not a `revoked_at` stamp), returns
+the deleted count, and is idempotent. The web password change
+(`auth::change_password`) calls it immediately after a
+successful `update_password` — that framework operation bundles
+the hash store with the session-fingerprint refresh and exposes
+no transaction hook, so the delete cannot join its transaction;
+it runs next and its error propagates. A failed change (wrong
+current password, validation error) deletes nothing, the web
+session is untouched beyond `update_password`'s own rotation,
+and other users' tokens stay valid. There is no user/role
+management UI yet: the function stands ready and tested for a
+future effective role/permission change or permission
+delete/rename to call, while a neutral edit (role rename,
+unit-only change) must not, as in h-dashboard. The general
+limit is `require_api_rate_limit`
+(`src/http/middleware/api_rate_limit.rs`), mounted inside the
+guard group and outside the ability gate, so the order is auth
+-> rate limit -> ability and a gated 403 still counts, while a
+missing/invalid token never reaches it and stays the generic
+401. It is 60 requests a minute per user (key
+`api-v1:user:{id}`, shared across the user's tokens/devices) on
+every authenticated v1 route, self-scoped and gated probes
+included; login (its own 5-a-minute throttle) and health sit
+outside the guard group and are exempt. It uses
+`rate_limit::attempt` (the framework token bucket: burst to 60,
+then one request a second back) rather than the framework
+`Throttle` middleware, because `Throttle` keys by the
+authenticated user however they authenticated and would count
+the token-less `acting_as` bypass, which must keep failing
+closed 401/403 and never 429 — the middleware passes
+`current() == None` through uncounted. Allowed responses carry
+`X-RateLimit-Limit`/`X-RateLimit-Remaining`; the 61st request
+is `TooManyAttempts`, rendered as the 429 `RATE_LIMITED`
+envelope with `Retry-After` and `X-RateLimit-*` kept. Tests in
+`tests/api_lifecycle.rs` (password change deletes all
+tokens/families with real `.token(...)` requests and a fresh
+login works, failed change keeps tokens, revoke-all
+idempotent, 60 shared across two tokens and counting gated
+403s then 61st 429, second user unaffected, health/login
+exempt, recovery by time travel under a frozen clock).
 
 ## Skills
 

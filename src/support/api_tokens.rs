@@ -1,6 +1,6 @@
 //! Issuing, resolving and rotating API bearer tokens, the request
 //! guard, and the permission -> ability mapping (API-first phase,
-//! tasks 3-6 of 12).
+//! tasks 3-7 of 12).
 //!
 //! Laravel Rust 0.1.4 has no Sanctum — only `RequestGuard` +
 //! `Authenticate::via::<G>()` + `request.bearer_token()` — and its
@@ -250,6 +250,31 @@ pub async fn revoke(token_id: i64) -> laravel::Result<()> {
         .update(values! { revoked_at: laravel::now() })
         .await?;
     Ok(())
+}
+
+/// Delete every API token of `user` (task 7), returning how many
+/// rows were removed. Hard delete, like h-dashboard's Sanctum
+/// `$user->tokens()->delete()` — not a `revoked_at` stamp — so no
+/// token of any family survives, live, revoked or rotated alike.
+/// Idempotent: a second call deletes nothing and returns 0.
+/// Other users' tokens are untouched.
+///
+/// Callers: the web password change (`http::handlers::auth`)
+/// calls this right after a successful change, so every device
+/// must sign in to the API again with the new password. There is
+/// no user/role management UI yet; when one arrives, an
+/// *effective* access change must call this too — a role or
+/// permission grant/revoke that changes what the user may do, or
+/// deleting/renaming a permission — while a neutral edit (a role
+/// rename, a unit-only change) must not, exactly as in
+/// h-dashboard. Abilities are also re-checked against permissions
+/// per request (task 4), so this is the belt to that braces: it
+/// forces fresh tokens carrying the new projection.
+pub async fn revoke_all_for_access_change(user: &User) -> laravel::Result<u64> {
+    db::table("api_tokens")
+        .filter(col("user_id").eq(user.id))
+        .delete()
+        .await
 }
 
 /// The outcome of a refresh attempt (task 6). `TooEarly` is the

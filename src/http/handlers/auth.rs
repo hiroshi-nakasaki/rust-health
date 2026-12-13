@@ -26,7 +26,7 @@ use laravel::validation::{Field, RuleError, ValidRequest, ValidationRule, invali
 use crate::events::{LoginLockout, PasswordChanged, UserLoggedIn, UserLoggedOut};
 use crate::http::handlers::welcome;
 use crate::models::User;
-use crate::support::national_code;
+use crate::support::{api_tokens, national_code};
 
 /// Five failed logins a minute, per IP and per account.
 const LOGIN_LIMIT: Limit = Limit::per_minute(5);
@@ -181,9 +181,12 @@ pub async fn show_change_password() -> Page {
 /// every other session and remember-me cookie — the database and
 /// memory session drivers delete the user's other stored sessions,
 /// and any surviving session fails the password-fingerprint check on
-/// its next request. There is no Sanctum/API token system in this
-/// codebase, so there are no tokens to delete, unlike h-dashboard's
-/// `$user->tokens()->delete()`.
+/// its next request. Every API token of the user is then deleted
+/// (API-first task 7), mirroring h-dashboard's
+/// `$user->tokens()->delete()`, so API devices must sign in again
+/// with the new password; a failed change (wrong current password
+/// or a validation error) deletes nothing, and the web session
+/// itself is untouched beyond `update_password`'s own rotation.
 pub async fn change_password(
     Authenticated(user): Authenticated<User>,
     auth: Auth<User>,
@@ -213,6 +216,17 @@ pub async fn change_password(
     rate_limit::clear(&key).await?;
 
     auth.update_password(&form.password).await?;
+
+    // Delete all of the user's API tokens (task 7), immediately
+    // after the password update and before anything else.
+    // `update_password` is one framework operation bundling the
+    // hash store with the session-fingerprint refresh and the
+    // other-session teardown, and it exposes no transaction hook
+    // to join, so the delete cannot share its transaction;
+    // running it next, and propagating its error, keeps the
+    // window between the two writes as small as the framework
+    // allows.
+    api_tokens::revoke_all_for_access_change(&user).await?;
 
     let changed = PasswordChanged {
         user_id: user.id,

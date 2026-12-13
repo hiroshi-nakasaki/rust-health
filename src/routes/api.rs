@@ -3,23 +3,28 @@ use laravel::prelude::*;
 use serde_json::json;
 
 use crate::http::handlers::api;
-use crate::http::middleware::require_api_access;
+use crate::http::middleware::{require_api_access, require_api_rate_limit};
 use crate::support::api_tokens::{ApiTokenGuard, PERSONS_READ, UNITS_READ};
 
 pub fn routes(route: &mut Router) {
     // Outside v1 and untouched by the ADR-2 envelope (ADR-1).
     route.get("/version", async || Json(json!({ "laravel": laravel::VERSION })));
 
-    // The v1 API (API-first tasks 1, 3, 4, 5 and 6 of 12): every
-    // v1 route lives under this prefix from day one. Public:
-    // health and login (issues a token). Behind the token guard,
-    // the self-scoped logout/me/token-refresh need a valid token
-    // but no ability — and the guard's resolve is also where a
-    // replayed rotated token is caught as reuse and its family
-    // revoked (task 6), on any of these routes;
+    // The v1 API (API-first tasks 1, 3, 4, 5, 6 and 7 of 12):
+    // every v1 route lives under this prefix from day one.
+    // Public: health and login (issues a token) — both exempt
+    // from the general rate limit, login keeping its own
+    // throttle. Behind the token guard, the self-scoped
+    // logout/me/token-refresh need a valid token but no ability
+    // — and the guard's resolve is also where a replayed rotated
+    // token is caught as reuse and its family revoked (task 6),
+    // on any of these routes. Inside the guard, the general
+    // 60-a-minute per-user rate limit (task 7) wraps everything,
+    // and the ability gate sits inside it, so the order is
+    // auth -> rate limit -> ability and a gated 403 still counts;
     // the gated units/persons endpoints (tasks 8 and 11) will
-    // add `require_api_access` inside the same guard group, as
-    // the two testing-only gated probes already do. Errors under
+    // add `require_api_access` inside the same groups, as the
+    // two testing-only gated probes already do. Errors under
     // `/api/v1` render the ADR-2 envelope via
     // `support::api_error::respond` (registered in `src/app.rs`),
     // including the guard's 401 — every token failure (missing,
@@ -30,15 +35,17 @@ pub fn routes(route: &mut Router) {
         route.post("/login", api::login);
 
         route.middleware(Authenticate::via::<ApiTokenGuard>()).group(|route| {
-            route.post("/logout", api::logout);
-            route.post("/token/refresh", api::refresh);
-            route.get("/me", api::me);
-            route
-                .get("/_probe/gated/units-read", api::gated_probe)
-                .middleware(require_api_access(UNITS_READ, &["organization"]));
-            route
-                .get("/_probe/gated/persons-read", api::gated_probe)
-                .middleware(require_api_access(PERSONS_READ, &["kargozini", "manage_personnel"]));
+            route.middleware(require_api_rate_limit).group(|route| {
+                route.post("/logout", api::logout);
+                route.post("/token/refresh", api::refresh);
+                route.get("/me", api::me);
+                route
+                    .get("/_probe/gated/units-read", api::gated_probe)
+                    .middleware(require_api_access(UNITS_READ, &["organization"]));
+                route
+                    .get("/_probe/gated/persons-read", api::gated_probe)
+                    .middleware(require_api_access(PERSONS_READ, &["kargozini", "manage_personnel"]));
+            });
         });
     });
 
