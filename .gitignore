@@ -15,3 +15,6 @@
 # Local environment
 .env
 /.cargo/config.local.toml
+
+# Generated API client (CI artifact, never committed)
+/build/

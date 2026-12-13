@@ -77,3 +77,42 @@ jobs:
 
             - name: Build assets
               run: npm run build
+
+    api-client:
+        name: API client (Dart)
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/checkout@v7
+
+            # OpenAPI Generator is a Java program; the generator
+            # version itself is pinned in scripts/generate-api-client.sh
+            # (7.28.0, checksum-verified), never "latest".
+            - uses: actions/setup-java@v6
+              with:
+                  distribution: temurin
+                  java-version: '21'
+
+            - uses: dart-lang/setup-dart@v1
+              with:
+                  sdk: 3.14.3
+
+            # Validates contracts/openapi.yaml, generates the Dart
+            # client (package rust_health_api) and compile-checks it
+            # (dart analyze + an AOT-compiled smoke program). A spec
+            # change that breaks generation or the generated Dart
+            # fails this job. The client is an artifact only -- the
+            # contract is the source of truth, generated code is
+            # never committed.
+            - name: Generate and compile Dart client
+              run: bash scripts/generate-api-client.sh
+
+            - name: Upload generated Dart client
+              uses: actions/upload-artifact@v7
+              with:
+                  name: rust-health-api-dart-client
+                  path: |
+                      build/api-client-dart
+                      !build/api-client-dart/.dart_tool
+                      !build/api-client-dart/tool/smoke
+                  if-no-files-found: error
+                  retention-days: 14

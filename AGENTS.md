@@ -195,7 +195,7 @@ used to fail on `docker-compose.yml` and
 2026 (commit `06007a3f`), and `npm run check` is green now. The
 Docker smoke test still needs a server/CI environment.
 
-## API-first phase (tasks 1–9 of 12 done)
+## API-first phase (tasks 1–10 of 12 done)
 
 The v1 skeleton and the ADR-2 error envelope. All v1 routes live
 under `/api/v1` (`src/routes/api.rs` prefix group): public
@@ -522,3 +522,23 @@ list and `ApiErrorCode`, exact response-schema key sets, and
 `Retry-After` on every 429. Deleting a path from the spec turns
 it red (verified by hand in task 9). No endpoint or behavior
 changed; the generated client is task 10, persons task 11.
+
+Task 10 added the generated Dart client to CI (the end of the
+walking skeleton): the `API client (Dart)` job in
+`.github/workflows/ci.yml` runs `scripts/generate-api-client.sh` on
+every push/PR — OpenAPI Generator pinned to 7.28.0 (SHA-256-verified
+jar from Maven Central, never latest; Temurin Java 21, Dart SDK
+3.14.3 pinned) validates `contracts/openapi.yaml`, generates the
+plain `dart` client (package `rust_health_api`, package:http, not
+dart-dio) into git-ignored `build/api-client-dart`, and
+compile-checks it (`dart analyze --no-fatal-warnings` — errors fatal,
+the three known upstream `unawaited_return_in_try_block` warnings in
+`lib/api_client.dart` are not — plus an AOT-compiled smoke program
+constructing AuthApi/SystemApi/UnitsApi). The client is uploaded as
+the `rust-health-api-dart-client` CI artifact and never committed;
+the contract stays the source of truth, so a spec change that breaks
+generation or the generated Dart fails CI. Consumers must set
+`ApiClient(basePath: ...)` explicitly: the contract server is `/`
+(same origin), so the generator default is `http://localhost` (see
+`contracts/README.md`). No endpoint and no spec change; read-only
+persons is task 11, hardening/CORS/prune task 12.
