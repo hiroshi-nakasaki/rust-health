@@ -540,5 +540,7 @@ the contract stays the source of truth, so a spec change that breaks
 generation or the generated Dart fails CI. Consumers must set
 `ApiClient(basePath: ...)` explicitly: the contract server is `/`
 (same origin), so the generator default is `http://localhost` (see
-`contracts/README.md`). No endpoint and no spec change; read-only
+`contracts/README.md`). No endpoint and no semantic spec change
+(the spec was reformatted with `vp fmt` — the Frontend job had been
+red since task 9 on its formatting; parsed equality verified); read-only
 persons is task 11, hardening/CORS/prune task 12.
