@@ -4,7 +4,7 @@ info:
     version: 1.0.0
     description: |
         The versioned `/api/v1` contract of rust-health (API-first phase,
-        task 9 of 12). `info.version` tracks the v1 surface: every
+        task 9 of 12, persons added in task 11). `info.version` tracks the v1 surface: every
         production `/api/v1` route is in this document, and the contract
         test (`tests/api_contract.rs`) fails when a route is missing
         here or documented here without existing. `GET /api/version`
@@ -62,6 +62,8 @@ tags:
       description: Token issuing, rotation and the caller's own profile.
     - name: units
       description: Read-only organizational units, scoped to the caller.
+    - name: persons
+      description: Read-only personnel, scoped to the caller.
 paths:
     /api/v1/health:
         get:
@@ -492,6 +494,243 @@ paths:
                         application/json:
                             schema:
                                 $ref: '#/components/schemas/ApiError'
+    /api/v1/persons:
+        get:
+            tags: [persons]
+            operationId: listPersons
+            summary: List the persons in the caller's scope
+            description: >-
+                Requires the `persons:read` token ability AND either the
+                `kargozini` or the `manage_personnel` permission; missing
+                either half is 403. The list holds only persons whose unit
+                is in the caller's organizational scope (memberships plus
+                active descendants, no admin shortcut); a person with no
+                unit is not listed and an empty scope is an empty list.
+                Search and filters only ever narrow that set, never widen
+                it: a `u_id` filter outside the scope is an empty result,
+                not an error. `n_code` is masked and is not a sort key.
+                Invalid pagination, filter, sort or direction values are
+                422 naming the field, never a silent clamp or fallback.
+                Default order is `id` ascending.
+            x-required-abilities:
+                - persons:read
+            x-required-permissions:
+                - kargozini
+                - manage_personnel
+            security:
+                - bearerAuth: []
+            parameters:
+                - name: search
+                  in: query
+                  required: false
+                  description: >-
+                      Every whitespace-separated word must match `n_code`,
+                      `f_name` or `l_name`. Persian and Arabic digits are
+                      normalized. A blank value is ignored.
+                  schema:
+                      type: string
+                - name: t_id
+                  in: query
+                  required: false
+                  description: Only persons with this education level. Must be a positive id.
+                  schema:
+                      type: integer
+                      format: int64
+                      minimum: 1
+                - name: e_id
+                  in: query
+                  required: false
+                  description: Only persons with this employment type. Must be a positive id.
+                  schema:
+                      type: integer
+                      format: int64
+                      minimum: 1
+                - name: s_id
+                  in: query
+                  required: false
+                  description: Only persons with this position. Must be a positive id.
+                  schema:
+                      type: integer
+                      format: int64
+                      minimum: 1
+                - name: r_id
+                  in: query
+                  required: false
+                  description: Only persons with this organizational row. Must be a positive id.
+                  schema:
+                      type: integer
+                      format: int64
+                      minimum: 1
+                - name: u_id
+                  in: query
+                  required: false
+                  description: Only persons in this unit. Must be a positive id.
+                  schema:
+                      type: integer
+                      format: int64
+                      minimum: 1
+                - name: status
+                  in: query
+                  required: false
+                  description: Only persons with this status.
+                  schema:
+                      type: string
+                      enum: [active, inactive, retired]
+                - name: sort
+                  in: query
+                  required: false
+                  description: Sort key, from this allowlist only.
+                  schema:
+                      type: string
+                      enum: [id, f_name, l_name, tahsil_name, estekhdam_name, semat_name, radif_name, unit_name]
+                      default: id
+                - name: direction
+                  in: query
+                  required: false
+                  description: Sort direction.
+                  schema:
+                      type: string
+                      enum: [asc, desc]
+                      default: asc
+                - name: page
+                  in: query
+                  required: false
+                  description: Page number, a positive whole number.
+                  schema:
+                      type: integer
+                      minimum: 1
+                      maximum: 4294967295
+                      default: 1
+                - name: per_page
+                  in: query
+                  required: false
+                  description: Page size; defaults to 20 and caps at 100.
+                  schema:
+                      type: integer
+                      minimum: 1
+                      maximum: 100
+                      default: 20
+            responses:
+                '200':
+                    description: One page of persons in the caller's scope.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/PersonListResponse'
+                '401':
+                    description: >-
+                        No token, or a token that is invalid, expired or revoked
+                        (`AUTH_UNAUTHENTICATED`); the cause is never
+                        distinguished.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '403':
+                    description: >-
+                        Authenticated, but the `persons:read` ability or both
+                        of the `kargozini` / `manage_personnel` permissions
+                        are missing (`AUTH_FORBIDDEN`). An ability alone never
+                        grants access.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '422':
+                    description: >-
+                        Validation failed (`VALIDATION_FAILED`); `errors` names
+                        each invalid query parameter.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '429':
+                    description: >-
+                        General limit exhausted (`RATE_LIMITED`): 60
+                        authenticated requests a minute per user. Wait
+                        `Retry-After` seconds.
+                    headers:
+                        Retry-After:
+                            $ref: '#/components/headers/RetryAfter'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+    /api/v1/persons/{id}:
+        get:
+            tags: [persons]
+            operationId: getPerson
+            summary: One person in the caller's scope
+            description: >-
+                Requires the `persons:read` token ability AND either the
+                `kargozini` or the `manage_personnel` permission; missing
+                either half is 403. A person outside the caller's scope
+                (including one with no unit), a missing id and a malformed
+                id are all the exact same 404 `RESOURCE_NOT_FOUND`, so the
+                existence of an out-of-scope person never leaks.
+            x-required-abilities:
+                - persons:read
+            x-required-permissions:
+                - kargozini
+                - manage_personnel
+            security:
+                - bearerAuth: []
+            parameters:
+                - name: id
+                  in: path
+                  required: true
+                  description: The person id.
+                  schema:
+                      type: integer
+                      format: int64
+                      minimum: 1
+            responses:
+                '200':
+                    description: The person.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/PersonShowResponse'
+                '401':
+                    description: >-
+                        No token, or a token that is invalid, expired or revoked
+                        (`AUTH_UNAUTHENTICATED`); the cause is never
+                        distinguished.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '403':
+                    description: >-
+                        Authenticated, but the `persons:read` ability or both
+                        of the `kargozini` / `manage_personnel` permissions
+                        are missing (`AUTH_FORBIDDEN`). An ability alone never
+                        grants access.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '404':
+                    description: >-
+                        No such person in the caller's scope
+                        (`RESOURCE_NOT_FOUND`). Out-of-scope, missing and
+                        malformed ids are indistinguishable.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '429':
+                    description: >-
+                        General limit exhausted (`RATE_LIMITED`): 60
+                        authenticated requests a minute per user. Wait
+                        `Retry-After` seconds.
+                    headers:
+                        Retry-After:
+                            $ref: '#/components/headers/RetryAfter'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
 components:
     securitySchemes:
         bearerAuth:
@@ -768,6 +1007,112 @@ components:
             properties:
                 data:
                     $ref: '#/components/schemas/Unit'
+        Person:
+            type: object
+            additionalProperties: false
+            description: >-
+                One person, exactly these 19 keys. `n_code` is masked;
+                `phone` and `birth_date` are not returned in v1. Relation
+                names are null when the relation is absent, `hire_date` is
+                a plain date, and timestamps are ISO-8601 UTC.
+            required:
+                - id
+                - n_code
+                - f_name
+                - l_name
+                - hire_date
+                - status
+                - t_id
+                - tahsil_name
+                - e_id
+                - estekhdam_name
+                - s_id
+                - semat_name
+                - r_id
+                - radif_name
+                - u_id
+                - unit_name
+                - has_user_account
+                - created_at
+                - updated_at
+            properties:
+                id:
+                    type: integer
+                    format: int64
+                n_code:
+                    type: string
+                    pattern: '^([0-9]{3}\*{5}[0-9]{2}|\*{10})$'
+                    description: >-
+                        The national code masked to its first three and last
+                        two digits. The full code is never returned.
+                f_name:
+                    type: string
+                l_name:
+                    type: string
+                hire_date:
+                    type: [string, 'null']
+                    format: date
+                status:
+                    type: string
+                    enum: [active, inactive, retired]
+                t_id:
+                    type: [integer, 'null']
+                    format: int64
+                tahsil_name:
+                    type: [string, 'null']
+                e_id:
+                    type: [integer, 'null']
+                    format: int64
+                estekhdam_name:
+                    type: [string, 'null']
+                s_id:
+                    type: [integer, 'null']
+                    format: int64
+                semat_name:
+                    type: [string, 'null']
+                r_id:
+                    type: [integer, 'null']
+                    format: int64
+                radif_name:
+                    type: [string, 'null']
+                u_id:
+                    type: [integer, 'null']
+                    format: int64
+                unit_name:
+                    type: [string, 'null']
+                has_user_account:
+                    type: boolean
+                    description: >-
+                        True only when an active login account exists for
+                        this person; a soft-deleted account does not count.
+                created_at:
+                    type: string
+                    format: date-time
+                updated_at:
+                    type: string
+                    format: date-time
+        PersonListResponse:
+            type: object
+            additionalProperties: false
+            description: >-
+                The one v1 pagination shape, shared by every list endpoint.
+            required: [data, meta, links]
+            properties:
+                data:
+                    type: array
+                    items:
+                        $ref: '#/components/schemas/Person'
+                meta:
+                    $ref: '#/components/schemas/PaginationMeta'
+                links:
+                    $ref: '#/components/schemas/PaginationLinks'
+        PersonShowResponse:
+            type: object
+            additionalProperties: false
+            required: [data]
+            properties:
+                data:
+                    $ref: '#/components/schemas/Person'
         ApiError:
             type: object
             additionalProperties: false

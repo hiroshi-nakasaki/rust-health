@@ -83,6 +83,7 @@ void main() {
   final auth = AuthApi(client);
   final system = SystemApi(client);
   final units = UnitsApi(client);
+  final persons = PersonsApi(client);
   final login = LoginRequest(nCode: '0000000000', password: 'smoke');
   print('rust_health_api smoke: ${auth.runtimeType} '
       '${system.runtimeType} ${units.runtimeType} '

@@ -10,7 +10,7 @@ pub fn routes(route: &mut Router) {
     // Outside v1 and untouched by the ADR-2 envelope (ADR-1).
     route.get("/version", async || Json(json!({ "laravel": laravel::VERSION })));
 
-    // The v1 API (API-first tasks 1, 3, 4, 5, 6, 7 and 8 of 12):
+    // The v1 API (API-first tasks 1, 3, 4, 5, 6, 7, 8 and 11 of 12):
     // every v1 route lives under this prefix from day one.
     // Public: health and login (issues a token) — both exempt
     // from the general rate limit, login keeping its own
@@ -24,8 +24,10 @@ pub fn routes(route: &mut Router) {
     // auth -> rate limit -> ability and a gated 403 still counts.
     // Task 8 adds the read-only units group behind
     // `require_api_access(UNITS_READ, ["organization"])` and
-    // removes its gated probe; the persons group (task 11) will
-    // join the same way, as its testing-only gated probe does. Errors under
+    // task 11 the read-only persons group behind
+    // `require_api_access(PERSONS_READ, ["kargozini",
+    // "manage_personnel"])`, each removing its gated probe.
+    // Errors under
     // `/api/v1` render the ADR-2 envelope via
     // `support::api_error::respond` (registered in `src/app.rs`),
     // including the guard's 401 — every token failure (missing,
@@ -47,7 +49,10 @@ pub fn routes(route: &mut Router) {
                     .get("/units/{id}", api::units_show)
                     .middleware(require_api_access(UNITS_READ, &["organization"]));
                 route
-                    .get("/_probe/gated/persons-read", api::gated_probe)
+                    .get("/persons", api::persons_index)
+                    .middleware(require_api_access(PERSONS_READ, &["kargozini", "manage_personnel"]));
+                route
+                    .get("/persons/{id}", api::persons_show)
                     .middleware(require_api_access(PERSONS_READ, &["kargozini", "manage_personnel"]));
             });
         });

@@ -195,14 +195,15 @@ used to fail on `docker-compose.yml` and
 2026 (commit `06007a3f`), and `npm run check` is green now. The
 Docker smoke test still needs a server/CI environment.
 
-## API-first phase (tasks 1–10 of 12 done)
+## API-first phase (tasks 1–11 of 12 done)
 
 The v1 skeleton and the ADR-2 error envelope. All v1 routes live
 under `/api/v1` (`src/routes/api.rs` prefix group): public
 `GET /api/v1/health` and `POST /api/v1/login`, plus the
 self-scoped `POST /api/v1/logout`, `POST /api/v1/token/refresh`
 and `GET /api/v1/me` behind the token guard (tasks 5–6), plus
-the read-only units group (task 8); persons arrive in task 11. `GET /api/version` stays outside
+the read-only units group (task 8) and the read-only persons
+group (task 11). `GET /api/version` stays outside
 v1, untouched. Every error under `/api/v1` renders exactly
 `{message, code, errors?}` (`errors` only on 422): `code` is the
 closed ADR-2 list in `src/support/api_error.rs`
@@ -544,3 +545,58 @@ generation or the generated Dart fails CI. Consumers must set
 (the spec was reformatted with `vp fmt` — the Frontend job had been
 red since task 9 on its formatting; parsed equality verified); read-only
 persons is task 11, hardening/CORS/prune task 12.
+
+Task 11 added the read-only persons group (`persons_index` /
+`persons_show` in `src/http/handlers/api.rs`, routes in
+`src/routes/api.rs`): `GET /api/v1/persons` and
+`GET /api/v1/persons/{id}` behind the guard, the general rate
+limit and `require_api_access(PERSONS_READ, ["kargozini",
+"manage_personnel"])` — both halves required, any-of on the
+permissions, missing either (including no current token under
+`acting_as`) is 403 `AUTH_FORBIDDEN`, no token is the guard's
+generic 401. Scope is `access::accessible_unit_ids` applied to
+`persons.u_id`, fail-closed with no admin shortcut: a null
+`u_id` is never listed, an empty scope is an empty list, and
+show of an out-of-scope, unit-less, missing or non-numeric id
+are the exact same 404 `RESOURCE_NOT_FOUND` (the id is taken as
+`Params<String>` and parsed in the handler). The list query is
+parsed strictly by hand like units: `search` over
+`n_code`/`f_name`/`l_name` with Persian/Arabic digits
+normalized (unlike the web list, the unit name is not searched),
+filters `t_id`/`e_id`/`s_id`/`r_id`/`u_id` (positive ids) and
+`status` (`active`/`inactive`/`retired`), `sort` only from
+`id, f_name, l_name, tahsil_name, estekhdam_name, semat_name,
+radif_name, unit_name` — `n_code` is deliberately not sortable
+(the returned value is masked; sorting by the full code would
+leak its order) — with `direction` `asc`/`desc` (default `id`
+ascending, `id` ascending as tiebreak), and the one v1
+pagination shape with `per_page` default 20, cap 100 — any
+invalid `page`/`per_page`/filter/sort/direction is 422
+`VALIDATION_FAILED` with `errors.<field>`, and filters are
+always ANDed with the scope (a `u_id` filter outside the scope
+is an empty result, never an error or a leak). Responses are
+the explicit `ApiPerson` DTO with exactly `{id, n_code,
+f_name, l_name, hire_date, status, t_id, tahsil_name, e_id,
+estekhdam_name, s_id, semat_name, r_id, radif_name, u_id,
+unit_name, has_user_account, created_at, updated_at}`:
+`n_code` masked like `/me` (never the full code), relation
+names nullable, `hire_date` a plain date, timestamps ISO-8601
+UTC, `has_user_account` only for an active account (explicit
+`deleted_at IS NULL`), and `phone`/`birth_date` deliberately
+absent in v1 (PII minimisation; a Flutter need would take a
+separate decision); show wraps the same DTO in `{data: {...}}`.
+Both operations are in `contracts/openapi.yaml` with
+`x-required-abilities: [persons:read]` +
+`x-required-permissions: [kargozini, manage_personnel]`, the
+`Person`/`PersonListResponse`/`PersonShowResponse` schemas and
+`Retry-After` on 429; the contract test counts 100% coverage
+with no exclusions left, and the Dart smoke in
+`scripts/generate-api-client.sh` constructs `PersonsApi` too.
+The task-4 gated persons probe is deleted and its gate tests
+moved to the real route (`tests/api_ability_gate.rs`); no probe
+remains. Tests in `tests/api_persons.rs` (scope + exact DTO +
+masked `n_code` + identical 404s, empty scope, gate any-of on
+both routes, pagination shape and strict 422s,
+search/filters/sorts and their 422s, filter + scope no-leak),
+all with real `.token(...)` requests; 232 tests green.
+Hardening/CORS/prune is task 12.

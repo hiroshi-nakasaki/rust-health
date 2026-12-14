@@ -1,5 +1,5 @@
 //! The `/api/v1` endpoints (API-first phase, tasks 1, 3, 4, 5,
-//! 6 and 8 of 12).
+//! 6, 8 and 11 of 12).
 //!
 //! `health` is the public liveness route. Task 5 adds the first
 //! real endpoints: `POST /login` (public, issues a token),
@@ -12,9 +12,9 @@
 //! authenticated probes from tasks 1 and 3 are gone — the real
 //! 401/422/429 paths carry those tests now. Task 8 adds the
 //! read-only units group (`GET /units`, `GET /units/{id}`) and
-//! removes its gated probe; the persons gated probe (task 4)
-//! stays until task 11 and answers `404` outside testing, so no
-//! probe is reachable in production.
+//! removes its gated probe. Task 11 adds the read-only persons
+//! group (`GET /persons`, `GET /persons/{id}`) the same way and
+//! removes the last gated probe, so no probe remains.
 //!
 //! Every error here is raised as `ApiError` (or mapped by
 //! `support::api_error::respond`) so it renders the ADR-2
@@ -24,7 +24,6 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 
 use laravel::auth::Authenticated;
-use laravel::config::app::Environment;
 use laravel::db::{self, Order, col, values};
 use laravel::hash::{self, Password};
 use laravel::prelude::*;
@@ -35,7 +34,7 @@ use serde_json::json;
 
 use crate::events::{LoginLockout, UserLoggedIn, UserLoggedOut};
 use crate::http::handlers::auth::NationalCode;
-use crate::models::{Unit, User};
+use crate::models::{Person, Unit, User};
 use crate::support::access;
 use crate::support::api_error::ApiError;
 use crate::support::{api_tokens, national_code};
@@ -483,8 +482,8 @@ fn units_sort_order(sort: &str, descending: bool) -> Order {
                 Unit::name.asc()
             }
         }
-        "unit_type_name" => reference_name_order("unit_types", "unit_type_id", descending),
-        "region_name" => reference_name_order("regions", "region_id", descending),
+        "unit_type_name" => reference_name_order("units", "unit_types", "unit_type_id", descending),
+        "region_name" => reference_name_order("units", "regions", "region_id", descending),
         "parent_name" => {
             let name = db::table("units as parent_units")
                 .select([col("parent_units.name")])
@@ -501,10 +500,10 @@ fn units_sort_order(sort: &str, descending: bool) -> Order {
     }
 }
 
-fn reference_name_order(table: &str, foreign_key: &str, descending: bool) -> Order {
+fn reference_name_order(owner: &str, table: &str, foreign_key: &str, descending: bool) -> Order {
     let name = db::table(table)
         .select([col("name")])
-        .filter(col(format!("{table}.id")).eq(col(format!("units.{foreign_key}"))));
+        .filter(col(format!("{table}.id")).eq(col(format!("{owner}.{foreign_key}"))));
     if descending { name.desc() } else { name.asc() }
 }
 
@@ -600,19 +599,340 @@ pub async fn units_show(
     Ok(Json(json!({ "data": ApiUnit::from(unit) })))
 }
 
-/// `GET /api/v1/_probe/gated/persons-read` — testing only,
-/// behind the token guard and the ability + permission gate
-/// (`require_api_access`, task 4) with the exact pairing the
-/// real persons endpoints (task 11) will use. The units probe
-/// was removed in task 8 when the real units endpoints landed.
-/// Answers `404` outside the testing environment; remove it
-/// when the persons endpoints land.
-pub async fn gated_probe() -> laravel::Result<Json<serde_json::Value>> {
-    if laravel::config().app.env != Environment::Testing {
+/// One person as the v1 API returns it (task 11) — an explicit
+/// DTO, never the model serialized directly. Exactly these keys,
+/// in list and show alike: `n_code` masked (first three + last
+/// two, like `/me`, never the full code), relation names `null`
+/// when absent, `hire_date` a plain date, timestamps ISO-8601
+/// UTC. `phone` and `birth_date` deliberately do not return in
+/// v1 (PII minimisation, recorded default in the task 11 plan);
+/// `has_user_account` is true only for an active account
+/// (`deleted_at IS NULL`, checked explicitly — no automatic
+/// soft-delete filtering in laravel-rust 0.1.4).
+#[derive(serde::Serialize)]
+pub struct ApiPerson {
+    pub id: i64,
+    pub n_code: String,
+    pub f_name: String,
+    pub l_name: String,
+    pub hire_date: Option<String>,
+    pub status: String,
+    pub t_id: Option<i64>,
+    pub tahsil_name: Option<String>,
+    pub e_id: Option<i64>,
+    pub estekhdam_name: Option<String>,
+    pub s_id: Option<i64>,
+    pub semat_name: Option<String>,
+    pub r_id: Option<i64>,
+    pub radif_name: Option<String>,
+    pub u_id: Option<i64>,
+    pub unit_name: Option<String>,
+    pub has_user_account: bool,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+impl From<Person> for ApiPerson {
+    fn from(person: Person) -> Self {
+        Self {
+            id: person.id,
+            n_code: national_code::mask_national_code(&person.n_code),
+            f_name: person.f_name,
+            l_name: person.l_name,
+            hire_date: person.hire_date.map(|date| date.to_string()),
+            status: person.status,
+            t_id: person.t_id,
+            tahsil_name: person.tahsil.as_ref().map(|tahsil| tahsil.name.clone()),
+            e_id: person.e_id,
+            estekhdam_name: person.estekhdam.as_ref().map(|estekhdam| estekhdam.name.clone()),
+            s_id: person.s_id,
+            semat_name: person.semat.as_ref().map(|semat| semat.name.clone()),
+            r_id: person.r_id,
+            radif_name: person.radif.as_ref().map(|radif| radif.name.clone()),
+            u_id: person.u_id,
+            unit_name: person.unit.as_ref().map(|unit| unit.name.clone()),
+            has_user_account: person.user.as_ref().is_some_and(|user| user.deleted_at.is_none()),
+            created_at: person.created_at,
+            updated_at: person.updated_at,
+        }
+    }
+}
+
+/// The validated query of `GET /api/v1/persons` — strict like
+/// the units list: an invalid `page`/`per_page`, filter, sort
+/// or direction is a 422 naming the field, never a silent clamp
+/// or fallback. `n_code` is deliberately not a sort key: the
+/// returned value is masked, so sorting by it would be
+/// meaningless and sorting by the full code would leak its
+/// order (recorded default in the task 11 plan).
+struct PersonsQuery {
+    search: Option<String>,
+    t_id: Option<i64>,
+    e_id: Option<i64>,
+    s_id: Option<i64>,
+    r_id: Option<i64>,
+    u_id: Option<i64>,
+    status: Option<String>,
+    sort: String,
+    descending: bool,
+    per_page: u64,
+}
+
+const PERSONS_SORTS: [&str; 8] = [
+    "id",
+    "f_name",
+    "l_name",
+    "tahsil_name",
+    "estekhdam_name",
+    "semat_name",
+    "radif_name",
+    "unit_name",
+];
+
+fn parse_persons_query(request: &Request) -> Result<PersonsQuery, ApiError> {
+    let params = query_params(request);
+    let mut errors: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut invalid = |field: &str| {
+        errors
+            .entry(field.to_string())
+            .or_default()
+            .push("مقدار این فیلد معتبر نیست.".to_string());
+    };
+
+    if let Some(page) = params.get("page")
+        && page
+            .parse::<u64>()
+            .map_or(true, |page| page == 0 || page > u64::from(u32::MAX))
+    {
+        invalid("page");
+    }
+
+    let per_page = match params.get("per_page") {
+        None => 20,
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(value) if (1..=100).contains(&value) => value,
+            _ => {
+                invalid("per_page");
+                20
+            }
+        },
+    };
+
+    let mut id_filter = |field: &str| match params.get(field) {
+        None => None,
+        Some(raw) => match raw.parse::<i64>() {
+            Ok(value) if value > 0 => Some(value),
+            _ => {
+                invalid(field);
+                None
+            }
+        },
+    };
+    let t_id = id_filter("t_id");
+    let e_id = id_filter("e_id");
+    let s_id = id_filter("s_id");
+    let r_id = id_filter("r_id");
+    let u_id = id_filter("u_id");
+
+    let status = match params.get("status").map(String::as_str) {
+        None => None,
+        Some(value @ ("active" | "inactive" | "retired")) => Some(value.to_string()),
+        Some(_) => {
+            invalid("status");
+            None
+        }
+    };
+
+    let sort = match params.get("sort") {
+        None => "id".to_string(),
+        Some(raw) if PERSONS_SORTS.contains(&raw.as_str()) => raw.clone(),
+        Some(_) => {
+            invalid("sort");
+            "id".to_string()
+        }
+    };
+    let descending = match params.get("direction").map(String::as_str) {
+        None | Some("asc") => false,
+        Some("desc") => true,
+        Some(_) => {
+            invalid("direction");
+            false
+        }
+    };
+
+    if errors.is_empty() {
+        Ok(PersonsQuery {
+            search: params.get("search").cloned().filter(|term| !term.trim().is_empty()),
+            t_id,
+            e_id,
+            s_id,
+            r_id,
+            u_id,
+            status,
+            sort,
+            descending,
+            per_page,
+        })
+    } else {
+        Err(ApiError::validation(errors))
+    }
+}
+
+/// The ordering for a persons sort key — the web list's
+/// allowlist minus `n_code` (see `PersonsQuery`), with the same
+/// correlated-subquery pattern. User input never reaches SQL:
+/// the key is allowlisted in `parse_persons_query` first.
+fn persons_sort_order(sort: &str, descending: bool) -> Order {
+    match sort {
+        "f_name" => {
+            if descending {
+                Person::f_name.desc()
+            } else {
+                Person::f_name.asc()
+            }
+        }
+        "l_name" => {
+            if descending {
+                Person::l_name.desc()
+            } else {
+                Person::l_name.asc()
+            }
+        }
+        "tahsil_name" => reference_name_order("persons", "tahsils", "t_id", descending),
+        "estekhdam_name" => reference_name_order("persons", "estekhdams", "e_id", descending),
+        "semat_name" => reference_name_order("persons", "semats", "s_id", descending),
+        "radif_name" => reference_name_order("persons", "radifs", "r_id", descending),
+        "unit_name" => reference_name_order("persons", "units", "u_id", descending),
+        _ => {
+            if descending {
+                Person::id.desc()
+            } else {
+                Person::id.asc()
+            }
+        }
+    }
+}
+
+/// `GET /api/v1/persons` — read-only persons list (task 11),
+/// behind the token guard, the general rate limit and the
+/// `persons:read` + `kargozini`/`manage_personnel` gate (both
+/// halves required; the ability only attenuates). Scoped
+/// fail-closed to persons whose `u_id` is in the caller's
+/// accessible units (`access::accessible_unit_ids`, no admin
+/// shortcut): a person with no unit is not listed, an empty
+/// scope is an empty list, and search/filters only ever narrow
+/// that set (always ANDed with it — a `u_id` filter outside the
+/// scope is an empty result, not an error and not a leak).
+/// Search matches `n_code`/`f_name`/`l_name` like the web list,
+/// Persian/Arabic digits normalized. Pagination is the one v1
+/// shape; invalid pagination/filter/sort values are 422, and
+/// the default order is `id` ascending.
+pub async fn persons_index(
+    Authenticated(user): Authenticated<User>,
+    request: Request,
+) -> laravel::Result<Json<serde_json::Value>> {
+    let query = match parse_persons_query(&request) {
+        Ok(query) => query,
+        Err(error) => return Err(error.into_error()),
+    };
+
+    let accessible_ids = access::accessible_unit_ids(&user).await?;
+    let mut persons = Person::query()
+        .with((
+            Person::tahsil,
+            Person::estekhdam,
+            Person::semat,
+            Person::radif,
+            Person::unit,
+            Person::user,
+        ))
+        .filter(Person::u_id.is_in(accessible_ids))
+        .filter(query.t_id.map(|id| Person::t_id.eq(id)))
+        .filter(query.e_id.map(|id| Person::e_id.eq(id)))
+        .filter(query.s_id.map(|id| Person::s_id.eq(id)))
+        .filter(query.r_id.map(|id| Person::r_id.eq(id)))
+        .filter(query.u_id.map(|id| Person::u_id.eq(id)))
+        .filter(query.status.clone().map(|status| Person::status.eq(status)));
+
+    if let Some(search) = &query.search {
+        let normalized = national_code::normalize_national_code(search);
+        let words: Vec<&str> = normalized.split_whitespace().collect();
+        if !words.is_empty() {
+            persons = persons.filter(db::all(words.into_iter().map(|word| {
+                db::any([
+                    Person::n_code.contains(word),
+                    Person::f_name.contains(word),
+                    Person::l_name.contains(word),
+                ])
+            })));
+        }
+    }
+
+    persons = persons.order_by(persons_sort_order(&query.sort, query.descending));
+    if query.sort != "id" {
+        // Deterministic pages: the sort column alone may tie.
+        persons = persons.order_by(Person::id.asc());
+    }
+
+    let page = persons
+        .paginate(query.per_page)
+        .await?
+        .with_query_string()
+        .map(ApiPerson::from);
+
+    Ok(Json(json!({
+        "data": page.items(),
+        "meta": {
+            "current_page": page.current_page(),
+            "per_page": page.per_page(),
+            "total": page.total(),
+            "last_page": page.last_page(),
+        },
+        "links": {
+            "first": page.url(1),
+            "last": page.url(page.last_page()),
+            "prev": page.previous_page_url(),
+            "next": page.next_page_url(),
+        },
+    })))
+}
+
+/// `GET /api/v1/persons/{id}` — one person in `{data: {...}}`,
+/// same gate and scope as the list. A person outside the
+/// caller's scope (including one with no unit), a missing id
+/// and a non-numeric id are all the exact same
+/// `404 RESOURCE_NOT_FOUND` envelope — existence never leaks,
+/// and there is no separate out-of-scope code.
+pub async fn persons_show(
+    Params(id): Params<String>,
+    Authenticated(user): Authenticated<User>,
+) -> laravel::Result<Json<serde_json::Value>> {
+    let Ok(id) = id.parse::<i64>() else {
+        return Err(ApiError::not_found().into_error());
+    };
+    if id <= 0 {
         return Err(ApiError::not_found().into_error());
     }
 
-    Ok(Json(json!({ "ok": true })))
+    let accessible_ids = access::accessible_unit_ids(&user).await?;
+    let person = Person::query()
+        .with((
+            Person::tahsil,
+            Person::estekhdam,
+            Person::semat,
+            Person::radif,
+            Person::unit,
+            Person::user,
+        ))
+        .filter(Person::id.eq(id))
+        .filter(Person::u_id.is_in(accessible_ids))
+        .first()
+        .await?;
+    let Some(person) = person else {
+        return Err(ApiError::not_found().into_error());
+    };
+
+    Ok(Json(json!({ "data": ApiPerson::from(person) })))
 }
 
 /// Refuse the attempt with a 429 when an API login budget is

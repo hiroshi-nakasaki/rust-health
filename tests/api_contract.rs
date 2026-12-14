@@ -17,12 +17,10 @@ use serde_yaml_ng::Value;
 // application, the mapping from `ABILITY_PERMISSIONS` (the table
 // `api_token_abilities` reads), and the codes from `ApiErrorCode`.
 
-/// The one v1 route that is not production API: the testing-only
-/// persons gate probe (task 4), which answers 404 outside testing
-/// and is removed when the persons endpoints land (task 11). It is
-/// excluded from the contract by name, so any other undocumented
-/// route still fails the coverage test.
-const TESTING_ONLY_ROUTES: [(&str, &str); 1] = [("get", "/api/v1/_probe/gated/persons-read")];
+/// No v1 route is excluded from the contract: task 11 removed
+/// the last testing-only probe when the persons endpoints
+/// landed, so every routed v1 operation must be documented.
+const TESTING_ONLY_ROUTES: [(&str, &str); 0] = [];
 
 fn spec() -> Value {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("contracts/openapi.yaml");
@@ -126,7 +124,7 @@ fn the_spec_covers_exactly_the_production_v1_routes() {
         .collect();
     assert_eq!(
         excluded, expected_excluded,
-        "only the named testing-only probe is excluded from the contract"
+        "no testing-only route remains to exclude from the contract"
     );
     assert_eq!(
         documented, routed,
@@ -326,7 +324,7 @@ fn the_error_code_enum_is_the_closed_adr2_list() {
 #[test]
 fn response_schemas_pin_the_exact_shapes() {
     let spec = spec();
-    let cases: [(&str, &[&str]); 4] = [
+    let cases: [(&str, &[&str]); 6] = [
         (
             "TokenResponse",
             &["token", "token_type", "expires_at", "expires_in", "abilities"],
@@ -353,6 +351,31 @@ fn response_schemas_pin_the_exact_shapes() {
             ],
         ),
         ("UnitListResponse", &["data", "meta", "links"]),
+        (
+            "Person",
+            &[
+                "id",
+                "n_code",
+                "f_name",
+                "l_name",
+                "hire_date",
+                "status",
+                "t_id",
+                "tahsil_name",
+                "e_id",
+                "estekhdam_name",
+                "s_id",
+                "semat_name",
+                "r_id",
+                "radif_name",
+                "u_id",
+                "unit_name",
+                "has_user_account",
+                "created_at",
+                "updated_at",
+            ],
+        ),
+        ("PersonListResponse", &["data", "meta", "links"]),
     ];
     for (name, fields) in cases {
         let documented: BTreeSet<String> = string_list(required(schema(&spec, name), "required"))
