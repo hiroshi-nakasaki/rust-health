@@ -257,6 +257,34 @@ async fn guests_cannot_log_out(app: Application) {
 }
 
 #[laravel::test]
+async fn web_logout_sends_clear_site_data_cache_only(app: Application) -> laravel::Result<()> {
+    seed_user().await?;
+
+    // Ordinary responses carry no Clear-Site-Data: the login page
+    // and an authenticated page must not wipe the browser cache.
+    app.get("/login")
+        .await
+        .assert_ok()
+        .assert_header_missing("clear-site-data");
+    let login = login_as(&app, "0012345679", "password").await;
+    login.assert_redirect_to("/").assert_header_missing("clear-site-data");
+    app.get("/")
+        .with_cookies_from(&login)
+        .await
+        .assert_ok()
+        .assert_header_missing("clear-site-data");
+
+    // The web logout response mirrors h-dashboard (#2074): exactly
+    // `"cache"`, not `"cookies"`/`"storage"`, redirect unchanged.
+    let logout = app.post("/logout").with_cookies_from(&login).await;
+    logout
+        .assert_redirect_to("/")
+        .assert_header("clear-site-data", "\"cache\"");
+
+    Ok(())
+}
+
+#[laravel::test]
 async fn signed_in_users_see_the_change_password_page(app: Application) -> laravel::Result<()> {
     let user = seed_user().await?;
 

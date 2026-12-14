@@ -324,6 +324,9 @@ async fn logout_revokes_only_the_current_token(app: Application) -> laravel::Res
 
     let response = app.post("/api/v1/logout").token(&first).await;
     response.assert_status(200);
+    // Clear-Site-Data is web-logout only; the native API client has
+    // no browser site data to clear.
+    response.assert_header_missing("clear-site-data");
     assert_eq!(response.json(), json!({ "message": "با موفقیت خارج شدید." }));
 
     // The revoked token is dead; the other session is untouched.

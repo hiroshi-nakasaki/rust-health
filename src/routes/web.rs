@@ -3,6 +3,7 @@ use laravel::prelude::*;
 use spatie_permission::{MiddlewareKind, PermissionMiddleware, PermissionRegistrar};
 
 use crate::http::handlers::{admin, auth, personnel, units, welcome};
+use crate::http::middleware::clear_site_data_on_logout;
 use crate::models::User;
 
 pub fn routes(route: &mut Router) {
@@ -22,7 +23,11 @@ pub fn routes(route: &mut Router) {
     // dashboard lands.
     route.middleware(Authenticate).group(|route| {
         route.get("/", welcome::show);
-        route.post("/logout", auth::logout);
+        // Web logout also sends `Clear-Site-Data: "cache"`, like
+        // h-dashboard (#2074); the API logout does not.
+        route
+            .post("/logout", auth::logout)
+            .middleware(clear_site_data_on_logout);
         route.get("/change-password", auth::show_change_password);
         route.post("/change-password", auth::change_password);
 

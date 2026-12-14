@@ -631,5 +631,24 @@ masked `n_code` (never a path param), read-only abilities in v1,
 no `phone`/`birth_date` in persons, Idempotency-Key/If-Match
 reserved until the first write endpoint, token lifecycle
 24h/refresh-last-60min/cap-10/daily-prune-24h-grace, CORS via
-`CORS_ALLOWED_ORIGINS` with empty default. Clear-Site-Data is
-backlog section 5, after this phase.
+`CORS_ALLOWED_ORIGINS` with empty default.
+
+## Clear-Site-Data on web logout (backlog section 5, done)
+
+The web `POST /logout` response sends `Clear-Site-Data: "cache"`,
+exactly like h-dashboard (#2074, pinned by its
+`LogoutTest::test_logout_clears_the_browser_cache`) — `"cache"` only,
+not `"cookies"`/`"storage"`: `auth.logout()` already invalidates the
+session/remember cookies and no DOM storage holds session data.
+Implemented as the `clear_site_data_on_logout` middleware
+(`src/http/middleware/clear_site_data.rs`, `Response::with_header`)
+mounted only on that route in `src/routes/web.rs`; ordinary
+responses and `POST /api/v1/logout` carry no such header (the native
+client has no browser site data to clear), and the redirect/session
+behavior is unchanged. Directives are quoted strings per spec;
+browsers honour the header only in secure contexts (HTTPS). Tests:
+`web_logout_sends_clear_site_data_cache_only` in `tests/auth.rs`
+(header present with exact value on web logout, absent on login page
+/ authenticated page) and the missing-header assertion in
+`tests/api_auth.rs` logout test; 240 tests green. The Docker smoke
+test remains blocked (needs Hiroshi's server).
