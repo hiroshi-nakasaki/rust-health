@@ -277,6 +277,31 @@ pub async fn revoke_all_for_access_change(user: &User) -> laravel::Result<u64> {
         .await
 }
 
+/// Grace period after expiry before a token row is pruned
+/// (task 12): h-dashboard's `sanctum:prune-expired --hours=24`.
+/// With the 24-hour lifetime a row is hard-deleted about 48
+/// hours after issue.
+pub const PRUNE_GRACE_HOURS: i64 = 24;
+
+/// Hard-delete token rows that expired more than
+/// [`PRUNE_GRACE_HOURS`] ago, returning how many were removed
+/// (task 12, run daily by the scheduler through the
+/// `api-tokens:prune-expired` command). Rows that have not
+/// expired yet — live, revoked or rotated alike — are never
+/// touched, so reuse detection keeps working for the token's
+/// whole life plus the grace period. Idempotent: a second run
+/// deletes nothing and returns 0. Only the count is logged,
+/// never a token, its hash or a national code.
+pub async fn prune_expired() -> laravel::Result<u64> {
+    let cutoff: Timestamp = (laravel::now() - PRUNE_GRACE_HOURS.hours()).into();
+    let pruned: u64 = db::table("api_tokens")
+        .filter(col("expires_at").lt(cutoff))
+        .delete()
+        .await?;
+    tracing::info!(event = "api.tokens.pruned", pruned, "Expired API tokens pruned");
+    Ok(pruned)
+}
+
 /// The outcome of a refresh attempt (task 6). `TooEarly` is the
 /// only distinguishable refusal (400 `TOKEN_REFRESH_TOO_EARLY`);
 /// every other failure — expired, already rotated by a concurrent

@@ -41,6 +41,7 @@
 - [x] فاز API-first، تسک ۹ از ۱۲ — قرارداد OpenAPI در `contracts/openapi.yaml` (OpenAPI 3.1، `info.version` هم‌گام با v1): همه مسیرهای تولیدی v1 ‏(`GET /health` و `POST /login` عمومی، `POST /logout` و `POST /token/refresh` و `GET /me` با `x-access: self`، `GET /units` و `GET /units/{id}` با `x-required-abilities: [units:read]` و `x-required-permissions: [organization]`) با schemaهای دقیق از روی پیاده‌سازی تسک‌های ۵ تا ۸، پاکت خطای ADR-2 به‌صورت schema مشترک با enum بسته ۱۰ کد، `Retry-After` روی هر 429، security از نوع http bearer فقط روی مسیرهای احرازشده، و رزرو مستند ولی پیاده‌نشده `Idempotency-Key`/`If-Match` و کدهای 409/412 تا اولین endpoint نوشتنی. هیچ exampleای در spec نیست تا داده واقعی/PII نشت نکند؛ `/api/version` بیرون از v1 و بیرون از قرارداد است. تست قرارداد در `tests/api_contract.rs` spec را parse می‌کند و با جدول route واقعی فریم‌ورک مقایسه می‌کند (پوشش ۱۰۰٪ مسیرها+متدها؛ تنها استثنای نام‌برده probe آزمایشی persons است که بیرون از testing ‏404 است و در تسک ۱۱ حذف می‌شود)، صفر پارامتر `n_code` در مسیرها، صفر عملیات بدون متادیتای دسترسی، invariant ‏abilities↔permissions از روی جدول `ABILITY_PERMISSIONS` و یکی بودن enum کدها با فهرست بسته ADR-2 را pin می‌کند؛ حذف یک مسیر از spec تست را قرمز می‌کند (عملاً امتحان شد). هیچ endpoint جدیدی ساخته نشد و رفتار endpointها عوض نشد؛ کلاینت تولیدشده تسک ۱۰ و persons تسک ۱۱ است. parse با dev-dependency ‏`serde_yaml_ng` انجام می‌شود
 - [x] فاز API-first، تسک ۱۰ از ۱۲ — کلاینت تولیدشده در CI (پایان walking skeleton): جاب `API client (Dart)` در `.github/workflows/ci.yml` روی هر push/PR از روی `contracts/openapi.yaml` با OpenAPI Generator نسخه پین‌شده 7.28.0 (jar از Maven Central با چک‌سام SHA-256، هرگز latest؛ Java 21 Temurin و Dart SDK ‏3.14.3 پین‌شده) کلاینت Dart (پکیج `rust_health_api`، جنراتور ساده `dart` بر پایه package:http) تولید می‌کند، spec را validate می‌کند و کلاینت را کامپایل-چک می‌کند (`dart analyze` با خطای fatal و سه هشدار upstream شناخته‌شده در `lib/api_client.dart` غیرfatal، به‌علاوه برنامه smoke کامپایل‌شده AOT که همه کلاس‌های API را می‌سازد)؛ شکستن spec یا کلاینت تولیدشده CI را قرمز می‌کند. کلاینت فقط artifact ‏CI است (`rust-health-api-dart-client`) و در ریپو commit نمی‌شود — منبع حقیقت همان قرارداد است و `build/` در gitignore است؛ تولید محلی با `bash scripts/generate-api-client.sh` (راهنما در `contracts/README.md`، از جمله تنظیم صریح `basePath` چون سرور قرارداد `/` است و پیش‌فرض جنراتور `http://localhost` می‌شود). هیچ endpoint جدیدی ساخته نشد و spec از نظر معنایی تغییر نکرد (فقط با فرمت‌تر ریپو `vp fmt` بازفرمت شد تا جاب Frontend که از تسک ۹ روی فرمت `contracts/openapi.yaml` قرمز بود سبز شود؛ برابری معنایی با parse هر دو نسخه تأیید شد)؛ persons خواندنی تسک ۱۱ است
 - [x] فاز API-first، تسک ۱۱ از ۱۲ — persons خواندنی: ‏`GET /api/v1/persons` و ‏`GET /api/v1/persons/{id}` پشت guard توکن، rate limit عمومی و گیت ‏`persons:read` + ‏`kargozini`/`manage_personnel` (any-of؛ هر دو نیمه لازم و ability فقط محدودکننده است، نبود توکن جاری در ‏`acting_as` ‏403 ‏`AUTH_FORBIDDEN`)، با scope سازمانی fail-closed روی ‏`persons.u_id` (عضویت‌ها + فرزندان فعال، بدون میان‌بر ادمین؛ ‏`u_id` تهی دیده نمی‌شود و scope خالی لیست خالی است؛ show خارج از scope/بدون واحد/ناموجود/غیرعددی هر چهار دقیقاً همان 404 ‏`RESOURCE_NOT_FOUND`). لیست همان شکل pagination واحد v1 را دارد (‏`per_page` پیش‌فرض ۲۰، سقف ۱۰۰، مقدار نامعتبر 422 بدون clamp خاموش، ترتیب پیش‌فرض ‏`id` صعودی)؛ جستجو روی ‏`n_code`/`f_name`/`l_name` با نرمال‌سازی ارقام فارسی، فیلترهای ‏`t_id`/`e_id`/`s_id`/`r_id`/`u_id`/`status` همیشه با scope ‏AND می‌شوند (فیلتر ‏`u_id` خارج از scope نتیجه خالی می‌دهد، نه خطا و نه نشت) و مرتب‌سازی فقط از allowlist لیست وب بدون ‏`n_code` (مقدار ماسک‌شده مرتب‌سازی معنادار ندارد و مرتب‌سازی روی کد کامل نشت ترتیب می‌دهد)؛ sort/direction/filter نامعتبر 422 است. پاسخ DTO صریح با دقیقاً ۱۹ کلید است: ‏`n_code` ماسک‌شده (۳ اول + ۲ آخر، هرگز کامل)، نام‌های رابطه nullable، ‏`hire_date` تاریخ ساده، ‏`has_user_account` فقط برای حساب فعال (‏`deleted_at IS NULL` صریح) و بدون ‏`phone`/`birth_date` در v1 (کمینه‌سازی PII)؛ show در ‏`{data: {...}}`. هر دو عملیات به ‏`contracts/openapi.yaml` اضافه شدند (‏`x-required-abilities: [persons:read]` و ‏`x-required-permissions: [kargozini, manage_personnel]`، خطاهای قابل وقوع و ‏`Retry-After` روی 429) و تست قرارداد همچنان پوشش ۱۰۰٪ مسیرها را می‌شمارد؛ probe آزمایشی persons تسک ۴ حذف و با تست endpoint واقعی جایگزین شد (دیگر هیچ probeای نیست) و smoke کلاینت Dart در CI حالا ‏`PersonsApi` را هم می‌سازد. تست‌ها در ‏`tests/api_persons.rs` (همه با توکن واقعی ‏`.token(...)`)؛ مجموع ۲۳۲ تست سبز، ‏clippy و ‏fmt تمیز. سخت‌سازی/CORS/prune تسک ۱۲ است
+- [x] فاز API-first، تسک ۱۲ از ۱۲ — سخت‌سازی و بستن فاز: CORS از `Any` به فهرست صریح محیط تبدیل شد (`CORS_ALLOWED_ORIGINS` با مقادیر جداشده با کاما در `src/config/cors.rs`؛ خالی/تنظیم‌نشده یعنی هیچ origin مرورگری مجاز نیست — fail-closed، چون کلاینت Flutter نیتیو CORS نمی‌خواهد و پنل وب هم‌origin است؛ `credentials=false` ماند و methods/headers به نیاز واقعی v1 محدود شدند: `GET`/`POST`/`OPTIONS` و `Authorization`/`Content-Type`/`Accept`؛ مسیر `api/*` حفظ شد و متغیر در `.env.example` مستند شد). prune روزانه توکن‌ها: `api_tokens::prune_expired` ردیف‌هایی را که بیش از ۲۴ ساعت از انقضایشان گذشته hard-delete می‌کند (معادل `sanctum:prune-expired` با grace ‏۲۴ ساعت؛ عملاً حذف حدود ۴۸ ساعت بعد از صدور)، ردیف‌های منقضی‌نشده — حتی revoked/rotated — دست نمی‌خورند تا تشخیص reuse تا پایان عمر+grace ممکن بماند، idempotent است و فقط شمارش حذف‌شده‌ها لاگ می‌شود؛ command ‏`api-tokens:prune-expired` روزانه (`0 0 * * *`) در scheduler ثبت شد. معیار خروج عددی بخش ۷ طرح تک‌تک با شاهد راستی‌آزمایی شد (بخش «API» پایین). تست‌ها در `tests/api_hardening.rs`؛ فاز ۴ کامل شد (۱۲/۱۲)
 
 ### نقش‌ها و مجوزها
 
@@ -92,6 +93,52 @@
 نکته‌ی soft-delete: در Laravel Rust 0.1.4 فیلتر خودکار soft-delete
 وجود ندارد؛ بررسی `deleted_at IS NULL` برای حساب کاربری به‌صورت صریح
 انجام می‌شود.
+
+### API
+
+فاز API-first (فاز ۴) کامل است: **۱۲ از ۱۲ تسک**. قرارداد منبع حقیقت
+`contracts/openapi.yaml` است (OpenAPI 3.1) و کلاینت Dart از روی آن در
+CI تولید و کامپایل می‌شود (`bash scripts/generate-api-client.sh` برای
+تولید محلی؛ کلاینت فقط artifact است و commit نمی‌شود).
+
+قراردادهای ثابت v1:
+
+- **پاکت خطا:** همه خطاهای v1 دقیقاً `{message, code, errors?}` هستند
+  (`errors` فقط در 422) با فهرست بسته codeها: `AUTH_INVALID_CREDENTIALS`،
+  `AUTH_UNAUTHENTICATED`، `AUTH_FORBIDDEN`، `RESOURCE_NOT_FOUND`،
+  `VALIDATION_FAILED`، `RATE_LIMITED` (با `Retry-After`)،
+  `TOKEN_REFRESH_TOO_EARLY`، `CONFLICT`، `PRECONDITION_FAILED`،
+  `SERVER_ERROR` (بدون جزئیات داخلی).
+- **صفحه‌بندی یک‌شکل:** `{data, meta:{current_page, per_page, total,
+  last_page}, links:{first, last, prev, next}}`؛ `per_page` پیش‌فرض ۲۰،
+  سقف ۱۰۰، مقدار نامعتبر 422 بدون clamp خاموش.
+- **ماسک کد ملی:** `n_code` هرگز کامل برنمی‌گردد (۳ اول + ۲ آخر) و
+  هرگز پارامتر مسیر نیست؛ در persons هم `phone`/`birth_date` عمداً در
+  v1 نیست (کمینه‌سازی PII).
+- **فقط ability خواندنی:** در v1 فقط `units:read` و `persons:read`
+  صادر می‌شود؛ ability فقط محدودکننده است و permission اسپاتی هم
+  لازم است (هر دو نیمه). scope سازمانی fail-closed است و خارج از
+  scope همان 404 یکسان `RESOURCE_NOT_FOUND` برمی‌گردد.
+- **Idempotency-Key / If-Match:** فقط رزرو قراردادی در spec تا اولین
+  endpoint نوشتنی؛ هنوز هیچ عملیاتی آن‌ها را نمی‌پذیرد.
+- **چرخه عمر توکن:** عمر ۲۴ ساعت، refresh فقط در ۶۰ دقیقه آخر (چرخش
+  با تشخیص reuse)، سقف ۱۰ توکن زنده برای هر کاربر، prune روزانه با
+  grace ‏۲۴ ساعت بعد از انقضا.
+- **CORS:** `CORS_ALLOWED_ORIGINS` (جدا با کاما)؛ پیش‌فرض خالی یعنی
+  هیچ origin مرورگری مجاز نیست.
+
+معیار خروج فاز (بخش ۷ طرح) — همه برقرار و با تست pin شده‌اند:
+
+- [x] ۱۰۰٪ مسیرهای v1 در `contracts/openapi.yaml` با schema پاسخ و
+  خطاهای قابل وقوع مستندند (تست قرارداد، بدون استثنا)
+- [x] صفر پارامتر `n_code` در مسیرها
+- [x] صفر عملیات بدون متادیتای دسترسی (`x-access` یا
+  `x-required-abilities` + `x-required-permissions`)
+- [x] تست منفی scope برای هر دو گروه units و persons موجود و سبز
+- [x] invariant ‏abilities↔permissions برای ۱۰۰٪ مسیرها
+- [x] کلاینت Dart تولیدشده از spec فعلی (شامل persons) در CI کامپایل
+  می‌شود و spec هیچ exampleای با داده واقعی ندارد
+- [x] همه تست‌ها سبز و clippy/fmt تمیز
 
 ### پیش‌نیازها
 
@@ -344,6 +391,7 @@ permissions" below).
 - [x] API-first phase, task 9 of 12 — the OpenAPI contract in `contracts/openapi.yaml` (OpenAPI 3.1, `info.version` tracking v1): every production v1 route (`GET /health` and `POST /login` public, `POST /logout`, `POST /token/refresh` and `GET /me` with `x-access: self`, `GET /units` and `GET /units/{id}` with `x-required-abilities: [units:read]` and `x-required-permissions: [organization]`) with exact schemas taken from the task 5–8 implementation, the ADR-2 error envelope as a shared schema with the closed 10-code enum, `Retry-After` on every 429, http bearer security only on authenticated routes, and the documented-but-unimplemented `Idempotency-Key`/`If-Match` and 409/412 reservation until the first write endpoint. The spec carries no examples, so no real or personal data can leak through it; `/api/version` stays outside v1 and outside the contract. The contract test in `tests/api_contract.rs` parses the spec and compares it with the framework's own route table (100% path+method coverage; the one named exclusion is the testing-only persons probe, 404 outside testing and removed in task 11), pins zero `n_code` path parameters, zero operations without access metadata, the abilities↔permissions invariant from the `ABILITY_PERMISSIONS` table, and the error enum against the closed ADR-2 list; deleting a path from the spec turns it red (verified by hand). No new endpoint, no behavior change; the generated client is task 10 and persons task 11. Parsing uses the `serde_yaml_ng` dev-dependency
 - [x] API-first phase, task 10 of 12 — generated client in CI (the end of the walking skeleton): the `API client (Dart)` job in `.github/workflows/ci.yml` generates a Dart client (package `rust_health_api`, the plain `dart` generator on package:http) from `contracts/openapi.yaml` on every push/PR with OpenAPI Generator pinned to 7.28.0 (SHA-256-verified jar from Maven Central, never latest; Temurin Java 21 and Dart SDK 3.14.3 pinned), validates the spec and compile-checks the client (`dart analyze` with fatal errors and the three known upstream warnings in `lib/api_client.dart` non-fatal, plus an AOT-compiled smoke program constructing every API class); a spec change that breaks generation or the generated Dart fails CI. The client is a CI artifact only (`rust-health-api-dart-client`) and is never committed — the contract is the source of truth and `build/` is git-ignored; regenerate locally with `bash scripts/generate-api-client.sh` (see `contracts/README.md`, including setting `basePath` explicitly because the contract server is `/` and the generator default is `http://localhost`). No new endpoint and no semantic spec change (the spec was only reformatted with the repo formatter `vp fmt` so the Frontend job, red since task 9 on `contracts/openapi.yaml` formatting, goes green; semantic equality verified by parsing both versions); read-only persons is task 11
 - [x] API-first phase, task 11 of 12 — read-only persons: `GET /api/v1/persons` and `GET /api/v1/persons/{id}` behind the token guard, the general rate limit and the `persons:read` + `kargozini`/`manage_personnel` gate (any-of; both halves required, the ability only attenuates, and no current token under `acting_as` is 403 `AUTH_FORBIDDEN`), scoped fail-closed on `persons.u_id` (memberships plus active descendants, no admin shortcut; a null `u_id` is never listed and an empty scope is an empty list; show of an out-of-scope, unit-less, missing or non-numeric id are all the exact same 404 `RESOURCE_NOT_FOUND`). The list uses the one v1 pagination shape (`per_page` default 20, cap 100, invalid values 422 with no silent clamp, default order `id` ascending); search matches `n_code`/`f_name`/`l_name` with Persian digits normalized, the `t_id`/`e_id`/`s_id`/`r_id`/`u_id`/`status` filters are always ANDed with the scope (a `u_id` filter outside the scope is an empty result, not an error and not a leak), and sorting is the web list's allowlist minus `n_code` (the masked value cannot sort meaningfully and sorting by the full code would leak its order); invalid sort/direction/filter values are 422. Responses are an explicit DTO with exactly 19 keys: `n_code` masked (first three + last two, never the full code), nullable relation names, `hire_date` a plain date, `has_user_account` only for an active account (explicit `deleted_at IS NULL`), and no `phone`/`birth_date` in v1 (PII minimisation); show wraps the DTO in `{data: {...}}`. Both operations are in `contracts/openapi.yaml` (`x-required-abilities: [persons:read]`, `x-required-permissions: [kargozini, manage_personnel]`, the reachable errors and `Retry-After` on 429) and the contract test still counts 100% route coverage; the task-4 persons probe is deleted and replaced by real-endpoint tests (no probe remains) and the Dart client smoke in CI now constructs `PersonsApi` too. Tests in `tests/api_persons.rs` (all with real `.token(...)` requests); 232 tests green, clippy and fmt clean. Hardening/CORS/prune is task 12
+- [x] API-first phase, task 12 of 12 — hardening and phase close: CORS went from `Any` to an explicit per-environment list (`CORS_ALLOWED_ORIGINS`, comma-separated, in `src/config/cors.rs`; empty/unset allows no browser origin — fail-closed, because the native Flutter client needs no CORS and the web panel is same-origin; `credentials=false` stays and methods/headers are limited to what v1 uses: `GET`/`POST`/`OPTIONS` and `Authorization`/`Content-Type`/`Accept`; the `api/*` path is kept and the variable is documented in `.env.example`). Daily token prune: `api_tokens::prune_expired` hard-deletes rows expired more than 24 hours ago (the `sanctum:prune-expired` 24-hour grace; in practice deletion about 48 hours after issue), never touches unexpired rows — revoked/rotated included — so reuse detection works for the whole life plus grace, is idempotent, and logs only the deleted count; the `api-tokens:prune-expired` command is scheduled daily (`0 0 * * *`). The numeric exit criteria of plan section 7 were verified one by one with evidence (the API section below). Tests in `tests/api_hardening.rs`; phase 4 is complete (12/12)
 
 ### Roles and permissions
 
@@ -563,6 +611,58 @@ explicitly.
   organizational scope, persons with NULL `u_id` are excluded from
   the personnel list, and `unit_populations` / `boundaries` / `geom`
   stay deferred to the GIS phase.
+
+### API
+
+The API-first phase (phase 4) is complete: **12 of 12 tasks**. The
+contract of record is `contracts/openapi.yaml` (OpenAPI 3.1) and the
+Dart client is generated from it and compile-checked in CI
+(`bash scripts/generate-api-client.sh` locally; the client is an
+artifact only, never committed).
+
+Fixed v1 contracts:
+
+- **Error envelope:** every v1 error is exactly
+  `{message, code, errors?}` (`errors` only on 422) with the closed
+  code list: `AUTH_INVALID_CREDENTIALS`, `AUTH_UNAUTHENTICATED`,
+  `AUTH_FORBIDDEN`, `RESOURCE_NOT_FOUND`, `VALIDATION_FAILED`,
+  `RATE_LIMITED` (with `Retry-After`), `TOKEN_REFRESH_TOO_EARLY`,
+  `CONFLICT`, `PRECONDITION_FAILED`, `SERVER_ERROR` (no internals).
+- **One pagination shape:** `{data, meta:{current_page, per_page,
+  total, last_page}, links:{first, last, prev, next}}`; `per_page`
+  default 20, cap 100, invalid values 422 with no silent clamp.
+- **Masked national code:** `n_code` is never returned in full
+  (first three + last two) and is never a path parameter; persons
+  deliberately omits `phone`/`birth_date` in v1 (PII minimisation).
+- **Read abilities only:** v1 issues only `units:read` and
+  `persons:read`; an ability only attenuates and the Spatie
+  permission is also required (both halves). Organizational scope
+  is fail-closed and out-of-scope is the same uniform 404
+  `RESOURCE_NOT_FOUND`.
+- **Idempotency-Key / If-Match:** a documented contract reservation
+  only, until the first write endpoint; no operation accepts them
+  yet.
+- **Token lifecycle:** 24-hour lifetime, refresh only in the last
+  60 minutes (rotation with reuse detection), cap of 10 live
+  tokens per user, daily prune with a 24-hour post-expiry grace.
+- **CORS:** `CORS_ALLOWED_ORIGINS` (comma-separated); the empty
+  default allows no browser origin.
+
+Phase exit criteria (plan section 7) — all met and pinned by tests:
+
+- [x] 100% of v1 routes documented in `contracts/openapi.yaml` with
+  response schemas and reachable errors (contract test, no
+  exclusions)
+- [x] Zero `n_code` path parameters
+- [x] Zero operations without access metadata (`x-access`, or
+  `x-required-abilities` + `x-required-permissions`)
+- [x] Negative scope tests present and green for both units and
+  persons
+- [x] The abilities↔permissions invariant holds for 100% of routes
+- [x] The Dart client generated from the current spec (persons
+  included) compiles in CI and the spec carries no examples with
+  real data
+- [x] All tests green, clippy and fmt clean
 
 ### Requirements
 

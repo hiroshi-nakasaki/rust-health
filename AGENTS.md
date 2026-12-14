@@ -195,7 +195,7 @@ used to fail on `docker-compose.yml` and
 2026 (commit `06007a3f`), and `npm run check` is green now. The
 Docker smoke test still needs a server/CI environment.
 
-## API-first phase (tasks 1–11 of 12 done)
+## API-first phase (tasks 1–12 of 12 done)
 
 The v1 skeleton and the ADR-2 error envelope. All v1 routes live
 under `/api/v1` (`src/routes/api.rs` prefix group): public
@@ -599,4 +599,37 @@ masked `n_code` + identical 404s, empty scope, gate any-of on
 both routes, pagination shape and strict 422s,
 search/filters/sorts and their 422s, filter + scope no-leak),
 all with real `.token(...)` requests; 232 tests green.
-Hardening/CORS/prune is task 12.
+
+Task 12 (hardening, closing the phase): CORS is no longer `Any` —
+`src/config/cors.rs` reads `CORS_ALLOWED_ORIGINS` (comma-separated
+exact origins; empty/unset = no browser origin, fail-closed, since
+the native Flutter client needs no CORS and the web panel is
+same-origin), `credentials: false`, methods `GET`/`POST`/`OPTIONS`
+and headers `authorization`/`content-type`/`accept` only, paths
+`api/*`; documented in `.env.example`, and the testing app allows
+`https://allowed.example.com` so the CORS tests can tell allowed
+from disallowed. Daily token prune: `api_tokens::prune_expired`
+hard-deletes rows expired more than 24 hours ago (the Sanctum
+24-hour grace; ~48h after issue), never touches unexpired rows
+(revoked/rotated included, so reuse detection survives life+grace),
+is idempotent and logs only the count; the
+`api-tokens:prune-expired` console command
+(`src/console/prune_api_tokens.rs`) is scheduled `daily()`
+(`0 0 * * *`) in `src/console/mod.rs`. The plan section-7 numeric
+exit criteria were verified one by one (contract test: 100% route
+coverage with response/error schemas, zero `n_code` path params,
+zero operations without access metadata, abilities↔permissions
+invariant on 100% of routes, no spec examples; negative scope
+tests green for units and persons; Dart client from the current
+spec compiles in CI) and are checklisted in README's API sections
+(fa + en) with the fixed v1 contracts. Tests in
+`tests/api_hardening.rs` (allowed/disallowed/no-Origin CORS, prune
+24h-grace boundary + idempotent, daily schedule registration).
+Later work (write endpoints, new modules) follows the same fixed
+contracts: error envelope + closed codes, one pagination shape,
+masked `n_code` (never a path param), read-only abilities in v1,
+no `phone`/`birth_date` in persons, Idempotency-Key/If-Match
+reserved until the first write endpoint, token lifecycle
+24h/refresh-last-60min/cap-10/daily-prune-24h-grace, CORS via
+`CORS_ALLOWED_ORIGINS` with empty default. Clear-Site-Data is
+backlog section 5, after this phase.

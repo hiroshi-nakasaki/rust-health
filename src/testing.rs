@@ -15,6 +15,10 @@ pub fn configure() -> ApplicationBuilder {
             ("BCRYPT_ROUNDS", "4"),
             ("BROADCAST_CONNECTION", "discard"),
             ("CACHE_STORE", "memory"),
+            // One explicit browser origin so the CORS hardening
+            // tests (task 12) can tell allowed from disallowed;
+            // production defaults to none (fail-closed).
+            ("CORS_ALLOWED_ORIGINS", "https://allowed.example.com"),
             ("FEATURE_STORE", "memory"),
             ("INERTIA_SSR", "false"),
             ("MAIL_MAILER", "log"),
