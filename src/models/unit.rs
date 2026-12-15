@@ -4,7 +4,7 @@ use laravel::model::{BelongsTo, Faker, HasMany, IntoCreate, create, factory, mod
 use laravel::time::Timestamp;
 use serde::Serialize;
 
-use crate::models::{Person, Region, UnitType, User};
+use crate::models::{Person, Region, TaskActivity, Ticket, UnitType, User};
 use crate::support::authorization;
 
 /// Organizational unit (واحد). Mirrors h-dashboard's `Unit`
@@ -51,6 +51,15 @@ pub struct Unit {
     /// units plan step 3) instead of blocking the delete.
     #[has_many(foreign_key = "u_id")]
     pub persons: HasMany<Person>,
+    /// Tickets addressed to this unit (`tickets.unit_id`, tickets
+    /// task 1). RESTRICT on delete: a unit holding tickets cannot
+    /// be hard-deleted.
+    #[has_many(foreign_key = "unit_id")]
+    pub tickets: HasMany<Ticket>,
+    /// History rows that forwarded a ticket to this unit
+    /// (`task_activities.to_unit_id`, SET NULL on delete).
+    #[has_many(foreign_key = "to_unit_id")]
+    pub forwarded_activities: HasMany<TaskActivity>,
 }
 
 impl Unit {

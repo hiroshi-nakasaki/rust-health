@@ -652,3 +652,30 @@ browsers honour the header only in secure contexts (HTTPS). Tests:
 / authenticated page) and the missing-header assertion in
 `tests/api_auth.rs` logout test; 240 tests green. The Docker smoke
 test remains blocked (needs Hiroshi's server).
+
+## Tickets section (task 1 of 14 done)
+
+Data layer only (migration `000011`): `tickets` (unique
+`ticket_code` `T-` + 8, priority CHECK `low|normal|urgent` only,
+status CHECK `created|forwarded|accepted|completed|rejected`
+default `created`, `version` from 1 for If-Match, no
+`task_id`/`schedule_id` until todos), `task_activities` (no CHECK
+on `action` — h-dashboard's vocabulary is open; the transition
+service owns it), `attachments`, `ticket_comments` (reply tree,
+column-only soft delete — filter `deleted_at IS NULL` explicitly
+everywhere, no `body_html`), `ticket_comment_reactions` (unique
+triple), `notification_outbox` (events recorded in the transition
+transaction; delivery is a later section), `idempotency_keys`
+(unique `(user_id, route, key)`, SHA-256 request hash, saved
+response for replay). Indexes `(unit_id, status)`,
+`(current_assignee_id, status)`, `(ticket_id, parent_id,
+created_at)`. FKs: destination unit RESTRICT, creator/assignee SET
+NULL, ticket delete cascades activities/attachments/comments/
+reactions, history actors RESTRICT. `Ticket` carries the
+status/priority constants, the shared open/closed predicate
+(archived is closed) and bounded-retry `generate_unique_code`
+(the unique index stays the final guard; task 4 retries the
+insert). Reverse relations live on `User`/`Unit`. Sample data is
+the separate idempotent `sample_tickets` seeder, never the default
+seeder. No endpoint/policy/ability/OpenAPI yet — task 2 of 14.
+Tests in `tests/tickets.rs`; 251 tests green.

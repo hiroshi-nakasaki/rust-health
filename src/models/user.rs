@@ -4,7 +4,10 @@ use laravel::hash::PasswordHash;
 use laravel::model::{BelongsTo, BelongsToMany, Faker, HasMany, IntoCreate, create, factory, join_row, joined, model};
 use laravel::time::Timestamp;
 
-use crate::models::{ApiToken, Person, Unit};
+use crate::models::{
+    ApiToken, Attachment, IdempotencyKey, NotificationOutbox, Person, TaskActivity, Ticket, TicketComment,
+    TicketCommentReaction, Unit,
+};
 use crate::support::authorization;
 use crate::support::national_code;
 
@@ -58,6 +61,38 @@ pub struct User {
     /// API-first task 2). Deleting the user cascades to them.
     #[has_many(foreign_key = "user_id")]
     pub api_tokens: HasMany<ApiToken>,
+
+    /// Tickets this user created (`tickets.user_id`, tickets task 1;
+    /// SET NULL on account deletion).
+    #[has_many(foreign_key = "user_id")]
+    pub created_tickets: HasMany<Ticket>,
+    /// Tickets currently assigned to this user
+    /// (`tickets.current_assignee_id`; SET NULL on deletion).
+    #[has_many(foreign_key = "current_assignee_id")]
+    pub assigned_tickets: HasMany<Ticket>,
+    /// Ticket history rows this user acted in
+    /// (`task_activities.user_id`, RESTRICT on deletion).
+    #[has_many(foreign_key = "user_id")]
+    pub task_activities: HasMany<TaskActivity>,
+    /// Files this user uploaded (`attachments.user_id`, RESTRICT).
+    #[has_many(foreign_key = "user_id")]
+    pub attachments: HasMany<Attachment>,
+    /// Comments this user wrote (`ticket_comments.user_id`,
+    /// RESTRICT; soft-deleted rows are not filtered automatically).
+    #[has_many(foreign_key = "user_id")]
+    pub ticket_comments: HasMany<TicketComment>,
+    /// Reactions this user left (`ticket_comment_reactions.user_id`,
+    /// cascade on deletion).
+    #[has_many(foreign_key = "user_id")]
+    pub ticket_comment_reactions: HasMany<TicketCommentReaction>,
+    /// Queued notifications for this user
+    /// (`notification_outbox.recipient_user_id`, cascade).
+    #[has_many(foreign_key = "recipient_user_id")]
+    pub notification_outbox: HasMany<NotificationOutbox>,
+    /// Stored idempotency keys of this user
+    /// (`idempotency_keys.user_id`, cascade).
+    #[has_many(foreign_key = "user_id")]
+    pub idempotency_keys: HasMany<IdempotencyKey>,
 }
 
 impl User {

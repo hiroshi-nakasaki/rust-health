@@ -5,11 +5,13 @@ use crate::models::{Person, User};
 
 mod permissions;
 mod personnel;
+mod tickets;
 mod units;
 mod user_units;
 
 pub use permissions::{PERMISSIONS, ROLES, permissions};
 pub use personnel::{ESTEKHDAMS, RADIFS, SAMPLE_PERSONS, SEMATS, SamplePerson, TAHSILS, personnel, sample_persons};
+pub use tickets::{SAMPLE_TICKETS, SampleTicket, sample_tickets};
 pub use units::{
     REGIONS, RegionSeed, UNIT_TYPE_RELATIONSHIPS, UNIT_TYPES, UNITS, UnitSeed, regions, unit_type_relationships,
     unit_types, units,
