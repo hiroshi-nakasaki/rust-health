@@ -1,0 +1,1960 @@
+//! The shared user/role management service (user/role management
+//! task 3 of 12) — the one mutation path the web panel (tasks 10
+//! and 11) and the `/api/v1` handlers (tasks 5–8) both call, so
+//! the guards cannot diverge between surfaces. No handler, route
+//! or UI lives here; this module is the RoleGuard port plus the
+//! audit and token-revocation wiring every mutation needs.
+//!
+//! Guards, all enforced inside the mutation's transaction on
+//! `FOR UPDATE` locked rows, never from a stale handler snapshot:
+//!
+//! - **Delegation ceiling (delta).** A non-admin may only *add*
+//!   privilege they currently hold: a direct permission or a
+//!   permission inside a role must be in the actor's effective
+//!   permission set, and an added role must be one the actor
+//!   holds or whose permissions the actor all holds. The check is
+//!   on the delta against the current state, so a neutral or
+//!   privilege-removing edit of a user/role above the actor's
+//!   ceiling stays possible; any addition above the ceiling is
+//!   refused. Admins are exempt from the ceiling.
+//! - **Admin reservation.** A non-admin cannot create a role named
+//!   `admin`, edit/delete/assign the `admin` role, or edit,
+//!   deactivate, restore or reset the password of a user holding
+//!   it.
+//! - **Reserved names.** The `admin` role and the `manage_users` /
+//!   `manage_roles` permissions are undeletable and unrenamable by
+//!   anyone, admins included — deleting either permission would
+//!   lock the panel. The `admin` role must also keep both
+//!   permissions. Permission create/delete/rename is admin-role
+//!   only (a new permission is a new privilege definition); a
+//!   Persian label edit needs only `manage_roles`.
+//! - **No self-edit of own access.** Nobody — admin included —
+//!   changes their own roles, direct permissions or unit
+//!   memberships, or deactivates themselves. Access changes are
+//!   always made by someone else.
+//! - **Last active admin survives.** The last active holder of
+//!   the `admin` role is not deactivated and does not lose the
+//!   role. The check runs in the transaction after locking the
+//!   `admin` role row, its assignment rows and the holder user
+//!   rows, so two concurrent removals serialize on those locks
+//!   and the loser re-reads the committed state.
+//!
+//! Every mutation writes exactly one `activity_logs` row in the
+//! same transaction (append-only: this module exposes no update
+//! or delete for the trail, and no log reading — that is task
+//! 11). Old/new values carry only ids, role/permission names and
+//! boolean flags — never a password, never a full national code,
+//! never settings or label content. A no-op sync (desired state
+//! already current) is not a mutation: it writes no audit row
+//! and revokes nothing, and reports `changed: false`.
+//!
+//! Effective access changes call
+//! [`api_tokens::revoke_all_for_access_change`] for every
+//! affected user inside the same transaction: a user's role,
+//! direct-permission or unit-membership change, a permission
+//! change on a held role, deletion of a held role/permission, a
+//! permission rename, a password reset and a deactivation.
+//! Neutral edits — a role/permission label, a non-reserved role
+//! rename, user settings — revoke nothing. Restore never revives
+//! tokens: deactivation already deleted them, and restore
+//! deletes any stray rows instead of resurrecting them.
+//!
+//! Refusals are typed [`GuardError`]s carried inside
+//! `laravel::Error` (the transaction API only returns that type),
+//! each with the ADR-2 code handlers map it to — guard refusals
+//! are 403 `AUTH_FORBIDDEN` unless the variant says otherwise.
+//! Organizational scope is *not* checked here: handlers resolve
+//! scope first (out-of-scope target is the identical 404), then
+//! call this service. Step-up is likewise the handler's job;
+//! [`requires_step_up`] is the shared decision it consults before
+//! calling a mutation.
+
+use std::collections::BTreeSet;
+use std::fmt;
+
+use laravel::db::{self, col, values};
+use laravel::model::create;
+use serde_json::{Value, json};
+use spatie_permission::{Permission, PermissionRegistrar, Role};
+
+use crate::models::{ActivityLog, Person, User};
+use crate::support::api_error::ApiErrorCode;
+use crate::support::api_tokens;
+use crate::support::authorization::{GUARD, USER_MORPH};
+
+/// The reserved role name. Non-admins may not create, edit,
+/// delete or assign it; nobody may delete or rename it.
+pub const ADMIN_ROLE: &str = "admin";
+/// Reserved permissions: undeletable and unrenamable by anyone.
+pub const RESERVED_PERMISSIONS: [&str; 2] = ["manage_users", "manage_roles"];
+
+/// Request metadata recorded on the audit row. Handlers fill it
+/// from the request; the service never invents it.
+#[derive(Debug, Clone, Default)]
+pub struct AuditContext {
+    pub ip_address: Option<String>,
+    pub user_agent: Option<String>,
+}
+
+/// One audit event of this section. The string form is the
+/// `activity_logs.type` value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditEvent {
+    UserCreated,
+    UserUpdated,
+    UserPasswordReset,
+    UserDeactivated,
+    UserRestored,
+    UserRolesChanged,
+    UserPermissionsChanged,
+    UserUnitsChanged,
+    RoleCreated,
+    RoleUpdated,
+    RoleDeleted,
+    PermissionCreated,
+    PermissionUpdated,
+    PermissionDeleted,
+}
+
+impl AuditEvent {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UserCreated => "user.created",
+            Self::UserUpdated => "user.updated",
+            Self::UserPasswordReset => "user.password_reset",
+            Self::UserDeactivated => "user.deactivated",
+            Self::UserRestored => "user.restored",
+            Self::UserRolesChanged => "user.roles_changed",
+            Self::UserPermissionsChanged => "user.permissions_changed",
+            Self::UserUnitsChanged => "user.units_changed",
+            Self::RoleCreated => "role.created",
+            Self::RoleUpdated => "role.updated",
+            Self::RoleDeleted => "role.deleted",
+            Self::PermissionCreated => "permission.created",
+            Self::PermissionUpdated => "permission.updated",
+            Self::PermissionDeleted => "permission.deleted",
+        }
+    }
+
+    /// The Persian `description`, like the login/logout rows.
+    const fn description(self) -> &'static str {
+        match self {
+            Self::UserCreated => "ساخت حساب کاربری",
+            Self::UserUpdated => "ویرایش حساب کاربری",
+            Self::UserPasswordReset => "بازنشانی رمز عبور کاربر",
+            Self::UserDeactivated => "غیرفعال‌سازی حساب کاربری",
+            Self::UserRestored => "بازیابی حساب کاربری",
+            Self::UserRolesChanged => "تغییر نقش‌های کاربر",
+            Self::UserPermissionsChanged => "تغییر مجوزهای مستقیم کاربر",
+            Self::UserUnitsChanged => "تغییر عضویت واحدی کاربر",
+            Self::RoleCreated => "ساخت نقش",
+            Self::RoleUpdated => "ویرایش نقش",
+            Self::RoleDeleted => "حذف نقش",
+            Self::PermissionCreated => "ساخت مجوز",
+            Self::PermissionUpdated => "ویرایش مجوز",
+            Self::PermissionDeleted => "حذف مجوز",
+        }
+    }
+}
+
+/// A typed refusal from this service. Carried inside
+/// `laravel::Error` so it can cross `db::transaction`; handlers
+/// recover it with `error.downcast_ref::<GuardError>()` and map
+/// [`GuardError::api_code`] onto the ADR-2 envelope (web renders
+/// the Persian message with the same status).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuardError {
+    /// The actor lacks a permission this mutation needs, or the
+    /// actor account itself is deactivated.
+    MissingPermission {
+        permission: &'static str,
+    },
+    /// The actor account is deactivated (or gone): a stale
+    /// session/token identity must not mutate access.
+    ActorInactive,
+    /// An added privilege is above the actor's ceiling. Carries
+    /// the role/permission name, never a national code.
+    CeilingExceeded {
+        privilege: String,
+    },
+    /// A non-admin touched the `admin` role or an admin holder.
+    AdminReserved,
+    /// Delete/rename of the `admin` role or a reserved
+    /// permission, or stripping a reserved permission from the
+    /// `admin` role.
+    ReservedName {
+        name: String,
+    },
+    /// Permission create/delete/rename by a non-admin.
+    PermissionAdminOnly,
+    /// Editing one's own access (roles, direct permissions,
+    /// unit memberships, deactivation).
+    SelfEdit,
+    /// The mutation would leave no active admin.
+    LastAdmin,
+    UserNotFound,
+    PersonNotFound,
+    RoleNotFound,
+    PermissionNotFound,
+    UnitNotFound,
+    /// State conflict: duplicate name, person already has an
+    /// account, deactivate/restore of an already
+    /// deactivated/active user.
+    Conflict {
+        message: &'static str,
+    },
+    /// Input the handler validation should have caught; the
+    /// service re-checks so no caller can bypass it.
+    Validation {
+        message: &'static str,
+    },
+}
+
+impl GuardError {
+    /// The ADR-2 code for this refusal. Guard refusals are 403
+    /// `AUTH_FORBIDDEN`; a missing referenced role/permission
+    /// keeps its contract code, a missing user/person/unit is
+    /// the identical `RESOURCE_NOT_FOUND`.
+    pub const fn api_code(&self) -> ApiErrorCode {
+        match self {
+            Self::MissingPermission { .. }
+            | Self::ActorInactive
+            | Self::CeilingExceeded { .. }
+            | Self::AdminReserved
+            | Self::ReservedName { .. }
+            | Self::PermissionAdminOnly
+            | Self::SelfEdit
+            | Self::LastAdmin => ApiErrorCode::AuthForbidden,
+            Self::UserNotFound | Self::PersonNotFound | Self::UnitNotFound => ApiErrorCode::ResourceNotFound,
+            Self::RoleNotFound => ApiErrorCode::RoleNotFound,
+            Self::PermissionNotFound => ApiErrorCode::PermissionNotFound,
+            Self::Conflict { .. } => ApiErrorCode::Conflict,
+            Self::Validation { .. } => ApiErrorCode::ValidationFailed,
+        }
+    }
+
+    fn message(&self) -> String {
+        match self {
+            Self::MissingPermission { .. } | Self::ActorInactive => "شما مجوز انجام این عملیات را ندارید.".to_string(),
+            Self::CeilingExceeded { .. } => "نمی‌توانید امتیازی بالاتر از دسترسی خودتان اعطا کنید.".to_string(),
+            Self::AdminReserved => "این عملیات روی نقش مدیر کل فقط برای مدیر کل مجاز است.".to_string(),
+            Self::ReservedName { .. } => "این نام رزرو شده و حذف یا تغییرنام آن مجاز نیست.".to_string(),
+            Self::PermissionAdminOnly => "ساخت، حذف یا تغییرنام مجوز فقط برای مدیر کل مجاز است.".to_string(),
+            Self::SelfEdit => "نمی‌توانید دسترسی خودتان را ویرایش کنید.".to_string(),
+            Self::LastAdmin => "آخرین مدیر کل فعال باید باقی بماند.".to_string(),
+            Self::UserNotFound | Self::PersonNotFound | Self::UnitNotFound => "مورد درخواستی یافت نشد.".to_string(),
+            Self::RoleNotFound => "نقش درخواستی یافت نشد.".to_string(),
+            Self::PermissionNotFound => "مجوز درخواستی یافت نشد.".to_string(),
+            Self::Conflict { message } | Self::Validation { message } => (*message).to_string(),
+        }
+    }
+
+    /// Wrap for return through `db::transaction`, keeping the
+    /// typed variant recoverable by downcast.
+    fn into_error(self) -> laravel::Error {
+        let status = self.api_code().status();
+        laravel::Error::new(status, self)
+    }
+}
+
+impl fmt::Display for GuardError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message())
+    }
+}
+
+impl std::error::Error for GuardError {}
+
+type GuardResult<T> = Result<T, GuardError>;
+
+fn refuse<T>(error: GuardError) -> laravel::Result<T> {
+    Err(error.into_error())
+}
+
+/// What a mutation did, for the handler's response and tests.
+pub struct MutationOutcome<T> {
+    pub value: T,
+    /// `false` for a no-op sync: no audit row, no revocation.
+    pub changed: bool,
+    /// API token rows deleted by the revocation wiring.
+    pub tokens_revoked: u64,
+    /// The audit event written, `None` exactly when unchanged.
+    pub audit_event: Option<AuditEvent>,
+}
+
+impl<T> MutationOutcome<T> {
+    fn unchanged(value: T) -> Self {
+        Self {
+            value,
+            changed: false,
+            tokens_revoked: 0,
+            audit_event: None,
+        }
+    }
+}
+
+/// The actor's current authority, re-read inside the transaction.
+#[derive(Debug, Clone, Default)]
+pub struct ActorAccess {
+    pub is_admin: bool,
+    pub roles: BTreeSet<String>,
+    /// Effective permissions: direct plus via roles.
+    pub permissions: BTreeSet<String>,
+}
+
+impl ActorAccess {
+    fn holds(&self, permission: &str) -> bool {
+        self.permissions.contains(permission)
+    }
+
+    fn require(&self, permission: &'static str) -> GuardResult<()> {
+        if self.holds(permission) {
+            Ok(())
+        } else {
+            Err(GuardError::MissingPermission { permission })
+        }
+    }
+}
+
+/// Pure delegation-ceiling check for added permission names
+/// (direct grants, or permissions added inside a role): every
+/// added name must already be in the actor's effective set.
+/// Removals and unchanged names are not in `added`, so they are
+/// never checked — that is the delta rule.
+pub fn check_permission_ceiling(actor: &ActorAccess, added: &BTreeSet<String>) -> GuardResult<()> {
+    if actor.is_admin {
+        return Ok(());
+    }
+    for privilege in added {
+        if !actor.holds(privilege) {
+            return Err(GuardError::CeilingExceeded {
+                privilege: privilege.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Pure delegation-ceiling check for one added role: the actor
+/// must hold the role itself or every permission inside it, so
+/// the grant can never exceed the actor's own authority. The
+/// `admin` role is reserved separately and never passes here
+/// for a non-admin, even with every permission held directly.
+pub fn check_role_ceiling(
+    actor: &ActorAccess,
+    role_name: &str,
+    role_permissions: &BTreeSet<String>,
+) -> GuardResult<()> {
+    if actor.is_admin {
+        return Ok(());
+    }
+    if role_name == ADMIN_ROLE {
+        return Err(GuardError::AdminReserved);
+    }
+    if actor.roles.contains(role_name) || role_permissions.is_subset(&actor.permissions) {
+        return Ok(());
+    }
+    Err(GuardError::CeilingExceeded {
+        privilege: role_name.to_string(),
+    })
+}
+
+/// Names in `desired` that are not in `current` — the delta the
+/// ceiling and step-up decisions are made on.
+pub fn added_names(current: &BTreeSet<String>, desired: &BTreeSet<String>) -> BTreeSet<String> {
+    desired.difference(current).cloned().collect()
+}
+
+/// The step-up decision handlers consult before a mutation
+/// (plan section 3.6): account creation, any privilege
+/// addition, password reset and deactivation need the actor's
+/// current password in the same request; removals, neutral
+/// edits and restore do not. The service itself never verifies
+/// a password — that stays with the handler and its throttle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepUpAction {
+    CreateUser,
+    ResetPassword,
+    DeactivateUser,
+    /// `added` is whether the delta adds any privilege (role,
+    /// direct permission, or permission inside a role).
+    PrivilegeChange {
+        added: bool,
+    },
+    NeutralEdit,
+    RestoreUser,
+}
+
+pub const fn requires_step_up(action: StepUpAction) -> bool {
+    match action {
+        StepUpAction::CreateUser | StepUpAction::ResetPassword | StepUpAction::DeactivateUser => true,
+        StepUpAction::PrivilegeChange { added } => added,
+        StepUpAction::NeutralEdit | StepUpAction::RestoreUser => false,
+    }
+}
+
+// ---------------------------------------------------------------------
+// Internal state loading. Every helper assumes the caller already
+// holds the row locks noted on the public functions; reads here
+// are the authoritative in-transaction state the guards judge.
+// ---------------------------------------------------------------------
+
+fn sorted_unique(ids: &[i64]) -> Vec<i64> {
+    let mut ids = ids.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+async fn lock_rows(table: &str, ids: &[i64]) -> laravel::Result<Vec<i64>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    db::table(table)
+        .filter(col("id").is_in(ids))
+        .order_by("id")
+        .lock_for_update()
+        .pluck("id")
+        .await
+}
+
+async fn load_user(user_id: i64) -> laravel::Result<Option<User>> {
+    User::query().find(user_id).await
+}
+
+async fn role_ids_of_user(user_id: i64) -> laravel::Result<Vec<i64>> {
+    let mut ids: Vec<i64> = db::table("model_has_roles")
+        .filter(col("model_type").eq(USER_MORPH) & col("model_id").eq(user_id))
+        .pluck("role_id")
+        .await?;
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(ids)
+}
+
+async fn direct_permission_ids_of_user(user_id: i64) -> laravel::Result<Vec<i64>> {
+    let mut ids: Vec<i64> = db::table("model_has_permissions")
+        .filter(col("model_type").eq(USER_MORPH) & col("model_id").eq(user_id))
+        .pluck("permission_id")
+        .await?;
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(ids)
+}
+
+async fn permission_ids_of_role(role_id: i64) -> laravel::Result<Vec<i64>> {
+    let mut ids: Vec<i64> = db::table("role_has_permissions")
+        .filter(col("role_id").eq(role_id))
+        .pluck("permission_id")
+        .await?;
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(ids)
+}
+
+/// Names for ids in `table` (`roles`/`permissions`), guard
+/// `web` only. A missing id is the caller's typed not-found.
+async fn names_of(table: &str, ids: &[i64]) -> laravel::Result<Vec<(i64, String)>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let found_ids: Vec<i64> = db::table(table)
+        .filter(col("id").is_in(ids) & col("guard_name").eq(GUARD))
+        .order_by("id")
+        .pluck("id")
+        .await?;
+    let names: Vec<String> = db::table(table)
+        .filter(col("id").is_in(ids) & col("guard_name").eq(GUARD))
+        .order_by("id")
+        .pluck("name")
+        .await?;
+    Ok(found_ids.into_iter().zip(names).collect())
+}
+
+async fn role_permissions(role_id: i64) -> laravel::Result<BTreeSet<String>> {
+    let ids = permission_ids_of_role(role_id).await?;
+    Ok(names_of("permissions", &ids)
+        .await?
+        .into_iter()
+        .map(|(_, name)| name)
+        .collect())
+}
+
+/// Resolve desired role ids to (id, name, permission names),
+/// locking the role rows first so a concurrent rename/delete
+/// cannot change what the ceiling check judged.
+async fn resolve_roles(ids: &[i64]) -> laravel::Result<Vec<(i64, String, BTreeSet<String>)>> {
+    let ids = sorted_unique(ids);
+    lock_rows("roles", &ids).await?;
+    let named = names_of("roles", &ids).await?;
+    if named.len() != ids.len() {
+        return refuse(GuardError::RoleNotFound);
+    }
+    let mut resolved = Vec::new();
+    for (id, name) in named {
+        let permissions = role_permissions(id).await?;
+        resolved.push((id, name, permissions));
+    }
+    Ok(resolved)
+}
+
+async fn resolve_permissions(ids: &[i64]) -> laravel::Result<Vec<(i64, String)>> {
+    let ids = sorted_unique(ids);
+    lock_rows("permissions", &ids).await?;
+    let named = names_of("permissions", &ids).await?;
+    if named.len() != ids.len() {
+        return refuse(GuardError::PermissionNotFound);
+    }
+    Ok(named)
+}
+
+/// The actor's authority right now. The actor row must already
+/// be locked by the caller; a deactivated actor is refused
+/// before any other guard, so a just-deactivated admin loses
+/// the race in [`deactivate_user`] instead of acting stale.
+async fn actor_access(actor_id: i64) -> laravel::Result<(User, ActorAccess)> {
+    let Some(actor) = load_user(actor_id).await? else {
+        return refuse(GuardError::ActorInactive);
+    };
+    if actor.deleted_at.is_some() {
+        return refuse(GuardError::ActorInactive);
+    }
+    let role_ids = role_ids_of_user(actor_id).await?;
+    let roles: BTreeSet<String> = names_of("roles", &role_ids)
+        .await?
+        .into_iter()
+        .map(|(_, name)| name)
+        .collect();
+    let mut permission_ids = direct_permission_ids_of_user(actor_id).await?;
+    for role_id in &role_ids {
+        permission_ids.extend(permission_ids_of_role(*role_id).await?);
+    }
+    let permissions: BTreeSet<String> = names_of("permissions", &sorted_unique(&permission_ids))
+        .await?
+        .into_iter()
+        .map(|(_, name)| name)
+        .collect();
+    let is_admin = roles.contains(ADMIN_ROLE);
+    Ok((
+        actor,
+        ActorAccess {
+            is_admin,
+            roles,
+            permissions,
+        },
+    ))
+}
+
+async fn user_holds_admin(user_id: i64) -> laravel::Result<bool> {
+    let role_ids = role_ids_of_user(user_id).await?;
+    Ok(names_of("roles", &role_ids)
+        .await?
+        .iter()
+        .any(|(_, name)| name == ADMIN_ROLE))
+}
+
+/// Admin reservation on a target user: a non-admin may not edit
+/// (in any of this module's senses) a holder of `admin`.
+async fn guard_target_not_admin(access: &ActorAccess, target_id: i64) -> laravel::Result<()> {
+    if !access.is_admin && user_holds_admin(target_id).await? {
+        return refuse(GuardError::AdminReserved);
+    }
+    Ok(())
+}
+
+/// Last-active-admin survival, judged on locked rows: the
+/// `admin` role row, its assignment rows and every holder's
+/// user row are locked `FOR UPDATE` in id order before the
+/// count, so a concurrent deactivation/role-removal of another
+/// admin serializes here and the loser re-reads the winner's
+/// committed state under READ COMMITTED.
+async fn ensure_last_admin_survives(target_id: i64) -> laravel::Result<()> {
+    let admin_role_id: Option<i64> = db::table("roles")
+        .filter(col("name").eq(ADMIN_ROLE) & col("guard_name").eq(GUARD))
+        .order_by("id")
+        .lock_for_update()
+        .value("id")
+        .await?;
+    let Some(admin_role_id) = admin_role_id else {
+        return Ok(());
+    };
+    let holder_ids: Vec<i64> = db::table("model_has_roles")
+        .filter(col("role_id").eq(admin_role_id) & col("model_type").eq(USER_MORPH))
+        .order_by("model_id")
+        .lock_for_update()
+        .pluck("model_id")
+        .await?;
+    let holder_ids = sorted_unique(&holder_ids);
+    lock_rows("users", &holder_ids).await?;
+    if holder_ids.is_empty() {
+        return Ok(());
+    }
+    let active_holders: Vec<i64> = db::table("users")
+        .filter(col("id").is_in(&holder_ids) & col("deleted_at").is_null())
+        .pluck("id")
+        .await?;
+    if active_holders == [target_id] {
+        return refuse(GuardError::LastAdmin);
+    }
+    Ok(())
+}
+
+/// Write the one audit row for a mutation, in its transaction.
+/// `old_values`/`new_values` are built by callers from ids,
+/// role/permission names and booleans only.
+#[allow(clippy::too_many_arguments)]
+async fn record_audit(
+    actor_id: i64,
+    event: AuditEvent,
+    subject_type: &str,
+    subject_id: i64,
+    old_values: Value,
+    new_values: Value,
+    context: &AuditContext,
+) -> laravel::Result<()> {
+    create!(ActivityLog {
+        user_id: Some(actor_id),
+        activity_type: event.as_str().to_string(),
+        subject_type: Some(subject_type.to_string()),
+        subject_id: Some(subject_id),
+        description: event.description().to_string(),
+        old_values: Some(old_values),
+        new_values: Some(new_values),
+        ip_address: context.ip_address.clone(),
+        user_agent: context.user_agent.clone(),
+    })
+    .await?;
+    Ok(())
+}
+
+/// Revoke every API token of each affected user, in the
+/// mutation's transaction, through the one existing helper.
+async fn revoke_tokens_of(user_ids: &[i64]) -> laravel::Result<u64> {
+    let user_ids = sorted_unique(user_ids);
+    if user_ids.is_empty() {
+        return Ok(0);
+    }
+    let users = User::query().filter(User::id.is_in(user_ids)).get().await?;
+    let mut revoked = 0;
+    for user in &users {
+        revoked += api_tokens::revoke_all_for_access_change(user).await?;
+    }
+    Ok(revoked)
+}
+
+/// Holders of a role (any account state: a deactivated holder's
+/// stray tokens are revoked too).
+async fn role_holder_ids(role_id: i64) -> laravel::Result<Vec<i64>> {
+    let ids: Vec<i64> = db::table("model_has_roles")
+        .filter(col("role_id").eq(role_id) & col("model_type").eq(USER_MORPH))
+        .pluck("model_id")
+        .await?;
+    Ok(sorted_unique(&ids))
+}
+
+/// Everyone holding a permission, directly or through a role.
+async fn permission_holder_ids(permission_id: i64) -> laravel::Result<Vec<i64>> {
+    let mut ids: Vec<i64> = db::table("model_has_permissions")
+        .filter(col("permission_id").eq(permission_id) & col("model_type").eq(USER_MORPH))
+        .pluck("model_id")
+        .await?;
+    let role_ids: Vec<i64> = db::table("role_has_permissions")
+        .filter(col("permission_id").eq(permission_id))
+        .pluck("role_id")
+        .await?;
+    for role_id in role_ids {
+        ids.extend(role_holder_ids(role_id).await?);
+    }
+    Ok(sorted_unique(&ids))
+}
+
+fn validate_name(name: &str) -> GuardResult<String> {
+    let name = name.trim();
+    let valid = !name.is_empty()
+        && name.len() <= 100
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+    if valid {
+        Ok(name.to_string())
+    } else {
+        Err(GuardError::Validation {
+            message: "نام باید فقط شامل حروف و اعداد انگلیسی و _ یا - باشد.",
+        })
+    }
+}
+
+fn normalize_label(label: Option<String>) -> Option<String> {
+    label
+        .map(|label| label.trim().to_string())
+        .filter(|label| !label.is_empty())
+}
+
+fn validate_password(password: &str) -> GuardResult<()> {
+    if password.chars().count() >= 8 {
+        Ok(())
+    } else {
+        Err(GuardError::Validation {
+            message: "رمز عبور باید دست‌کم ۸ نویسه باشد.",
+        })
+    }
+}
+
+fn ids_and_names(named: &[(i64, String)]) -> (Vec<i64>, Vec<String>) {
+    (
+        named.iter().map(|(id, _)| *id).collect(),
+        named.iter().map(|(_, name)| name.clone()).collect(),
+    )
+}
+
+// ---------------------------------------------------------------------
+// User mutations. Organizational scope is the handler's check
+// before calling; everything about privilege is judged here.
+// ---------------------------------------------------------------------
+
+/// One `user_units` membership in a desired set. `role` is the
+/// organizational `responsible | staff` marker — it grants no
+/// permission by itself (contracts, access-control principle 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnitMembershipRole {
+    Responsible,
+    Staff,
+}
+
+impl UnitMembershipRole {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Responsible => "responsible",
+            Self::Staff => "staff",
+        }
+    }
+
+    pub fn parse(value: &str) -> GuardResult<Self> {
+        match value {
+            "responsible" => Ok(Self::Responsible),
+            "staff" => Ok(Self::Staff),
+            _ => Err(GuardError::Validation {
+                message: "نقش عضویت واحد باید responsible یا staff باشد.",
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnitMembership {
+    pub unit_id: i64,
+    pub role: UnitMembershipRole,
+    pub is_primary: bool,
+}
+
+/// Validate a desired membership set and resolve its primary:
+/// the explicit primary, else the current primary when it stays
+/// a member, else the first membership (the h-dashboard rule
+/// the plan keeps). `None` only for an empty set.
+fn resolve_memberships(desired: &[UnitMembership], current_primary: Option<i64>) -> GuardResult<Vec<UnitMembership>> {
+    let mut seen = BTreeSet::new();
+    for membership in desired {
+        if !seen.insert(membership.unit_id) {
+            return Err(GuardError::Validation {
+                message: "هر واحد فقط یک بار می‌تواند در عضویت‌ها باشد.",
+            });
+        }
+    }
+    let explicit: Vec<i64> = desired
+        .iter()
+        .filter(|membership| membership.is_primary)
+        .map(|membership| membership.unit_id)
+        .collect();
+    if explicit.len() > 1 {
+        return Err(GuardError::Validation {
+            message: "فقط یک واحد می‌تواند واحد اصلی باشد.",
+        });
+    }
+    let primary = explicit
+        .first()
+        .copied()
+        .or_else(|| current_primary.filter(|unit_id| seen.contains(unit_id)))
+        .or_else(|| desired.first().map(|membership| membership.unit_id));
+    Ok(desired
+        .iter()
+        .map(|membership| UnitMembership {
+            is_primary: Some(membership.unit_id) == primary,
+            ..*membership
+        })
+        .collect())
+}
+
+async fn ensure_units_exist(memberships: &[UnitMembership]) -> laravel::Result<()> {
+    let unit_ids: Vec<i64> = memberships.iter().map(|m| m.unit_id).collect();
+    if unit_ids.is_empty() {
+        return Ok(());
+    }
+    let found: Vec<i64> = db::table("units")
+        .filter(col("id").is_in(&unit_ids))
+        .pluck("id")
+        .await?;
+    if sorted_unique(&found).len() != unit_ids.len() {
+        return refuse(GuardError::UnitNotFound);
+    }
+    Ok(())
+}
+
+/// Write a resolved membership set as a diff (removed rows
+/// deleted, role changes updated, new rows inserted), then set
+/// the primary through `User::set_primary_unit`, its one
+/// sanctioned writer. Caller holds the user row lock.
+async fn write_memberships(user: &User, current: &[UnitMembership], desired: &[UnitMembership]) -> laravel::Result<()> {
+    for membership in current {
+        if !desired.iter().any(|m| m.unit_id == membership.unit_id) {
+            db::table("user_units")
+                .filter(col("user_id").eq(user.id) & col("unit_id").eq(membership.unit_id))
+                .delete()
+                .await?;
+        }
+    }
+    for membership in desired {
+        match current.iter().find(|m| m.unit_id == membership.unit_id) {
+            Some(existing) if existing.role != membership.role => {
+                db::table("user_units")
+                    .filter(col("user_id").eq(user.id) & col("unit_id").eq(membership.unit_id))
+                    .update(values! {
+                        role: membership.role.as_str(),
+                        updated_at: laravel::now(),
+                    })
+                    .await?;
+            }
+            Some(_) => {}
+            None => {
+                db::table("user_units")
+                    .insert(values! {
+                        user_id: user.id,
+                        unit_id: membership.unit_id,
+                        role: membership.role.as_str(),
+                        is_primary: false,
+                        created_at: laravel::now(),
+                        updated_at: laravel::now(),
+                    })
+                    .await?;
+            }
+        }
+    }
+    if let Some(primary) = desired.iter().find(|m| m.is_primary) {
+        user.set_primary_unit(primary.unit_id).await?;
+    }
+    Ok(())
+}
+
+async fn current_memberships(user_id: i64) -> laravel::Result<Vec<UnitMembership>> {
+    let unit_ids: Vec<i64> = db::table("user_units")
+        .filter(col("user_id").eq(user_id))
+        .order_by("unit_id")
+        .pluck("unit_id")
+        .await?;
+    let roles: Vec<String> = db::table("user_units")
+        .filter(col("user_id").eq(user_id))
+        .order_by("unit_id")
+        .pluck("role")
+        .await?;
+    let primaries: Vec<bool> = db::table("user_units")
+        .filter(col("user_id").eq(user_id))
+        .order_by("unit_id")
+        .pluck("is_primary")
+        .await?;
+    Ok(unit_ids
+        .into_iter()
+        .zip(roles)
+        .zip(primaries)
+        .map(|((unit_id, role), is_primary)| UnitMembership {
+            unit_id,
+            role: if role == "responsible" {
+                UnitMembershipRole::Responsible
+            } else {
+                UnitMembershipRole::Staff
+            },
+            is_primary,
+        })
+        .collect())
+}
+
+fn memberships_json(memberships: &[UnitMembership]) -> Value {
+    json!(
+        memberships
+            .iter()
+            .map(|m| json!({
+                "unit_id": m.unit_id,
+                "role": m.role.as_str(),
+                "is_primary": m.is_primary,
+            }))
+            .collect::<Vec<_>>()
+    )
+}
+
+/// Account creation input. The password is the admin-chosen
+/// initial password (min 8, handed over out of band); it is
+/// hashed here and never stored, logged or returned.
+pub struct CreateUser {
+    pub person_id: i64,
+    pub password: String,
+    pub role_ids: Vec<i64>,
+    pub permission_ids: Vec<i64>,
+    pub unit_memberships: Vec<UnitMembership>,
+}
+
+/// Create an account for an existing person, with roles, direct
+/// permissions and unit memberships, in one transaction with
+/// one `user.created` audit row. `must_change_password` starts
+/// `true`. Needs `manage_users` plus `manage_roles` (privilege
+/// assignment is the dual gate); the ceiling judges every added
+/// role/permission against the actor. At least one role is
+/// required, and a person who already has an account — active
+/// or deactivated — is a conflict (restore, don't recreate).
+pub async fn create_user(
+    actor: &User,
+    context: &AuditContext,
+    input: CreateUser,
+) -> laravel::Result<MutationOutcome<User>> {
+    if let Err(error) = validate_password(&input.password) {
+        return refuse(error);
+    }
+    if input.role_ids.is_empty() {
+        return refuse(GuardError::Validation {
+            message: "برای ساخت حساب دست‌کم یک نقش لازم است.",
+        });
+    }
+    // Hash before the transaction: bcrypt must not run under
+    // the row locks.
+    let password_hash = laravel::hash::make(&input.password).await?;
+    let actor_id = actor.id;
+    let context = context.clone();
+
+    let user = db::transaction(async move |_| {
+        lock_rows("users", &[actor_id]).await?;
+        let (_actor, access) = actor_access(actor_id).await?;
+        if let Err(error) = access
+            .require("manage_users")
+            .and_then(|()| access.require("manage_roles"))
+        {
+            return refuse(error);
+        }
+
+        // Lock the person row so two concurrent creations for
+        // the same person serialize; the unique `users.n_code`
+        // is the backstop.
+        let locked_person: Vec<i64> = db::table("persons")
+            .filter(col("id").eq(input.person_id))
+            .lock_for_update()
+            .pluck("id")
+            .await?;
+        if locked_person.is_empty() {
+            return refuse(GuardError::PersonNotFound);
+        }
+        let person = Person::query().find_or_fail(input.person_id).await?;
+        let existing: Option<i64> = db::table("users")
+            .filter(col("n_code").eq(person.n_code.clone()))
+            .value("id")
+            .await?;
+        if existing.is_some() {
+            return refuse(GuardError::Conflict {
+                message: "برای این شخص از قبل حساب کاربری وجود دارد.",
+            });
+        }
+
+        let roles = resolve_roles(&input.role_ids).await?;
+        for (_, name, permissions) in &roles {
+            if let Err(error) = check_role_ceiling(&access, name, permissions) {
+                return refuse(error);
+            }
+        }
+        let permissions = resolve_permissions(&input.permission_ids).await?;
+        let added: BTreeSet<String> = permissions.iter().map(|(_, name)| name.clone()).collect();
+        if let Err(error) = check_permission_ceiling(&access, &added) {
+            return refuse(error);
+        }
+        let memberships = match resolve_memberships(&input.unit_memberships, None) {
+            Ok(memberships) => memberships,
+            Err(error) => return refuse(error),
+        };
+        ensure_units_exist(&memberships).await?;
+
+        let user = create!(User {
+            n_code: person.n_code,
+            password: password_hash,
+            must_change_password: true,
+        })
+        .await?;
+
+        let registrar = laravel::resolve::<PermissionRegistrar>().await?;
+        let subject = registrar.for_model(&user)?;
+        subject
+            .sync_roles(roles.iter().map(|(id, _, _)| *id).collect::<Vec<_>>())
+            .await?;
+        if !permissions.is_empty() {
+            subject
+                .sync_permissions(permissions.iter().map(|(id, _)| *id).collect::<Vec<_>>())
+                .await?;
+        }
+        write_memberships(&user, &[], &memberships).await?;
+
+        let (role_ids, role_names) = ids_and_names(
+            &roles
+                .iter()
+                .map(|(id, name, _)| (*id, name.clone()))
+                .collect::<Vec<_>>(),
+        );
+        let (permission_ids, permission_names) = ids_and_names(&permissions);
+        record_audit(
+            actor_id,
+            AuditEvent::UserCreated,
+            "User",
+            user.id,
+            json!({}),
+            json!({
+                "user_id": user.id,
+                "role_ids": role_ids,
+                "roles": role_names,
+                "permission_ids": permission_ids,
+                "permissions": permission_names,
+                "unit_memberships": memberships_json(&memberships),
+                "must_change_password": true,
+            }),
+            &context,
+        )
+        .await?;
+
+        Ok(user)
+    })
+    .await?;
+
+    Ok(MutationOutcome {
+        value: user,
+        changed: true,
+        tokens_revoked: 0,
+        audit_event: Some(AuditEvent::UserCreated),
+    })
+}
+
+/// Neutral user edit: the free-form `settings` only. No token
+/// revocation, and the audit row records presence, never the
+/// settings content. Self-edit is allowed here — settings are
+/// not access — but a non-admin still may not edit an admin
+/// holder.
+pub async fn update_user(
+    actor: &User,
+    context: &AuditContext,
+    user_id: i64,
+    settings: Option<Value>,
+) -> laravel::Result<MutationOutcome<User>> {
+    let actor_id = actor.id;
+    let context = context.clone();
+    db::transaction(async move |_| {
+        lock_rows("users", &sorted_unique(&[actor_id, user_id])).await?;
+        let (_actor, access) = actor_access(actor_id).await?;
+        if let Err(error) = access.require("manage_users") {
+            return refuse(error);
+        }
+        guard_target_not_admin(&access, user_id).await?;
+        let Some(mut target) = load_user(user_id).await? else {
+            return refuse(GuardError::UserNotFound);
+        };
+        if target.settings == settings {
+            return Ok(MutationOutcome::unchanged(target));
+        }
+        let had_settings = target.settings.is_some();
+        laravel::model::update!(target { settings }).await?;
+        let has_settings = target.settings.is_some();
+        record_audit(
+            actor_id,
+            AuditEvent::UserUpdated,
+            "User",
+            user_id,
+            json!({ "user_id": user_id, "settings_present": had_settings }),
+            json!({ "user_id": user_id, "settings_present": has_settings }),
+            &context,
+        )
+        .await?;
+        Ok(MutationOutcome {
+            value: target,
+            changed: true,
+            tokens_revoked: 0,
+            audit_event: Some(AuditEvent::UserUpdated),
+        })
+    })
+    .await
+}
+
+/// Shared prologue for target-user access mutations: lock actor
+/// and target in id order, re-read the actor's authority, apply
+/// the permission gate, the self-edit ban and the admin
+/// reservation, and load the target.
+async fn access_mutation_prologue(
+    actor_id: i64,
+    user_id: i64,
+    required: &[&'static str],
+) -> laravel::Result<(ActorAccess, User)> {
+    lock_rows("users", &sorted_unique(&[actor_id, user_id])).await?;
+    let (_actor, access) = actor_access(actor_id).await?;
+    for permission in required {
+        if let Err(error) = access.require(permission) {
+            return refuse(error);
+        }
+    }
+    if actor_id == user_id {
+        return refuse(GuardError::SelfEdit);
+    }
+    guard_target_not_admin(&access, user_id).await?;
+    let Some(target) = load_user(user_id).await? else {
+        return refuse(GuardError::UserNotFound);
+    };
+    Ok((access, target))
+}
+
+/// Replace a user's roles (full-sync). Added roles pass the
+/// ceiling delta; removing `admin` from the last active admin
+/// is refused. An effective change revokes the target's tokens
+/// and writes one `user.roles_changed` row.
+pub async fn sync_user_roles(
+    actor: &User,
+    context: &AuditContext,
+    user_id: i64,
+    role_ids: Vec<i64>,
+) -> laravel::Result<MutationOutcome<User>> {
+    let actor_id = actor.id;
+    let context = context.clone();
+    db::transaction(async move |_| {
+        let (access, target) = access_mutation_prologue(actor_id, user_id, &["manage_users", "manage_roles"]).await?;
+        let desired = resolve_roles(&role_ids).await?;
+        let current_ids = role_ids_of_user(user_id).await?;
+        let current = names_of("roles", &current_ids).await?;
+        let desired_ids: Vec<i64> = desired.iter().map(|(id, _, _)| *id).collect();
+        if desired_ids == current_ids {
+            return Ok(MutationOutcome::unchanged(target));
+        }
+        for (id, name, permissions) in &desired {
+            if !current_ids.contains(id)
+                && let Err(error) = check_role_ceiling(&access, name, permissions)
+            {
+                return refuse(error);
+            }
+        }
+        let removes_admin = current.iter().any(|(_, name)| name == ADMIN_ROLE)
+            && !desired.iter().any(|(_, name, _)| name == ADMIN_ROLE);
+        if removes_admin && target.deleted_at.is_none() {
+            ensure_last_admin_survives(user_id).await?;
+        }
+
+        let registrar = laravel::resolve::<PermissionRegistrar>().await?;
+        registrar.for_model(&target)?.sync_roles(desired_ids.clone()).await?;
+        let tokens_revoked = revoke_tokens_of(&[user_id]).await?;
+        let (old_ids, old_names) = ids_and_names(&current);
+        let (new_ids, new_names) = ids_and_names(
+            &desired
+                .iter()
+                .map(|(id, name, _)| (*id, name.clone()))
+                .collect::<Vec<_>>(),
+        );
+        record_audit(
+            actor_id,
+            AuditEvent::UserRolesChanged,
+            "User",
+            user_id,
+            json!({ "role_ids": old_ids, "roles": old_names }),
+            json!({ "role_ids": new_ids, "roles": new_names }),
+            &context,
+        )
+        .await?;
+        Ok(MutationOutcome {
+            value: target,
+            changed: true,
+            tokens_revoked,
+            audit_event: Some(AuditEvent::UserRolesChanged),
+        })
+    })
+    .await
+}
+
+/// Replace a user's direct permissions (full-sync; role
+/// inheritance is untouched). Added permissions pass the
+/// ceiling delta. An effective change revokes the target's
+/// tokens and writes one `user.permissions_changed` row.
+pub async fn sync_user_permissions(
+    actor: &User,
+    context: &AuditContext,
+    user_id: i64,
+    permission_ids: Vec<i64>,
+) -> laravel::Result<MutationOutcome<User>> {
+    let actor_id = actor.id;
+    let context = context.clone();
+    db::transaction(async move |_| {
+        let (access, target) = access_mutation_prologue(actor_id, user_id, &["manage_users", "manage_roles"]).await?;
+        let desired = resolve_permissions(&permission_ids).await?;
+        let current_ids = direct_permission_ids_of_user(user_id).await?;
+        let current = names_of("permissions", &current_ids).await?;
+        let desired_ids: Vec<i64> = desired.iter().map(|(id, _)| *id).collect();
+        if desired_ids == current_ids {
+            return Ok(MutationOutcome::unchanged(target));
+        }
+        let added: BTreeSet<String> = desired
+            .iter()
+            .filter(|(id, _)| !current_ids.contains(id))
+            .map(|(_, name)| name.clone())
+            .collect();
+        if let Err(error) = check_permission_ceiling(&access, &added) {
+            return refuse(error);
+        }
+
+        let registrar = laravel::resolve::<PermissionRegistrar>().await?;
+        registrar
+            .for_model(&target)?
+            .sync_permissions(desired_ids.clone())
+            .await?;
+        let tokens_revoked = revoke_tokens_of(&[user_id]).await?;
+        let (old_ids, old_names) = ids_and_names(&current);
+        let (new_ids, new_names) = ids_and_names(&desired);
+        record_audit(
+            actor_id,
+            AuditEvent::UserPermissionsChanged,
+            "User",
+            user_id,
+            json!({ "permission_ids": old_ids, "permissions": old_names }),
+            json!({ "permission_ids": new_ids, "permissions": new_names }),
+            &context,
+        )
+        .await?;
+        Ok(MutationOutcome {
+            value: target,
+            changed: true,
+            tokens_revoked,
+            audit_event: Some(AuditEvent::UserPermissionsChanged),
+        })
+    })
+    .await
+}
+
+/// Replace a user's unit memberships (full-sync with explicit
+/// `responsible | staff` and primary). Membership is scope, so
+/// an effective change revokes the target's tokens and writes
+/// one `user.units_changed` row.
+pub async fn sync_user_units(
+    actor: &User,
+    context: &AuditContext,
+    user_id: i64,
+    memberships: Vec<UnitMembership>,
+) -> laravel::Result<MutationOutcome<User>> {
+    let actor_id = actor.id;
+    let context = context.clone();
+    db::transaction(async move |_| {
+        let (_access, target) = access_mutation_prologue(actor_id, user_id, &["manage_users"]).await?;
+        let current = current_memberships(user_id).await?;
+        let current_primary = current.iter().find(|m| m.is_primary).map(|m| m.unit_id);
+        let desired = match resolve_memberships(&memberships, current_primary) {
+            Ok(desired) => desired,
+            Err(error) => return refuse(error),
+        };
+        ensure_units_exist(&desired).await?;
+        let mut current_sorted = current.clone();
+        let mut desired_sorted = desired.clone();
+        current_sorted.sort_by_key(|m| m.unit_id);
+        desired_sorted.sort_by_key(|m| m.unit_id);
+        if current_sorted == desired_sorted {
+            return Ok(MutationOutcome::unchanged(target));
+        }
+
+        write_memberships(&target, &current, &desired).await?;
+        let tokens_revoked = revoke_tokens_of(&[user_id]).await?;
+        record_audit(
+            actor_id,
+            AuditEvent::UserUnitsChanged,
+            "User",
+            user_id,
+            json!({ "unit_memberships": memberships_json(&current_sorted) }),
+            json!({ "unit_memberships": memberships_json(&desired_sorted) }),
+            &context,
+        )
+        .await?;
+        Ok(MutationOutcome {
+            value: target,
+            changed: true,
+            tokens_revoked,
+            audit_event: Some(AuditEvent::UserUnitsChanged),
+        })
+    })
+    .await
+}
+
+/// Admin password reset: new hand-set password (min 8),
+/// `must_change_password` set, every API token revoked, one
+/// `user.password_reset` row with no password material. Reset
+/// of one's own password is not access self-edit and stays
+/// possible for an admin; the self-service change flow is
+/// separate.
+pub async fn reset_user_password(
+    actor: &User,
+    context: &AuditContext,
+    user_id: i64,
+    new_password: &str,
+) -> laravel::Result<MutationOutcome<User>> {
+    if let Err(error) = validate_password(new_password) {
+        return refuse(error);
+    }
+    let password_hash = laravel::hash::make(new_password).await?;
+    let actor_id = actor.id;
+    let context = context.clone();
+    db::transaction(async move |_| {
+        lock_rows("users", &sorted_unique(&[actor_id, user_id])).await?;
+        let (_actor, access) = actor_access(actor_id).await?;
+        if let Err(error) = access.require("manage_users") {
+            return refuse(error);
+        }
+        guard_target_not_admin(&access, user_id).await?;
+        let Some(target) = load_user(user_id).await? else {
+            return refuse(GuardError::UserNotFound);
+        };
+        let had_flag = target.must_change_password;
+        db::table("users")
+            .filter(col("id").eq(user_id))
+            .update(values! {
+                password: String::from(password_hash),
+                must_change_password: true,
+                updated_at: laravel::now(),
+            })
+            .await?;
+        let tokens_revoked = revoke_tokens_of(&[user_id]).await?;
+        record_audit(
+            actor_id,
+            AuditEvent::UserPasswordReset,
+            "User",
+            user_id,
+            json!({ "user_id": user_id, "must_change_password": had_flag }),
+            json!({ "user_id": user_id, "must_change_password": true }),
+            &context,
+        )
+        .await?;
+        let target = load_user(user_id).await?.unwrap_or(target);
+        Ok(MutationOutcome {
+            value: target,
+            changed: true,
+            tokens_revoked,
+            audit_event: Some(AuditEvent::UserPasswordReset),
+        })
+    })
+    .await
+}
+
+/// Deactivate (soft-delete) a user: login and token resolution
+/// already refuse soft-deleted accounts; every API token is
+/// deleted here too, in the same transaction, with one
+/// `user.deactivated` row. Self-deactivation and deactivating
+/// the last active admin are refused.
+pub async fn deactivate_user(
+    actor: &User,
+    context: &AuditContext,
+    user_id: i64,
+) -> laravel::Result<MutationOutcome<User>> {
+    let actor_id = actor.id;
+    let context = context.clone();
+    db::transaction(async move |_| {
+        let (_access, target) = access_mutation_prologue(actor_id, user_id, &["manage_users"]).await?;
+        if target.deleted_at.is_some() {
+            return refuse(GuardError::Conflict {
+                message: "این حساب از قبل غیرفعال است.",
+            });
+        }
+        if user_holds_admin(user_id).await? {
+            ensure_last_admin_survives(user_id).await?;
+        }
+        db::table("users")
+            .filter(col("id").eq(user_id))
+            .update(values! {
+                deleted_at: laravel::now(),
+                updated_at: laravel::now(),
+            })
+            .await?;
+        let tokens_revoked = revoke_tokens_of(&[user_id]).await?;
+        record_audit(
+            actor_id,
+            AuditEvent::UserDeactivated,
+            "User",
+            user_id,
+            json!({ "user_id": user_id, "active": true }),
+            json!({ "user_id": user_id, "active": false }),
+            &context,
+        )
+        .await?;
+        let target = load_user(user_id).await?.unwrap_or(target);
+        Ok(MutationOutcome {
+            value: target,
+            changed: true,
+            tokens_revoked,
+            audit_event: Some(AuditEvent::UserDeactivated),
+        })
+    })
+    .await
+}
+
+/// Restore a deactivated user. Tokens are never revived:
+/// deactivation deleted them, and any stray token rows are
+/// deleted here instead of becoming usable again. One
+/// `user.restored` row.
+pub async fn restore_user(
+    actor: &User,
+    context: &AuditContext,
+    user_id: i64,
+) -> laravel::Result<MutationOutcome<User>> {
+    let actor_id = actor.id;
+    let context = context.clone();
+    db::transaction(async move |_| {
+        lock_rows("users", &sorted_unique(&[actor_id, user_id])).await?;
+        let (_actor, access) = actor_access(actor_id).await?;
+        if let Err(error) = access.require("manage_users") {
+            return refuse(error);
+        }
+        guard_target_not_admin(&access, user_id).await?;
+        let Some(target) = load_user(user_id).await? else {
+            return refuse(GuardError::UserNotFound);
+        };
+        if target.deleted_at.is_none() {
+            return refuse(GuardError::Conflict {
+                message: "این حساب فعال است و نیازی به بازیابی ندارد.",
+            });
+        }
+        db::table("users")
+            .filter(col("id").eq(user_id))
+            .update(values! {
+                deleted_at: Option::<laravel::time::Timestamp>::None,
+                updated_at: laravel::now(),
+            })
+            .await?;
+        let tokens_revoked = revoke_tokens_of(&[user_id]).await?;
+        record_audit(
+            actor_id,
+            AuditEvent::UserRestored,
+            "User",
+            user_id,
+            json!({ "user_id": user_id, "active": false }),
+            json!({ "user_id": user_id, "active": true }),
+            &context,
+        )
+        .await?;
+        let target = load_user(user_id).await?.unwrap_or(target);
+        Ok(MutationOutcome {
+            value: target,
+            changed: true,
+            tokens_revoked,
+            audit_event: Some(AuditEvent::UserRestored),
+        })
+    })
+    .await
+}
+
+// ---------------------------------------------------------------------
+// Role and permission mutations. Roles/permissions are global
+// (no unit scope); the `manage_roles` gate, the ceiling delta
+// and the reservations are the whole guard set.
+// ---------------------------------------------------------------------
+
+/// Full desired role state for create/update: name, Persian
+/// label and the complete permission set.
+pub struct RoleInput {
+    pub name: String,
+    pub label: Option<String>,
+    pub permission_ids: Vec<i64>,
+}
+
+/// Full desired permission state for create/update.
+pub struct PermissionInput {
+    pub name: String,
+    pub label: Option<String>,
+}
+
+async fn named_row_state(table: &str, id: i64) -> laravel::Result<Option<(String, Option<String>)>> {
+    let guard: Option<String> = db::table(table).filter(col("id").eq(id)).value("guard_name").await?;
+    if guard.as_deref() != Some(GUARD) {
+        return Ok(None);
+    }
+    let name: Option<String> = db::table(table).filter(col("id").eq(id)).value("name").await?;
+    let label: Option<String> = db::table(table).filter(col("id").eq(id)).value("label").await?;
+    Ok(name.map(|name| (name, label)))
+}
+
+async fn name_taken(table: &str, name: &str, except_id: Option<i64>) -> laravel::Result<bool> {
+    let ids: Vec<i64> = db::table(table)
+        .filter(col("name").eq(name.to_string()) & col("guard_name").eq(GUARD))
+        .pluck("id")
+        .await?;
+    Ok(ids.iter().any(|id| Some(*id) != except_id))
+}
+
+/// Create a role with its permission set. Needs `manage_roles`;
+/// a non-admin may not use the name `admin`, and every included
+/// permission must pass the ceiling (all of them are additions
+/// against an empty current set). One `role.created` row; no
+/// holders exist yet, so nothing is revoked.
+pub async fn create_role(
+    actor: &User,
+    context: &AuditContext,
+    input: RoleInput,
+) -> laravel::Result<MutationOutcome<Role>> {
+    let actor_id = actor.id;
+    let context = context.clone();
+    db::transaction(async move |_| {
+        lock_rows("users", &[actor_id]).await?;
+        let (_actor, access) = actor_access(actor_id).await?;
+        if let Err(error) = access.require("manage_roles") {
+            return refuse(error);
+        }
+        let name = match validate_name(&input.name) {
+            Ok(name) => name,
+            Err(error) => return refuse(error),
+        };
+        if name == ADMIN_ROLE && !access.is_admin {
+            return refuse(GuardError::AdminReserved);
+        }
+        if name_taken("roles", &name, None).await? {
+            return refuse(GuardError::Conflict {
+                message: "نقشی با این نام از قبل وجود دارد.",
+            });
+        }
+        let permissions = resolve_permissions(&input.permission_ids).await?;
+        let added: BTreeSet<String> = permissions.iter().map(|(_, name)| name.clone()).collect();
+        if let Err(error) = check_permission_ceiling(&access, &added) {
+            return refuse(error);
+        }
+        let label = normalize_label(input.label);
+
+        let registrar = laravel::resolve::<PermissionRegistrar>().await?;
+        let role = registrar.create_role(&name, GUARD, None).await?;
+        db::table("roles")
+            .filter(col("id").eq(role.id))
+            .update(values! { label: label.clone() })
+            .await?;
+        if !permissions.is_empty() {
+            registrar
+                .role(&role)
+                .await?
+                .sync_permissions(permissions.iter().map(|(id, _)| *id).collect::<Vec<_>>())
+                .await?;
+        }
+        let (permission_ids, permission_names) = ids_and_names(&permissions);
+        record_audit(
+            actor_id,
+            AuditEvent::RoleCreated,
+            "Role",
+            role.id,
+            json!({}),
+            json!({
+                "role_id": role.id,
+                "name": name,
+                "label_present": label.is_some(),
+                "permission_ids": permission_ids,
+                "permissions": permission_names,
+            }),
+            &context,
+        )
+        .await?;
+        Ok(MutationOutcome {
+            value: role,
+            changed: true,
+            tokens_revoked: 0,
+            audit_event: Some(AuditEvent::RoleCreated),
+        })
+    })
+    .await
+}
+
+/// Replace a role's name, label and permission set (full-sync).
+/// A non-admin may not edit the `admin` role at all; nobody may
+/// rename it or strip `manage_users`/`manage_roles` from it.
+/// Added permissions pass the ceiling delta, so removing or
+/// keeping permissions above the actor's ceiling is allowed.
+/// Only a permission-set change revokes holders' tokens; a
+/// rename/label edit is neutral. One `role.updated` row.
+pub async fn update_role(
+    actor: &User,
+    context: &AuditContext,
+    role_id: i64,
+    input: RoleInput,
+) -> laravel::Result<MutationOutcome<Role>> {
+    let actor_id = actor.id;
+    let context = context.clone();
+    db::transaction(async move |_| {
+        lock_rows("users", &[actor_id]).await?;
+        lock_rows("roles", &[role_id]).await?;
+        let (_actor, access) = actor_access(actor_id).await?;
+        if let Err(error) = access.require("manage_roles") {
+            return refuse(error);
+        }
+        let Some((current_name, current_label)) = named_row_state("roles", role_id).await? else {
+            return refuse(GuardError::RoleNotFound);
+        };
+        if current_name == ADMIN_ROLE && !access.is_admin {
+            return refuse(GuardError::AdminReserved);
+        }
+        let name = match validate_name(&input.name) {
+            Ok(name) => name,
+            Err(error) => return refuse(error),
+        };
+        if current_name == ADMIN_ROLE && name != ADMIN_ROLE {
+            return refuse(GuardError::ReservedName { name: current_name });
+        }
+        if name == ADMIN_ROLE && current_name != ADMIN_ROLE {
+            return refuse(if access.is_admin {
+                GuardError::ReservedName { name }
+            } else {
+                GuardError::AdminReserved
+            });
+        }
+        if name_taken("roles", &name, Some(role_id)).await? {
+            return refuse(GuardError::Conflict {
+                message: "نقشی با این نام از قبل وجود دارد.",
+            });
+        }
+        let label = normalize_label(input.label);
+        let desired_permissions = resolve_permissions(&input.permission_ids).await?;
+        let current_permission_ids = permission_ids_of_role(role_id).await?;
+        let current_permissions = names_of("permissions", &current_permission_ids).await?;
+        let desired_permission_ids: Vec<i64> = desired_permissions.iter().map(|(id, _)| *id).collect();
+        let permissions_changed = desired_permission_ids != current_permission_ids;
+        if permissions_changed {
+            let added: BTreeSet<String> = desired_permissions
+                .iter()
+                .filter(|(id, _)| !current_permission_ids.contains(id))
+                .map(|(_, name)| name.clone())
+                .collect();
+            if let Err(error) = check_permission_ceiling(&access, &added) {
+                return refuse(error);
+            }
+            if current_name == ADMIN_ROLE {
+                for reserved in RESERVED_PERMISSIONS {
+                    if !desired_permissions.iter().any(|(_, name)| name == reserved) {
+                        return refuse(GuardError::ReservedName {
+                            name: reserved.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+
+        let registrar = laravel::resolve::<PermissionRegistrar>().await?;
+        let role = registrar.find_role(role_id, GUARD, None).await?;
+        if name == current_name && label == current_label && !permissions_changed {
+            return Ok(MutationOutcome::unchanged(role));
+        }
+
+        if name != current_name || label != current_label {
+            db::table("roles")
+                .filter(col("id").eq(role_id))
+                .update(values! {
+                    name: name.clone(),
+                    label: label.clone(),
+                    updated_at: laravel::now(),
+                })
+                .await?;
+        }
+        let mut tokens_revoked = 0;
+        if permissions_changed {
+            let holders = role_holder_ids(role_id).await?;
+            registrar
+                .role(&role)
+                .await?
+                .sync_permissions(desired_permission_ids.clone())
+                .await?;
+            tokens_revoked = revoke_tokens_of(&holders).await?;
+        }
+        let (old_ids, old_names) = ids_and_names(&current_permissions);
+        let (new_ids, new_names) = ids_and_names(&desired_permissions);
+        record_audit(
+            actor_id,
+            AuditEvent::RoleUpdated,
+            "Role",
+            role_id,
+            json!({
+                "role_id": role_id,
+                "name": current_name,
+                "label_present": current_label.is_some(),
+                "permission_ids": old_ids,
+                "permissions": old_names,
+            }),
+            json!({
+                "role_id": role_id,
+                "name": name,
+                "label_present": label.is_some(),
+                "permission_ids": new_ids,
+                "permissions": new_names,
+            }),
+            &context,
+        )
+        .await?;
+        let role = registrar.find_role(role_id, GUARD, None).await?;
+        Ok(MutationOutcome {
+            value: role,
+            changed: true,
+            tokens_revoked,
+            audit_event: Some(AuditEvent::RoleUpdated),
+        })
+    })
+    .await
+}
+
+/// Delete a role. The `admin` role is undeletable by anyone
+/// (a non-admin is refused by the reservation first). Holders
+/// lose the role's permissions, so their tokens are revoked in
+/// the same transaction. One `role.deleted` row.
+pub async fn delete_role(actor: &User, context: &AuditContext, role_id: i64) -> laravel::Result<MutationOutcome<()>> {
+    let actor_id = actor.id;
+    let context = context.clone();
+    db::transaction(async move |_| {
+        lock_rows("users", &[actor_id]).await?;
+        lock_rows("roles", &[role_id]).await?;
+        let (_actor, access) = actor_access(actor_id).await?;
+        if let Err(error) = access.require("manage_roles") {
+            return refuse(error);
+        }
+        let Some((name, label)) = named_row_state("roles", role_id).await? else {
+            return refuse(GuardError::RoleNotFound);
+        };
+        if name == ADMIN_ROLE {
+            return refuse(if access.is_admin {
+                GuardError::ReservedName { name }
+            } else {
+                GuardError::AdminReserved
+            });
+        }
+        let permission_ids = permission_ids_of_role(role_id).await?;
+        let permissions = names_of("permissions", &permission_ids).await?;
+        let holders = role_holder_ids(role_id).await?;
+
+        let registrar = laravel::resolve::<PermissionRegistrar>().await?;
+        let role = registrar.find_role(role_id, GUARD, None).await?;
+        registrar.delete_role(&role).await?;
+        let tokens_revoked = revoke_tokens_of(&holders).await?;
+        let (permission_ids, permission_names) = ids_and_names(&permissions);
+        record_audit(
+            actor_id,
+            AuditEvent::RoleDeleted,
+            "Role",
+            role_id,
+            json!({
+                "role_id": role_id,
+                "name": name,
+                "label_present": label.is_some(),
+                "permission_ids": permission_ids,
+                "permissions": permission_names,
+                "holder_user_ids": holders,
+            }),
+            json!({}),
+            &context,
+        )
+        .await?;
+        Ok(MutationOutcome {
+            value: (),
+            changed: true,
+            tokens_revoked,
+            audit_event: Some(AuditEvent::RoleDeleted),
+        })
+    })
+    .await
+}
+
+/// Create a permission. Admin-role only: a new permission is a
+/// new privilege definition, so `manage_roles` alone is not
+/// enough. One `permission.created` row; nobody holds it yet.
+pub async fn create_permission(
+    actor: &User,
+    context: &AuditContext,
+    input: PermissionInput,
+) -> laravel::Result<MutationOutcome<Permission>> {
+    let actor_id = actor.id;
+    let context = context.clone();
+    db::transaction(async move |_| {
+        lock_rows("users", &[actor_id]).await?;
+        let (_actor, access) = actor_access(actor_id).await?;
+        if !access.is_admin {
+            return refuse(GuardError::PermissionAdminOnly);
+        }
+        let name = match validate_name(&input.name) {
+            Ok(name) => name,
+            Err(error) => return refuse(error),
+        };
+        if name_taken("permissions", &name, None).await? {
+            return refuse(GuardError::Conflict {
+                message: "مجوزی با این نام از قبل وجود دارد.",
+            });
+        }
+        let label = normalize_label(input.label);
+
+        let registrar = laravel::resolve::<PermissionRegistrar>().await?;
+        let permission = registrar.create_permission(&name, GUARD).await?;
+        db::table("permissions")
+            .filter(col("id").eq(permission.id))
+            .update(values! { label: label.clone() })
+            .await?;
+        record_audit(
+            actor_id,
+            AuditEvent::PermissionCreated,
+            "Permission",
+            permission.id,
+            json!({}),
+            json!({
+                "permission_id": permission.id,
+                "name": name,
+                "label_present": label.is_some(),
+            }),
+            &context,
+        )
+        .await?;
+        Ok(MutationOutcome {
+            value: permission,
+            changed: true,
+            tokens_revoked: 0,
+            audit_event: Some(AuditEvent::PermissionCreated),
+        })
+    })
+    .await
+}
+
+/// Replace a permission's name and label. A rename is
+/// admin-role only and revokes every holder's tokens (the
+/// ability projection names permissions); a label-only edit
+/// needs `manage_roles` and revokes nothing. Reserved
+/// permissions are unrenamable by anyone. One
+/// `permission.updated` row.
+pub async fn update_permission(
+    actor: &User,
+    context: &AuditContext,
+    permission_id: i64,
+    input: PermissionInput,
+) -> laravel::Result<MutationOutcome<Permission>> {
+    let actor_id = actor.id;
+    let context = context.clone();
+    db::transaction(async move |_| {
+        lock_rows("users", &[actor_id]).await?;
+        lock_rows("permissions", &[permission_id]).await?;
+        let (_actor, access) = actor_access(actor_id).await?;
+        let Some((current_name, current_label)) = named_row_state("permissions", permission_id).await? else {
+            return refuse(GuardError::PermissionNotFound);
+        };
+        let name = match validate_name(&input.name) {
+            Ok(name) => name,
+            Err(error) => return refuse(error),
+        };
+        let label = normalize_label(input.label);
+        let renamed = name != current_name;
+        if renamed {
+            if RESERVED_PERMISSIONS.contains(&current_name.as_str()) || RESERVED_PERMISSIONS.contains(&name.as_str()) {
+                return refuse(GuardError::ReservedName { name: current_name });
+            }
+            if !access.is_admin {
+                return refuse(GuardError::PermissionAdminOnly);
+            }
+            if name_taken("permissions", &name, Some(permission_id)).await? {
+                return refuse(GuardError::Conflict {
+                    message: "مجوزی با این نام از قبل وجود دارد.",
+                });
+            }
+        } else if let Err(error) = access.require("manage_roles") {
+            return refuse(error);
+        }
+
+        let registrar = laravel::resolve::<PermissionRegistrar>().await?;
+        let permission = registrar.find_permission(permission_id, GUARD).await?;
+        if !renamed && label == current_label {
+            return Ok(MutationOutcome::unchanged(permission));
+        }
+
+        let holders = if renamed {
+            permission_holder_ids(permission_id).await?
+        } else {
+            Vec::new()
+        };
+        db::table("permissions")
+            .filter(col("id").eq(permission_id))
+            .update(values! {
+                name: name.clone(),
+                label: label.clone(),
+                updated_at: laravel::now(),
+            })
+            .await?;
+        let tokens_revoked = revoke_tokens_of(&holders).await?;
+        record_audit(
+            actor_id,
+            AuditEvent::PermissionUpdated,
+            "Permission",
+            permission_id,
+            json!({
+                "permission_id": permission_id,
+                "name": current_name,
+                "label_present": current_label.is_some(),
+            }),
+            json!({
+                "permission_id": permission_id,
+                "name": name,
+                "label_present": label.is_some(),
+            }),
+            &context,
+        )
+        .await?;
+        let permission = registrar.find_permission(permission_id, GUARD).await?;
+        Ok(MutationOutcome {
+            value: permission,
+            changed: true,
+            tokens_revoked,
+            audit_event: Some(AuditEvent::PermissionUpdated),
+        })
+    })
+    .await
+}
+
+/// Delete a permission. Admin-role only, and the reserved
+/// permissions are undeletable by anyone. Every holder —
+/// direct or through a role — has their tokens revoked in the
+/// same transaction. One `permission.deleted` row.
+pub async fn delete_permission(
+    actor: &User,
+    context: &AuditContext,
+    permission_id: i64,
+) -> laravel::Result<MutationOutcome<()>> {
+    let actor_id = actor.id;
+    let context = context.clone();
+    db::transaction(async move |_| {
+        lock_rows("users", &[actor_id]).await?;
+        lock_rows("permissions", &[permission_id]).await?;
+        let (_actor, access) = actor_access(actor_id).await?;
+        let Some((name, label)) = named_row_state("permissions", permission_id).await? else {
+            return refuse(GuardError::PermissionNotFound);
+        };
+        if RESERVED_PERMISSIONS.contains(&name.as_str()) {
+            return refuse(GuardError::ReservedName { name });
+        }
+        if !access.is_admin {
+            return refuse(GuardError::PermissionAdminOnly);
+        }
+        let holders = permission_holder_ids(permission_id).await?;
+
+        let registrar = laravel::resolve::<PermissionRegistrar>().await?;
+        let permission = registrar.find_permission(permission_id, GUARD).await?;
+        registrar.delete_permission(&permission).await?;
+        let tokens_revoked = revoke_tokens_of(&holders).await?;
+        record_audit(
+            actor_id,
+            AuditEvent::PermissionDeleted,
+            "Permission",
+            permission_id,
+            json!({
+                "permission_id": permission_id,
+                "name": name,
+                "label_present": label.is_some(),
+                "holder_user_ids": holders,
+            }),
+            json!({}),
+            &context,
+        )
+        .await?;
+        Ok(MutationOutcome {
+            value: (),
+            changed: true,
+            tokens_revoked,
+            audit_event: Some(AuditEvent::PermissionDeleted),
+        })
+    })
+    .await
+}

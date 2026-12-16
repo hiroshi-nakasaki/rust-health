@@ -724,7 +724,7 @@ holders fail that gate). The Dart smoke constructs `TicketsApi`.
 No ticket read/create endpoint yet (tasks 3 and 4). Tests in
 `tests/api_tickets.rs`; 256 tests green.
 
-## User/role management section (tasks 1–2 of 12 done; tickets paused)
+## User/role management section (tasks 1–3 of 12 done; tickets paused)
 
 Hiroshi redirected on 2026-12-15: tickets pause after task 2 of
 14 and user/role management (backlog section 8) is the current
@@ -784,9 +784,79 @@ documented = implemented + the explicit `PLANNED` list in
 `tests/api_contract.rs`, no overlap, no gap, spec `x-planned`
 markers equal to that list, planned routes still answering the
 unknown-route 404 envelope — and each implementation task
-removes its entries from `PLANNED` as its handler lands. No
-handler, RoleGuard, service or `must_change_password` migration
-yet (task 3 of 12).
+removes its entries from `PLANNED` as its handler lands. No handler yet — the service layer is task 3 below.
 Tests in `tests/api_contract.rs` (14) and
 `tests/api_ability_gate.rs`; 260 tests green (from 256 at
 tickets task 2), clippy and fmt clean.
+
+Task 3 built the shared service layer and guards in
+`src/support/user_role_management.rs` — the one mutation path
+tasks 5–8 (API) and 10–11 (web) must call; never mutate
+roles/permissions/users for this section anywhere else.
+Functions: `create_user` (person + hand-set password, at
+least one role, `must_change_password = true`), `update_user`
+(settings only, neutral), `sync_user_roles`,
+`sync_user_permissions`, `sync_user_units` (explicit
+responsible/staff + primary, primary written only through
+`User::set_primary_unit`), `reset_user_password`,
+`deactivate_user`, `restore_user`, `create_role` /
+`update_role` / `delete_role`, `create_permission` /
+`update_permission` / `delete_permission`. Each takes the
+actor `&User` plus an `AuditContext` (ip/user-agent) and
+returns `MutationOutcome<T>` (`changed`, `tokens_revoked`,
+`audit_event`); a no-op sync is `changed: false` with no
+audit row and no revocation. Organizational scope is NOT
+checked in the service — handlers resolve scope first
+(out-of-scope target is the identical 404) — and step-up is
+not executed there either: `requires_step_up(StepUpAction)`
+is the shared pure decision handlers consult (create,
+privilege addition, reset, deactivate) before calling.
+Guards are judged in the mutation transaction on
+`FOR UPDATE` locked rows from fresh state, refusals are
+typed `GuardError` variants carried in `laravel::Error`
+(downcast to recover; `api_code()` maps to ADR-2, guards are
+403 `AUTH_FORBIDDEN`): delegation-ceiling delta (non-admin
+adds only privilege they hold — direct/in-role permission in
+their effective set, a role they hold or whose permissions
+they all hold; neutral/removing edits above the ceiling
+allowed), admin reservation (non-admin: no create/edit/
+delete/assign of `admin`, no edit/reset/deactivate/restore
+of its holder), `admin` role and `manage_users`/
+`manage_roles` undeletable/unrenamable by anyone and
+unstrippable from the `admin` role, permission
+create/delete/rename admin-role only (label edit under
+`manage_roles`), no self-edit of own roles/direct
+permissions/unit memberships/deactivation even for admins,
+last active admin survives (admin role + assignment + holder
+rows locked before the count; two concurrent deactivations
+of the two admins have exactly one winner — a sequential
+last-admin refusal is unreachable by design, since a
+distinct admin actor plus an admin target is already two
+active admins). Actor permission gates are re-checked in the
+service (privilege assignment is the dual
+`manage_users` + `manage_roles` gate; a deactivated actor is
+refused). Every mutation writes exactly one `activity_logs`
+row in the same transaction via the central `record_audit`
+helper (14 events `user.created/updated/password_reset/
+deactivated/restored/roles_changed/permissions_changed/
+units_changed`, `role.created/updated/deleted`,
+`permission.created/updated/deleted`; old/new from ids and
+role/permission names and booleans only — never password,
+full `n_code`, settings or label content; append-only, no
+log reading until task 11). Effective changes call
+`api_tokens::revoke_all_for_access_change` for affected
+users in the same transaction (user role/direct-permission/
+unit change, held role's permission change, held
+role/permission deletion, permission rename, password
+reset, deactivation); neutral edits (label, non-reserved
+role rename, settings) revoke nothing; restore deletes
+stray token rows instead of reviving any. Migration
+`000012` adds `users.must_change_password` (boolean, default
+false; `User` field `#[default]`, factory leaves it false);
+creation and admin reset set it, enforcement is task 9, so
+login behavior is unchanged. No handler/UI/endpoint in this
+task; PLANNED untouched. Tests in
+`tests/user_role_management.rs` (13 new, 273 total; the
+database tests need Postgres and run in CI — this VM has
+none, so locally only compilation, clippy, fmt and the pure
+guard test run).

@@ -26,6 +26,15 @@ pub struct User {
     /// Free-form per-user preferences (h-dashboard casts this to array).
     /// Stored as `jsonb`; `None` means "no preferences saved yet".
     pub settings: Option<serde_json::Value>,
+    /// Set when an admin created the account or reset the password
+    /// by hand (user/role management task 3 of 12): the handed-over
+    /// password must not become permanent. The service layer sets
+    /// it; enforcement (web redirect, API 403
+    /// `PASSWORD_CHANGE_REQUIRED`) is task 9 of 12, so nothing
+    /// reads it yet. Database default `false`; `create!` may omit
+    /// it, and the factory leaves it `false`.
+    #[default]
+    pub must_change_password: bool,
     #[serde(skip)]
     pub remember_token: Option<RememberToken>,
     /// Soft delete, as in h-dashboard. laravel-rust 0.1.4 has no
