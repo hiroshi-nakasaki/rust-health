@@ -43,11 +43,10 @@ const TESTING_ONLY_ROUTES: [(&str, &str); 0] = [];
 /// them may be routed yet, and every other documented operation
 /// must be routed. Remove an entry in the task that implements
 /// it (and drop its `x-planned` markers in the spec).
-const PLANNED: [(&str, &str); 23] = [
-    // Create (task 5 of 12), edit/lifecycle (task 6 of 12).
-    // (Users read — list, person-candidates, show — landed in
-    // task 4 of 12 and left this list.)
-    ("post", "/api/v1/users"),
+const PLANNED: [(&str, &str); 22] = [
+    // Edit/lifecycle (task 6 of 12). (Users read — list,
+    // person-candidates, show — landed in task 4 of 12 and
+    // create in task 5 of 12; both left this list.)
     ("put", "/api/v1/users/{id}"),
     ("post", "/api/v1/users/{id}/reset-password"),
     ("post", "/api/v1/users/{id}/deactivate"),
@@ -283,8 +282,8 @@ async fn planned_operations_still_answer_the_unknown_route_404(app: Application)
     // answers with the ADR-2 `RESOURCE_NOT_FOUND` envelope and
     // no extra keys: 404 like any unknown v1 path, or 405 when
     // the path itself is already routed for another method
-    // (since task 4 of 12, `POST /users` and `PUT /users/{id}`
-    // share their path with the implemented GETs). The
+    // (since tasks 4–5 of 12, `PUT /users/{id}` shares its
+    // path with the implemented GET). The
     // implementation task for each entry replaces this probe for
     // its routes with real-endpoint tests.
     for (method, path) in PLANNED {
@@ -844,16 +843,16 @@ fn every_429_documents_retry_after() {
 }
 
 #[test]
-fn idempotency_and_if_match_live_only_on_the_planned_writes() {
+fn idempotency_and_if_match_live_only_on_their_writes() {
     // Task 9 reserved Idempotency-Key/If-Match + 409/412 with no
     // operation using them. User/role management task 2 of 12
     // moves them into the planned contract: Idempotency-Key on
     // POST /users and POST /roles only, If-Match on the user/role
     // edits (PUT /users/{id}, PATCH /roles/{role_id} and the
-    // role-permissions replace) only, and 409/412 answers only
-    // on planned operations. No implemented operation reads
-    // either header or answers either status yet; each header
-    // starts being honoured when its operation is implemented.
+    // role-permissions replace) only. Task 5 of 12 implements
+    // POST /users, so its 409 (already-has-an-account and the
+    // idempotency conflict) is the one implemented 409; 412
+    // stays planned-only until an edit lands.
     let spec = spec();
     assert!(
         get(&spec, "x-reserved-contract").is_none(),
@@ -884,10 +883,14 @@ fn idempotency_and_if_match_live_only_on_the_planned_writes() {
         }
         if !is_planned {
             let responses = required(&operation, "responses");
-            for status in ["409", "412"] {
+            assert!(
+                get(responses, "412").is_none(),
+                "{method} {path} is implemented but answers planned-only 412"
+            );
+            if (method.as_str(), path.as_str()) != ("post", "/api/v1/users") {
                 assert!(
-                    get(responses, status).is_none(),
-                    "{method} {path} is implemented but answers planned-only {status}"
+                    get(responses, "409").is_none(),
+                    "{method} {path} is implemented but answers 409 outside user creation"
                 );
             }
         }

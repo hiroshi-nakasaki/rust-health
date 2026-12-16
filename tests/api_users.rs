@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use app::models::{Person, Unit, UnitType, User, UserUnit};
-use app::support::api_tokens::{self, PERSONS_READ, USERS_READ};
+use app::models::{ActivityLog, Person, Unit, UnitType, User, UserUnit};
+use app::support::api_tokens::{self, PERSONS_READ, ROLES_WRITE, USERS_READ, USERS_WRITE};
 use app::support::national_code;
 use laravel::db::{self, col, values};
 use laravel::model::{create, joined};
@@ -23,6 +23,11 @@ use spatie_permission::PermissionRegistrar;
 // excludes a person with a soft-deleted account too (restore,
 // don't recreate). Every request carries a real token
 // (`.token(...)`); `acting_as` appears only to pin fail-closed.
+//
+// Task 5 of 12 adds `POST /api/v1/users` behind the dual
+// write gate, with step-up, person/unit scope, the delegation
+// ceiling and `Idempotency-Key` replay, delegating to the
+// task-3 service layer.
 
 const USER_KEYS: [&str; 11] = [
     "created_at",
@@ -675,6 +680,608 @@ async fn person_candidates_are_in_scope_persons_without_any_account(app: Applica
             .await;
         assert_validation(&response, field);
     }
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------
+// Task 5 of 12: POST /api/v1/users (createUser).
+// ---------------------------------------------------------------------
+
+/// The fully-authorized creator: both write abilities and both
+/// permissions, plus the privileges the happy path grants
+/// (`expert` holds create_ticket + view_assigned_tickets; the
+/// direct grant is organization) so the ceiling passes.
+async fn creator() -> laravel::Result<(User, String)> {
+    user_with_token(
+        &[
+            "manage_users",
+            "manage_roles",
+            "create_ticket",
+            "view_assigned_tickets",
+            "organization",
+        ],
+        &[USERS_WRITE, ROLES_WRITE],
+    )
+    .await
+}
+
+async fn role_id(name: &str) -> laravel::Result<i64> {
+    let id: Option<i64> = db::table("roles").filter(col("name").eq(name)).value("id").await?;
+    Ok(id.expect("role is seeded"))
+}
+
+async fn permission_id(name: &str) -> laravel::Result<i64> {
+    let id: Option<i64> = db::table("permissions")
+        .filter(col("name").eq(name))
+        .value("id")
+        .await?;
+    Ok(id.expect("permission is seeded"))
+}
+
+/// A valid create body for `person_id` granting `role_ids`;
+/// the caller's password is `make_account`'s "password".
+fn create_body(person_id: i64, role_ids: &[i64]) -> serde_json::Value {
+    json!({
+        "person_id": person_id,
+        "password": "initial-password",
+        "role_ids": role_ids,
+        "current_password": "password",
+    })
+}
+
+async fn account_count(person: &Person) -> laravel::Result<u64> {
+    db::table("users")
+        .filter(col("n_code").eq(person.n_code.clone()))
+        .count()
+        .await
+}
+
+async fn user_created_audits() -> laravel::Result<Vec<ActivityLog>> {
+    Ok(ActivityLog::query()
+        .get()
+        .await?
+        .into_iter()
+        .filter(|row| row.activity_type == "user.created")
+        .collect())
+}
+
+fn assert_scope_invalid(response: &TestResponse) {
+    response.assert_status(422);
+    let body = response.json();
+    assert_eq!(body["code"], "SCOPE_INVALID");
+    assert!(
+        body["errors"]["units"]
+            .as_array()
+            .is_some_and(|messages| !messages.is_empty()),
+        "errors.units names the field: {body}"
+    );
+}
+
+#[laravel::test]
+async fn create_returns_the_exact_dto_and_writes_one_audit_row(app: Application) -> laravel::Result<()> {
+    let (caller, token) = creator().await?;
+    let root = make_unit("root-unit").await?;
+    let child = make_unit_under("child-unit", root.id).await?;
+    attach_to(&caller, root.id, "staff").await?;
+
+    let person = make_person("ali", "zarei", Some(child.id)).await?;
+    let expert = role_id("expert").await?;
+    let organization = permission_id("organization").await?;
+    let mut body = create_body(person.id, &[expert]);
+    body["direct_permission_ids"] = json!([organization]);
+    body["units"] = json!([
+        { "unit_id": root.id, "role": "staff" },
+        { "unit_id": child.id, "role": "responsible", "is_primary": true },
+    ]);
+
+    let response = app.post("/api/v1/users").token(&token).json(body).await;
+    response.assert_status(201);
+    let etag = response.header("etag").expect("create carries an ETag");
+    assert!(etag.starts_with('"') && etag.ends_with('"'), "ETag is quoted: {etag}");
+    let body = response.json();
+    assert_eq!(body.as_object().unwrap().len(), 1, "create is exactly {{data}}");
+    let data = &body["data"];
+    assert_keys(data, &USER_KEYS);
+    assert_eq!(data["person_id"], person.id);
+    assert_eq!(data["name"], "ali zarei");
+    assert_eq!(data["n_code"], national_code::mask_national_code(&person.n_code));
+    assert_eq!(data["is_active"], true);
+    assert_eq!(data["must_change_password"], true);
+    assert_eq!(data["roles"].as_array().unwrap().len(), 1);
+    assert_keys(&data["roles"][0], &["id", "label", "name"]);
+    assert_eq!(data["roles"][0]["id"], expert);
+    assert_eq!(data["roles"][0]["name"], "expert");
+    assert_eq!(data["direct_permissions"].as_array().unwrap().len(), 1);
+    assert_keys(&data["direct_permissions"][0], &["id", "label", "name"]);
+    assert_eq!(data["direct_permissions"][0]["name"], "organization");
+    assert_eq!(
+        data["units"],
+        json!([
+            { "id": root.id, "name": "root-unit", "role": "staff", "is_primary": false },
+            { "id": child.id, "name": "child-unit", "role": "responsible", "is_primary": true },
+        ])
+    );
+    assert!(
+        !response.text().contains(&person.n_code),
+        "full n_code leaked in create"
+    );
+    assert!(
+        !response.text().contains("initial-password"),
+        "initial password leaked in create"
+    );
+    assert!(
+        !response.text().contains("\"password\":"),
+        "password key leaked in create"
+    );
+
+    // The handed-over password is the account's password
+    // (bcrypt, verified like login does).
+    let created = User::query()
+        .filter(User::n_code.eq(person.n_code.clone()))
+        .first()
+        .await?
+        .expect("account exists");
+    assert_eq!(data["id"], created.id);
+    assert!(laravel::hash::check("initial-password", &created.password).await);
+    assert!(!laravel::hash::check("wrong-password", &created.password).await);
+    assert_eq!(account_count(&person).await?, 1);
+
+    // Exactly one audit row, by the caller, on the new user,
+    // carrying ids and names only — never the password or the
+    // full national code.
+    let audits = user_created_audits().await?;
+    assert_eq!(audits.len(), 1);
+    assert_eq!(audits[0].user_id, Some(caller.id));
+    assert_eq!(audits[0].subject_id, Some(created.id));
+    let serialized = format!("{:?} {:?}", audits[0].old_values, audits[0].new_values);
+    assert!(!serialized.contains("initial-password"), "audit carries the password");
+    assert!(!serialized.contains(&person.n_code), "audit carries the full n_code");
+
+    // Optional fields omitted entirely: no direct permissions,
+    // no memberships; a single membership without an explicit
+    // primary becomes primary (the service rule).
+    let second = make_person("sara", "amini", Some(root.id)).await?;
+    let user_role = role_id("user").await?;
+    let response = app
+        .post("/api/v1/users")
+        .token(&token)
+        .json(create_body(second.id, &[user_role]))
+        .await;
+    response.assert_status(201);
+    assert_eq!(response.json()["data"]["direct_permissions"], json!([]));
+    assert_eq!(response.json()["data"]["units"], json!([]));
+
+    let third = make_person("reza", "karimi", Some(root.id)).await?;
+    let mut body = create_body(third.id, &[user_role]);
+    body["units"] = json!([{ "unit_id": child.id, "role": "staff" }]);
+    let response = app.post("/api/v1/users").token(&token).json(body).await;
+    response.assert_status(201);
+    assert_eq!(
+        response.json()["data"]["units"],
+        json!([{ "id": child.id, "name": "child-unit", "role": "staff", "is_primary": true }])
+    );
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn create_needs_both_write_gates(app: Application) -> laravel::Result<()> {
+    let root = make_unit("root-unit").await?;
+    let person = make_person("ali", "zarei", Some(root.id)).await?;
+    let user_role = role_id("user").await?;
+    let body = create_body(person.id, &[user_role]);
+
+    // Each half of each gate missing in turn: abilities
+    // without permissions, one permission only, permissions
+    // without one (or either) ability, read abilities instead
+    // of write. All 403, and no account is created.
+    for (permissions, abilities) in [
+        (&[][..], &[USERS_WRITE, ROLES_WRITE][..]),
+        (&["manage_users"][..], &[USERS_WRITE, ROLES_WRITE][..]),
+        (&["manage_roles"][..], &[USERS_WRITE, ROLES_WRITE][..]),
+        (&["manage_users", "manage_roles"][..], &[USERS_WRITE][..]),
+        (&["manage_users", "manage_roles"][..], &[ROLES_WRITE][..]),
+        (&["manage_users", "manage_roles"][..], &[][..]),
+        (&["manage_users", "manage_roles"][..], &[USERS_READ, "roles:read"][..]),
+    ] {
+        let (caller, token) = user_with_token(permissions, abilities).await?;
+        attach_to(&caller, root.id, "staff").await?;
+        grant(&caller, &["create_ticket"]).await?;
+        assert_envelope(
+            &app.post("/api/v1/users").token(&token).json(body.clone()).await,
+            403,
+            "AUTH_FORBIDDEN",
+        );
+    }
+    assert_eq!(account_count(&person).await?, 0);
+
+    // No token at all: the guard's generic 401.
+    assert_envelope(
+        &app.post("/api/v1/users").json(body.clone()).await,
+        401,
+        "AUTH_UNAUTHENTICATED",
+    );
+
+    // acting_as without a current token fails closed, even
+    // fully authorized and in scope.
+    let (caller, _token) = creator().await?;
+    attach_to(&caller, root.id, "staff").await?;
+    assert_envelope(
+        &app.post("/api/v1/users").acting_as(&caller).json(body).await,
+        403,
+        "AUTH_FORBIDDEN",
+    );
+    assert_eq!(account_count(&person).await?, 0);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn create_person_scope_is_fail_closed_and_existing_accounts_conflict(app: Application) -> laravel::Result<()> {
+    let (caller, token) = creator().await?;
+    let root = make_unit("root-unit").await?;
+    let outside_unit = make_unit("outside-unit").await?;
+    attach_to(&caller, root.id, "staff").await?;
+    let user_role = role_id("user").await?;
+
+    // Out of scope, no unit and missing are the identical 404.
+    let outside = make_person("ali", "outside", Some(outside_unit.id)).await?;
+    let no_unit = make_person("mina", "nounit", None).await?;
+    let expected = assert_envelope(
+        &app.post("/api/v1/users")
+            .token(&token)
+            .json(create_body(outside.id, &[user_role]))
+            .await,
+        404,
+        "RESOURCE_NOT_FOUND",
+    );
+    for person_id in [no_unit.id, 999_999_999] {
+        assert_eq!(
+            assert_envelope(
+                &app.post("/api/v1/users")
+                    .token(&token)
+                    .json(create_body(person_id, &[user_role]))
+                    .await,
+                404,
+                "RESOURCE_NOT_FOUND",
+            ),
+            expected,
+            "identical 404 for person {person_id}"
+        );
+    }
+    assert_eq!(account_count(&outside).await?, 0);
+
+    // An active account conflicts; so does a soft-deleted one
+    // (restore, don't recreate).
+    let active = make_person("sara", "amini", Some(root.id)).await?;
+    make_account(&active).await?;
+    assert_envelope(
+        &app.post("/api/v1/users")
+            .token(&token)
+            .json(create_body(active.id, &[user_role]))
+            .await,
+        409,
+        "CONFLICT",
+    );
+    let deleted = make_person("omar", "deleted", Some(root.id)).await?;
+    let deleted_account = make_account(&deleted).await?;
+    soft_delete(&deleted_account).await?;
+    assert_envelope(
+        &app.post("/api/v1/users")
+            .token(&token)
+            .json(create_body(deleted.id, &[user_role]))
+            .await,
+        409,
+        "CONFLICT",
+    );
+    assert_eq!(account_count(&active).await?, 1);
+    assert_eq!(account_count(&deleted).await?, 1);
+    assert_eq!(user_created_audits().await?.len(), 0);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn create_respects_the_delegation_ceiling(app: Application) -> laravel::Result<()> {
+    // A non-admin creator holding only the dual gate plus
+    // create_ticket: the `user` role is within the ceiling,
+    // everything above it is not.
+    let (caller, token) = user_with_token(
+        &["manage_users", "manage_roles", "create_ticket"],
+        &[USERS_WRITE, ROLES_WRITE],
+    )
+    .await?;
+    let root = make_unit("root-unit").await?;
+    attach_to(&caller, root.id, "staff").await?;
+    let person = make_person("ali", "zarei", Some(root.id)).await?;
+
+    // A role whose permissions the caller does not all hold.
+    let unit_manager = role_id("unit_manager").await?;
+    assert_envelope(
+        &app.post("/api/v1/users")
+            .token(&token)
+            .json(create_body(person.id, &[unit_manager]))
+            .await,
+        403,
+        "AUTH_FORBIDDEN",
+    );
+
+    // The admin role, reserved for admins.
+    let admin = role_id("admin").await?;
+    assert_envelope(
+        &app.post("/api/v1/users")
+            .token(&token)
+            .json(create_body(person.id, &[admin]))
+            .await,
+        403,
+        "AUTH_FORBIDDEN",
+    );
+
+    // A direct permission the caller does not hold.
+    let user_role = role_id("user").await?;
+    let manage_hardware = permission_id("manage_hardware").await?;
+    let mut body = create_body(person.id, &[user_role]);
+    body["direct_permission_ids"] = json!([manage_hardware]);
+    assert_envelope(
+        &app.post("/api/v1/users").token(&token).json(body).await,
+        403,
+        "AUTH_FORBIDDEN",
+    );
+
+    assert_eq!(account_count(&person).await?, 0);
+    assert_eq!(user_created_audits().await?.len(), 0);
+
+    // Within the ceiling the same person is created.
+    let response = app
+        .post("/api/v1/users")
+        .token(&token)
+        .json(create_body(person.id, &[user_role]))
+        .await;
+    response.assert_status(201);
+    assert_eq!(account_count(&person).await?, 1);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn create_step_up_and_validation(app: Application) -> laravel::Result<()> {
+    let (caller, token) = creator().await?;
+    let root = make_unit("root-unit").await?;
+    attach_to(&caller, root.id, "staff").await?;
+    let person = make_person("ali", "zarei", Some(root.id)).await?;
+    let user_role = role_id("user").await?;
+
+    // Step-up missing, empty and wrong are all the same 403
+    // (never a 422), and no account is created.
+    for current in [None, Some(""), Some("wrong-password")] {
+        let mut body = create_body(person.id, &[user_role]);
+        match current {
+            Some(current) => body["current_password"] = json!(current),
+            None => {
+                body.as_object_mut().unwrap().remove("current_password");
+            }
+        }
+        assert_envelope(
+            &app.post("/api/v1/users").token(&token).json(body).await,
+            403,
+            "STEP_UP_REQUIRED",
+        );
+    }
+    assert_eq!(account_count(&person).await?, 0);
+
+    // Structural validation names each field in one 422.
+    let cases: Vec<(serde_json::Value, &str)> = vec![
+        (
+            json!({ "person_id": person.id, "password": "short", "role_ids": [user_role], "current_password": "password" }),
+            "password",
+        ),
+        (
+            json!({ "person_id": person.id, "password": "initial-password", "role_ids": [], "current_password": "password" }),
+            "role_ids",
+        ),
+        (
+            json!({ "person_id": person.id, "password": "initial-password", "role_ids": [user_role, user_role], "current_password": "password" }),
+            "role_ids",
+        ),
+        (
+            json!({ "person_id": 0, "password": "initial-password", "role_ids": [user_role], "current_password": "password" }),
+            "person_id",
+        ),
+        (
+            json!({ "person_id": "1", "password": "initial-password", "role_ids": [user_role], "current_password": "password" }),
+            "person_id",
+        ),
+        (
+            json!({ "person_id": person.id, "password": "initial-password", "role_ids": [user_role], "direct_permission_ids": [1, 1], "current_password": "password" }),
+            "direct_permission_ids",
+        ),
+        (
+            json!({ "person_id": person.id, "password": "initial-password", "role_ids": [user_role], "current_password": "password", "is_admin": true }),
+            "is_admin",
+        ),
+        (
+            json!({ "password": "initial-password", "role_ids": [user_role], "current_password": "password" }),
+            "person_id",
+        ),
+    ];
+    for (body, field) in cases {
+        assert_validation(&app.post("/api/v1/users").token(&token).json(body).await, field);
+    }
+    assert_eq!(account_count(&person).await?, 0);
+    assert_eq!(user_created_audits().await?.len(), 0);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn create_unknown_role_or_permission_rolls_back(app: Application) -> laravel::Result<()> {
+    let (caller, token) = creator().await?;
+    let root = make_unit("root-unit").await?;
+    attach_to(&caller, root.id, "staff").await?;
+    let person = make_person("ali", "zarei", Some(root.id)).await?;
+    let user_role = role_id("user").await?;
+
+    assert_envelope(
+        &app.post("/api/v1/users")
+            .token(&token)
+            .json(create_body(person.id, &[999_999_999]))
+            .await,
+        404,
+        "ROLE_NOT_FOUND",
+    );
+
+    let mut body = create_body(person.id, &[user_role]);
+    body["direct_permission_ids"] = json!([999_999_999]);
+    assert_envelope(
+        &app.post("/api/v1/users").token(&token).json(body).await,
+        404,
+        "PERMISSION_NOT_FOUND",
+    );
+
+    // Nothing was written: no account, no audit row.
+    assert_eq!(account_count(&person).await?, 0);
+    assert_eq!(user_created_audits().await?.len(), 0);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn create_unit_membership_scope(app: Application) -> laravel::Result<()> {
+    let (caller, token) = creator().await?;
+    let root = make_unit("root-unit").await?;
+    let child = make_unit_under("child-unit", root.id).await?;
+    let outside_unit = make_unit("outside-unit").await?;
+    let inactive = make_unit("inactive-unit").await?;
+    db::table("units")
+        .filter(col("id").eq(inactive.id))
+        .update(values! { is_active: false })
+        .await?;
+    attach_to(&caller, root.id, "staff").await?;
+    let person = make_person("ali", "zarei", Some(root.id)).await?;
+    let user_role = role_id("user").await?;
+
+    let with_units = |units: serde_json::Value| {
+        let mut body = create_body(person.id, &[user_role]);
+        body["units"] = units;
+        body
+    };
+
+    // Unknown and inactive units are the same 422.
+    for units in [
+        json!([{ "unit_id": 999_999_999, "role": "staff" }]),
+        json!([{ "unit_id": inactive.id, "role": "staff" }]),
+        // Duplicate unit, and more than one primary.
+        json!([
+            { "unit_id": child.id, "role": "staff" },
+            { "unit_id": child.id, "role": "responsible" },
+        ]),
+        json!([
+            { "unit_id": root.id, "role": "staff", "is_primary": true },
+            { "unit_id": child.id, "role": "staff", "is_primary": true },
+        ]),
+    ] {
+        assert_scope_invalid(&app.post("/api/v1/users").token(&token).json(with_units(units)).await);
+    }
+
+    // An existing active unit beyond the caller's authority.
+    assert_envelope(
+        &app.post("/api/v1/users")
+            .token(&token)
+            .json(with_units(json!([{ "unit_id": outside_unit.id, "role": "staff" }])))
+            .await,
+        403,
+        "SCOPE_OUT_OF_AUTHORITY",
+    );
+
+    // A malformed membership is a plain validation 422.
+    assert_validation(
+        &app.post("/api/v1/users")
+            .token(&token)
+            .json(with_units(json!([{ "unit_id": child.id, "role": "boss" }])))
+            .await,
+        "units",
+    );
+
+    assert_eq!(account_count(&person).await?, 0);
+    assert_eq!(user_created_audits().await?.len(), 0);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn create_idempotency_replay_conflict_and_expiry(app: Application) -> laravel::Result<()> {
+    let (caller, token) = creator().await?;
+    let root = make_unit("root-unit").await?;
+    attach_to(&caller, root.id, "staff").await?;
+    let person = make_person("ali", "zarei", Some(root.id)).await?;
+    let user_role = role_id("user").await?;
+    let body = create_body(person.id, &[user_role]);
+
+    let first = app
+        .post("/api/v1/users")
+        .token(&token)
+        .header("idempotency-key", "create-ali-0001")
+        .json(body.clone())
+        .await;
+    first.assert_status(201);
+    let first_etag = first.header("etag").expect("ETag").to_string();
+
+    // Same key, same body: the same 201, byte for byte in the
+    // DTO, with no second account or audit row.
+    let replay = app
+        .post("/api/v1/users")
+        .token(&token)
+        .header("idempotency-key", "create-ali-0001")
+        .json(body.clone())
+        .await;
+    replay.assert_status(201);
+    assert_eq!(replay.json(), first.json());
+    assert_eq!(replay.header("etag"), Some(first_etag.as_str()));
+    assert_eq!(account_count(&person).await?, 1);
+    assert_eq!(user_created_audits().await?.len(), 1);
+
+    // Same key, different body: 409, still one account.
+    let mut different = body.clone();
+    different["password"] = json!("another-password");
+    assert_envelope(
+        &app.post("/api/v1/users")
+            .token(&token)
+            .header("idempotency-key", "create-ali-0001")
+            .json(different)
+            .await,
+        409,
+        "CONFLICT",
+    );
+    assert_eq!(account_count(&person).await?, 1);
+
+    // A malformed key is a 422 before anything is created.
+    let second = make_person("sara", "amini", Some(root.id)).await?;
+    assert_validation(
+        &app.post("/api/v1/users")
+            .token(&token)
+            .header("idempotency-key", "short")
+            .json(create_body(second.id, &[user_role]))
+            .await,
+        "idempotency_key",
+    );
+    assert_eq!(account_count(&second).await?, 0);
+
+    // After the 24-hour retention the key is free again, even
+    // for a different body.
+    db::table("idempotency_keys")
+        .filter(col("user_id").eq(caller.id))
+        .update(values! { expires_at: laravel::now() - laravel::time::ToSpan::hours(1) })
+        .await?;
+    let reused = app
+        .post("/api/v1/users")
+        .token(&token)
+        .header("idempotency-key", "create-ali-0001")
+        .json(create_body(second.id, &[user_role]))
+        .await;
+    reused.assert_status(201);
+    assert_eq!(account_count(&second).await?, 1);
+    assert_eq!(user_created_audits().await?.len(), 2);
 
     Ok(())
 }

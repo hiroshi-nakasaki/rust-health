@@ -4,7 +4,9 @@ use serde_json::json;
 
 use crate::http::handlers::api;
 use crate::http::middleware::{require_api_access, require_api_rate_limit};
-use crate::support::api_tokens::{ApiTokenGuard, PERSONS_READ, TICKETS_WRITE, UNITS_READ, USERS_READ};
+use crate::support::api_tokens::{
+    ApiTokenGuard, PERSONS_READ, ROLES_WRITE, TICKETS_WRITE, UNITS_READ, USERS_READ, USERS_WRITE,
+};
 
 pub fn routes(route: &mut Router) {
     // Outside v1 and untouched by the ADR-2 envelope (ADR-1).
@@ -34,7 +36,12 @@ pub fn routes(route: &mut Router) {
     // users group behind
     // `require_api_access(USERS_READ, ["manage_users"])`; the
     // literal `/users/person-candidates` is declared before
-    // `/users/{id}` so it is never read as a user id.
+    // `/users/{id}` so it is never read as a user id. Task 5
+    // of 12 adds `POST /users` behind BOTH write gates stacked
+    // (`USERS_WRITE` + `manage_users` and `ROLES_WRITE` +
+    // `manage_roles`): creating an account assigns roles and
+    // direct permissions, which is privilege assignment, so
+    // either gate alone refusing is a 403.
     // Errors under
     // `/api/v1` render the ADR-2 envelope via
     // `support::api_error::respond` (registered in `src/app.rs`),
@@ -65,6 +72,10 @@ pub fn routes(route: &mut Router) {
                 route
                     .get("/users", api::users_index)
                     .middleware(require_api_access(USERS_READ, &["manage_users"]));
+                route
+                    .post("/users", api::users_create)
+                    .middleware(require_api_access(USERS_WRITE, &["manage_users"]))
+                    .middleware(require_api_access(ROLES_WRITE, &["manage_roles"]));
                 route
                     .get("/users/person-candidates", api::users_person_candidates)
                     .middleware(require_api_access(USERS_READ, &["manage_users"]));

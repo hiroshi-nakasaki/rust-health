@@ -724,7 +724,7 @@ holders fail that gate). The Dart smoke constructs `TicketsApi`.
 No ticket read/create endpoint yet (tasks 3 and 4). Tests in
 `tests/api_tickets.rs`; 256 tests green.
 
-## User/role management section (tasks 1–4 of 12 done; tickets paused)
+## User/role management section (tasks 1–5 of 12 done; tickets paused)
 
 Hiroshi redirected on 2026-12-15: tickets pause after task 2 of
 14 and user/role management (backlog section 8) is the current
@@ -943,3 +943,67 @@ shortcut, gate on all three routes, pagination shape and
 strict 422s, search/filters/sorts and their 422s,
 person-candidates incl. soft-deleted exclusion and the
 literal route; 279 total), clippy and fmt clean.
+
+Task 5 added `POST /api/v1/users` (`users_create` in
+`src/http/handlers/api.rs`, route in `src/routes/api.rs`
+with BOTH write gates stacked as two `require_api_access`
+middlewares — `USERS_WRITE` + `["manage_users"]` and
+`ROLES_WRITE` + `["manage_roles"]`; the framework chains
+route middleware, order stays auth -> rate limit -> gates).
+The handler is the only new logic; the mutation is the
+task-3 `create_user` service, whose `GuardError`s are
+recovered by downcast and mapped via `api_code()` (a
+unique-violation race on `users.n_code` is also 409
+`CONFLICT`). The body is parsed by hand from
+`request.content()` — typed input would trim passwords,
+null empty strings and ignore unknown fields — with strict
+422s naming each field (`additionalProperties: false` at
+both levels, unique positive ids, password 8–1024 chars,
+`role_ids` non-empty; a non-object/invalid-JSON body is
+422 `errors.body`). `current_password` is step-up, not
+validation: missing/empty/over-long/non-string/wrong is
+403 `STEP_UP_REQUIRED` (the contract lists it required;
+the recorded decision is that its absence is the step-up
+refusal, not a 422), verified with `hash::check` against
+the caller before any scope answer, per
+`requires_step_up(CreateUser)`. Person scope is the
+handler's: `persons.u_id` inside `accessible_unit_ids`,
+no admin shortcut, out-of-scope/unit-less/missing the
+identical 404. Unit memberships are pre-validated before
+the service (its `UnitNotFound` would be the wrong code):
+duplicate or >1 primary 422 `SCOPE_INVALID`, unknown or
+inactive unit one identical 422 `SCOPE_INVALID` (so an
+inactive out-of-authority unit is indistinguishable from
+a missing one), existing active unit outside the
+accessible set 403 `SCOPE_OUT_OF_AUTHORITY`.
+`Idempotency-Key` reuses the generic `idempotency_keys`
+table from tickets task 1 (route column scopes it:
+`POST /api/v1/users`; no tickets code touched): key
+8–128 chars else 422 `errors.idempotency_key`, only the
+SHA-256 of the canonical body stored (sorted keys,
+integral numbers normalized; the body carries two
+passwords and is never stored), lookup before validation
+and step-up (a replay's hash proves the same
+`current_password` was presented), same key + same body
+replays the stored 201 + ETag (derived from the stored
+DTO's id/`updated_at`) with no second account/audit,
+different body 409 `CONFLICT`, expired (>24h) rows are
+deleted and the key is free again, and a reservation row
+(null response) is inserted before creation so concurrent
+duplicates collide on the unique triple — deleted again
+on any refusal so a failed request never burns the key,
+and an in-flight reservation answers 409. Success is 201
+`{data}` with the task-4 DTO (`api_users` on the reloaded
+user) and the show-form ETag. The operation left
+`x-planned`/`x-implementation-task` and `PLANNED` (23 to
+22); the shared `IdempotencyKey` parameter description
+now says honoured on `POST /users`, still PLANNED with
+`POST /roles`, and the contract test's 409 rule now
+allows the one implemented 409 (create) while 412 stays
+planned-only. Tests in `tests/api_users.rs` (8 new, real
+`.token(...)` requests: exact DTO + audit + password
+verify + primary rules, dual gate incl. acting_as,
+person scope/conflicts incl. soft-deleted, ceiling incl.
+admin role, step-up + validation, unknown role/permission
+rollback, unit scope, idempotency replay/conflict/expiry;
+287 total), clippy and fmt clean.

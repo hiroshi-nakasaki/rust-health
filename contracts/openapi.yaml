@@ -33,10 +33,9 @@ info:
 
 
         `Idempotency-Key` (8-128 characters, kept 24 hours; same key and body replays the same 201, a different body is 409
-        `CONFLICT`) is part of the planned `POST /api/v1/users` and `POST /api/v1/roles` contract, and `If-Match` (an `ETag`
-        from `updated_at` plus an internal version; a stale value is 412 `PRECONDITION_FAILED`) is part of the planned user/role
-        edit contract. Both are honoured only when their planned operation is implemented; no implemented operation reads
-        them today.
+        `CONFLICT`) is honoured on `POST /api/v1/users` and part of the planned `POST /api/v1/roles` contract, and `If-Match`
+        (an `ETag` from `updated_at` plus an internal version; a stale value is 412 `PRECONDITION_FAILED`) is part of the
+        planned user/role edit contract, honoured only when its planned operation is implemented.
 
 
         This document carries no examples, so no real or personal data can leak through it.
@@ -64,7 +63,7 @@ tags:
     - name: tickets
       description: Ticket creation preparation (vocabulary and destination picker).
     - name: users
-      description: User account administration, scoped to the caller (planned).
+      description: User account administration, scoped to the caller.
     - name: roles
       description: Role administration and role assignments (planned).
     - name: permissions
@@ -997,11 +996,7 @@ paths:
                 supported: replaying the same key with the same body within 24 hours returns the same 201, a different body
                 is 409 `CONFLICT`. Requires BOTH write abilities (`users:write` AND `roles:write`) AND BOTH fresh permissions
                 (`manage_users` AND `manage_roles`, `x-required-permissions-mode: all`): assigning a role or a direct permission
-                is privilege assignment, not plain user editing. PLANNED (user/role management task 2 of 12): documented contract
-                only, no handler yet; the route answers the identical 404 `RESOURCE_NOT_FOUND` envelope until its implementation
-                task lands."
-            x-planned: true
-            x-implementation-task: 5/12
+                is privilege assignment, not plain user editing."
             x-required-abilities:
                 - users:write
                 - roles:write
@@ -3379,8 +3374,9 @@ components:
             in: header
             required: false
             description:
-                'PLANNED with this operation: 8-128 characters, kept 24 hours. Replaying the same key with the same
-                body returns the same 201; the same key with a different body is 409 `CONFLICT`.'
+                '8-128 characters, kept 24 hours. Replaying the same key with the same body returns the same 201; the
+                same key with a different body is 409 `CONFLICT`. Honoured on `POST /users`; PLANNED with `POST /roles`
+                until its implementation task lands.'
             schema:
                 type: string
                 minLength: 8
