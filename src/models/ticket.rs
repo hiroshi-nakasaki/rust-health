@@ -1,13 +1,14 @@
+use laravel::auth::policy;
 use laravel::model::{BelongsTo, Faker, HasMany, IntoCreate, create, factory, model};
 use laravel::str;
 use laravel::time::{Timestamp, civil::Date};
 
 use crate::models::{Attachment, TaskActivity, TicketComment, Unit, User};
+use crate::support::{access, authorization, tickets};
 
 /// One ticket (تیکت) sent to a destination unit — tickets section,
-/// task 1 of 14 (migration `000011`). Data layer only: no endpoint,
-/// policy or state machine here (abilities/policy/meta are task 2,
-/// transitions tasks 6–7).
+/// task 1 of 14 (migration `000011`), with [`TicketPolicy`] from
+/// task 2. No state machine here (transitions are tasks 6–7).
 ///
 /// Mirrors h-dashboard's `Ticket` with the plan's decisions: no
 /// `task_id` / `schedule_id` until the todos section exists,
@@ -98,6 +99,33 @@ impl Ticket {
     /// though archiving keeps its status (see [`Ticket::is_closed`]).
     pub const CLOSED_STATUSES: [&'static str; 2] = [Self::STATUS_COMPLETED, Self::STATUS_REJECTED];
 
+    /// The Persian label of a status — the official vocabulary
+    /// `GET /api/v1/tickets/meta` returns (task 2). `None` for a
+    /// value outside [`Ticket::STATUSES`].
+    pub fn status_label(status: &str) -> Option<&'static str> {
+        match status {
+            Self::STATUS_CREATED => Some("جدید"),
+            Self::STATUS_FORWARDED => Some("ارجاع شده"),
+            Self::STATUS_ACCEPTED => Some("در حال پیگیری"),
+            Self::STATUS_COMPLETED => Some("پایان یافته"),
+            Self::STATUS_REJECTED => Some("رد شده"),
+            _ => None,
+        }
+    }
+
+    /// The Persian label of a priority — the official vocabulary
+    /// `GET /api/v1/tickets/meta` returns (task 2); the legacy
+    /// `medium`/`high` values never appear. `None` for a value
+    /// outside [`Ticket::PRIORITIES`].
+    pub fn priority_label(priority: &str) -> Option<&'static str> {
+        match priority {
+            Self::PRIORITY_LOW => Some("کم‌اهمیت"),
+            Self::PRIORITY_NORMAL => Some("عادی"),
+            Self::PRIORITY_URGENT => Some("فوری"),
+            _ => None,
+        }
+    }
+
     /// Bounded retries when generating a collision-free code.
     pub const CODE_GENERATION_ATTEMPTS: usize = 10;
 
@@ -140,6 +168,63 @@ impl Ticket {
             }
         }
         Ok(None)
+    }
+}
+
+/// Authorization for tickets (task 2 of 14), backed by Spatie
+/// permissions and the organizational scope
+/// (`crate::support::access`). Fail-closed throughout: an empty
+/// scope is no unit at all, and there is no admin shortcut —
+/// exactly like units/personnel. The API endpoints from task 3
+/// render an out-of-scope ticket as the same 404
+/// `RESOURCE_NOT_FOUND` as a missing one; these predicates are
+/// what decides that.
+pub struct TicketPolicy;
+
+#[policy]
+impl TicketPolicy {
+    /// View one existing ticket: its creator or its current
+    /// assignee, or — with `view_assigned_tickets` or
+    /// `view_all_tickets` — anyone whose accessible scope holds
+    /// the destination unit. The creator/assignee exception needs
+    /// no permission and no scope, so a plain `user` always sees
+    /// the tickets they sent or hold.
+    pub async fn view(user: &User, ticket: &Ticket) -> laravel::Result<bool> {
+        if ticket.user_id == Some(user.id) || ticket.current_assignee_id == Some(user.id) {
+            return Ok(true);
+        }
+        if !authorization::has_permission(user, "view_assigned_tickets").await?
+            && !authorization::has_permission(user, "view_all_tickets").await?
+        {
+            return Ok(false);
+        }
+        Ok(access::accessible_unit_ids(user).await?.contains(&ticket.unit_id))
+    }
+
+    /// Manage one existing ticket (update/delete/assign/
+    /// complete/reject/forward/assignees/attachments):
+    /// `manage_unit_tickets` AND the destination unit inside the
+    /// accessible scope. Being the creator or the assignee
+    /// grants no management right (recorded default).
+    pub async fn manage(user: &User, ticket: &Ticket) -> laravel::Result<bool> {
+        if !authorization::has_permission(user, "manage_unit_tickets").await? {
+            return Ok(false);
+        }
+        Ok(access::accessible_unit_ids(user).await?.contains(&ticket.unit_id))
+    }
+
+    /// Create a ticket to `target`: `create_ticket` AND an
+    /// eligible destination (`support::tickets`, the one shared
+    /// predicate the picker lists). Creation is cross-unit — the
+    /// destination need not be in the creator's scope.
+    pub async fn create(user: &User, target: &Unit) -> laravel::Result<bool> {
+        if !authorization::has_permission(user, "create_ticket").await? {
+            return Ok(false);
+        }
+        Ok(tickets::is_eligible_target_unit(
+            tickets::own_unit_id(user).await?,
+            target,
+        ))
     }
 }
 

@@ -28,7 +28,7 @@ pub use region::{Region, RegionFactory};
 pub use semat::{Semat, SematFactory};
 pub use tahsil::{Tahsil, TahsilFactory};
 pub use task_activity::{TaskActivity, TaskActivityFactory};
-pub use ticket::{Ticket, TicketFactory};
+pub use ticket::{Ticket, TicketFactory, TicketPolicy};
 pub use ticket_comment::{TicketComment, TicketCommentFactory, TicketCommentReaction, TicketCommentReactionFactory};
 pub use unit::{Unit, UnitFactory, UnitPolicy, UnitTreeOption};
 pub use unit_type::{UnitType, UnitTypeFactory, UnitTypeRelationship, UnitTypeRelationshipFactory};

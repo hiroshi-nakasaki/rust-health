@@ -788,5 +788,5 @@ removes its entries from `PLANNED` as its handler lands. No
 handler, RoleGuard, service or `must_change_password` migration
 yet (task 3 of 12).
 Tests in `tests/api_contract.rs` (14) and
-`tests/api_ability_gate.rs`; 262 tests green (from 256 at
+`tests/api_ability_gate.rs`; 260 tests green (from 256 at
 tickets task 2), clippy and fmt clean.

@@ -17,7 +17,7 @@ use crate::models::User;
 /// once at issue time and never persisted — there is no plaintext
 /// column, and the hash itself is `#[serde(skip)]` so it cannot
 /// leak through serialization either. `abilities` is a jsonb list
-/// of strings (v1 issues read abilities only). `family_id` groups
+/// of strings (the permission projection, incl. tickets:write). `family_id` groups
 /// a token with its refresh rotations (task 6 revokes the whole
 /// family on reuse). Every token expires (`expires_at`, 24h by
 /// plan); `last_used_at` / `rotated_at` / `revoked_at` start NULL

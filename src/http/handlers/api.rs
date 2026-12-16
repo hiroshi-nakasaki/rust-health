@@ -14,7 +14,11 @@
 //! read-only units group (`GET /units`, `GET /units/{id}`) and
 //! removes its gated probe. Task 11 adds the read-only persons
 //! group (`GET /persons`, `GET /persons/{id}`) the same way and
-//! removes the last gated probe, so no probe remains.
+//! removes the last gated probe, so no probe remains. Tickets
+//! task 2 adds the create-preparation pair (`GET
+//! /tickets/meta`, `GET /tickets/target-units`) behind
+//! `tickets:write` + `create_ticket`; no ticket endpoint itself
+//! exists yet (read task 3, create task 4).
 //!
 //! Every error here is raised as `ApiError` (or mapped by
 //! `support::api_error::respond`) so it renders the ADR-2
@@ -34,10 +38,10 @@ use serde_json::json;
 
 use crate::events::{LoginLockout, UserLoggedIn, UserLoggedOut};
 use crate::http::handlers::auth::NationalCode;
-use crate::models::{Person, Unit, User};
+use crate::models::{Person, Ticket, Unit, User};
 use crate::support::access;
 use crate::support::api_error::ApiError;
-use crate::support::{api_tokens, national_code};
+use crate::support::{api_tokens, national_code, tickets};
 
 /// Five failed API logins a minute, per IP and per account — the
 /// web login budget (`LOGIN_LIMIT` in `handlers::auth`), under
@@ -76,8 +80,8 @@ pub struct ApiLogin {
 /// `POST /api/v1/login` — public. Exchanges `n_code` + `password`
 /// (Persian/Arabic digits normalized, like the web login) for a
 /// bearer token whose abilities are exactly the projection of
-/// the user's current permissions (`api_token_abilities`, read
-/// abilities only). The plaintext token is in this response
+/// the user's current permissions (`api_token_abilities` —
+/// including `tickets:read`/`tickets:write` since tickets task 2). The plaintext token is in this response
 /// once and never stored or logged.
 ///
 /// A wrong password, an unknown national code and a soft-deleted
@@ -933,6 +937,160 @@ pub async fn persons_show(
     };
 
     Ok(Json(json!({ "data": ApiPerson::from(person) })))
+}
+
+/// `GET /api/v1/tickets/meta` — the ticket vocabulary a create
+/// form needs (tickets task 2), behind the token guard, the
+/// general rate limit and the `tickets:write` + `create_ticket`
+/// gate, like h-dashboard. Exactly
+/// `{data:{statuses:[{value,label}],priorities:[{value,label}]}}`
+/// with the official Persian labels from `Ticket`; no legacy
+/// `medium`/`high` priority ever returns.
+pub async fn tickets_meta() -> Json<serde_json::Value> {
+    Json(json!({
+        "data": {
+            "statuses": Ticket::STATUSES.iter().map(|status| json!({
+                "value": status,
+                "label": Ticket::status_label(status),
+            })).collect::<Vec<_>>(),
+            "priorities": Ticket::PRIORITIES.iter().map(|priority| json!({
+                "value": priority,
+                "label": Ticket::priority_label(priority),
+            })).collect::<Vec<_>>(),
+        }
+    }))
+}
+
+/// One eligible ticket destination as the picker returns it
+/// (tickets task 2) — an explicit DTO with exactly these keys,
+/// relation names `null` when absent, so the picker can show the
+/// hierarchy. Nothing else about the unit is serialized.
+#[derive(serde::Serialize)]
+pub struct ApiTicketTargetUnit {
+    pub id: i64,
+    pub name: String,
+    pub unit_type_id: Option<i64>,
+    pub unit_type_name: Option<String>,
+    pub parent_id: Option<i64>,
+    pub parent_name: Option<String>,
+    pub region_id: Option<i64>,
+    pub region_name: Option<String>,
+}
+
+impl From<Unit> for ApiTicketTargetUnit {
+    fn from(unit: Unit) -> Self {
+        Self {
+            id: unit.id,
+            name: unit.name,
+            unit_type_id: unit.unit_type_id,
+            unit_type_name: unit.unit_type.as_ref().map(|unit_type| unit_type.name.clone()),
+            parent_id: unit.parent_id,
+            parent_name: unit.parent.as_ref().map(|parent| parent.name.clone()),
+            region_id: unit.region_id,
+            region_name: unit.region.as_ref().map(|region| region.name.clone()),
+        }
+    }
+}
+
+/// The validated query of `GET /api/v1/tickets/target-units` —
+/// strict like the other v1 lists: an invalid `page`/`per_page`
+/// is a 422 naming the field, never a silent clamp.
+struct TargetUnitsQuery {
+    search: Option<String>,
+    per_page: u64,
+}
+
+fn parse_target_units_query(request: &Request) -> Result<TargetUnitsQuery, ApiError> {
+    let params = query_params(request);
+    let mut errors: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut invalid = |field: &str| {
+        errors
+            .entry(field.to_string())
+            .or_default()
+            .push("مقدار این فیلد معتبر نیست.".to_string());
+    };
+
+    if let Some(page) = params.get("page")
+        && page
+            .parse::<u64>()
+            .map_or(true, |page| page == 0 || page > u64::from(u32::MAX))
+    {
+        invalid("page");
+    }
+
+    let per_page = match params.get("per_page") {
+        None => 20,
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(value) if (1..=100).contains(&value) => value,
+            _ => {
+                invalid("per_page");
+                20
+            }
+        },
+    };
+
+    if errors.is_empty() {
+        Ok(TargetUnitsQuery {
+            search: params.get("search").cloned().filter(|term| !term.trim().is_empty()),
+            per_page,
+        })
+    } else {
+        Err(ApiError::validation(errors))
+    }
+}
+
+/// `GET /api/v1/tickets/target-units` — the destination picker
+/// (tickets task 2), same gate as meta. Only eligible
+/// destinations (`support::tickets`, the one shared predicate
+/// the create validator will use): `can_receive_tickets` and
+/// active, never the caller's own unit — including units
+/// outside the caller's accessible scope, because creation is
+/// cross-unit. Search matches `name` (every word, like the
+/// units list); pagination is the one v1 shape, `per_page`
+/// default 20 cap 100 with strict 422s, order `id` ascending.
+pub async fn tickets_target_units(
+    Authenticated(user): Authenticated<User>,
+    request: Request,
+) -> laravel::Result<Json<serde_json::Value>> {
+    let query = match parse_target_units_query(&request) {
+        Ok(query) => query,
+        Err(error) => return Err(error.into_error()),
+    };
+
+    let eligible_ids = tickets::eligible_target_unit_ids(&user).await?;
+    let mut units = Unit::query()
+        .with((Unit::unit_type, Unit::region, Unit::parent))
+        .filter(Unit::id.is_in(eligible_ids));
+
+    if let Some(search) = &query.search {
+        let words: Vec<&str> = search.split_whitespace().collect();
+        if !words.is_empty() {
+            units = units.filter(db::all(words.into_iter().map(|word| Unit::name.contains(word))));
+        }
+    }
+
+    let page = units
+        .order_by(Unit::id.asc())
+        .paginate(query.per_page)
+        .await?
+        .with_query_string()
+        .map(ApiTicketTargetUnit::from);
+
+    Ok(Json(json!({
+        "data": page.items(),
+        "meta": {
+            "current_page": page.current_page(),
+            "per_page": page.per_page(),
+            "total": page.total(),
+            "last_page": page.last_page(),
+        },
+        "links": {
+            "first": page.url(1),
+            "last": page.url(page.last_page()),
+            "prev": page.previous_page_url(),
+            "next": page.next_page_url(),
+        },
+    })))
 }
 
 /// Refuse the attempt with a 429 when an API login budget is

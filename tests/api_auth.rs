@@ -106,7 +106,7 @@ async fn login_issues_a_token_with_the_projected_read_abilities(app: Application
         "exact login response keys"
     );
     assert_eq!(body["token_type"], "Bearer");
-    // Exactly the permission projection, read abilities only.
+    // Exactly the permission projection for this user's grants.
     assert_eq!(body["abilities"], json!(["units:read", "persons:read"]));
     let expires_in = body["expires_in"].as_i64().expect("expires_in is seconds");
     assert!((86_390..=86_400).contains(&expires_in), "expires_in {expires_in}");

@@ -4,7 +4,7 @@ use serde_json::json;
 
 use crate::http::handlers::api;
 use crate::http::middleware::{require_api_access, require_api_rate_limit};
-use crate::support::api_tokens::{ApiTokenGuard, PERSONS_READ, UNITS_READ};
+use crate::support::api_tokens::{ApiTokenGuard, PERSONS_READ, TICKETS_WRITE, UNITS_READ};
 
 pub fn routes(route: &mut Router) {
     // Outside v1 and untouched by the ADR-2 envelope (ADR-1).
@@ -27,6 +27,9 @@ pub fn routes(route: &mut Router) {
     // task 11 the read-only persons group behind
     // `require_api_access(PERSONS_READ, ["kargozini",
     // "manage_personnel"])`, each removing its gated probe.
+    // Tickets task 2 adds the create-preparation pair
+    // (`/tickets/meta`, `/tickets/target-units`) behind
+    // `require_api_access(TICKETS_WRITE, ["create_ticket"])`.
     // Errors under
     // `/api/v1` render the ADR-2 envelope via
     // `support::api_error::respond` (registered in `src/app.rs`),
@@ -54,6 +57,12 @@ pub fn routes(route: &mut Router) {
                 route
                     .get("/persons/{id}", api::persons_show)
                     .middleware(require_api_access(PERSONS_READ, &["kargozini", "manage_personnel"]));
+                route
+                    .get("/tickets/meta", api::tickets_meta)
+                    .middleware(require_api_access(TICKETS_WRITE, &["create_ticket"]));
+                route
+                    .get("/tickets/target-units", api::tickets_target_units)
+                    .middleware(require_api_access(TICKETS_WRITE, &["create_ticket"]));
             });
         });
     });
