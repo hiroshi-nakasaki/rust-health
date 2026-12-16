@@ -724,7 +724,7 @@ holders fail that gate). The Dart smoke constructs `TicketsApi`.
 No ticket read/create endpoint yet (tasks 3 and 4). Tests in
 `tests/api_tickets.rs`; 256 tests green.
 
-## User/role management section (tasks 1–3 of 12 done; tickets paused)
+## User/role management section (tasks 1–4 of 12 done; tickets paused)
 
 Hiroshi redirected on 2026-12-15: tickets pause after task 2 of
 14 and user/role management (backlog section 8) is the current
@@ -870,3 +870,76 @@ split into boxed phase helpers). Tests in
 `tests/user_role_management.rs` (13 new, 273 total; the
 database tests need Postgres, in CI and locally via the
 temporary pgserver instance).
+
+Task 4 added the read-only users group (`users_index` /
+`users_person_candidates` / `users_show` in
+`src/http/handlers/api.rs`, routes in `src/routes/api.rs`
+with the literal `/users/person-candidates` declared before
+`/users/{id}`): `GET /api/v1/users`,
+`GET /api/v1/users/person-candidates` and
+`GET /api/v1/users/{id}` behind the guard, the general rate
+limit and `require_api_access(USERS_READ, ["manage_users"])`
+— both halves required, missing either (including no
+current token under `acting_as`) is 403 `AUTH_FORBIDDEN`, no
+token is the guard's generic 401. Scope is decision 4
+fail-closed with no admin shortcut: a target user is visible
+only when their `persons.u_id` OR one of their `user_units`
+memberships is inside `access::accessible_unit_ids` (two
+`exists_where` conditions ORed; an empty set matches
+nobody), an empty scope is an empty list, and show of an
+out-of-scope, missing, soft-deleted (ordinary read) or
+non-numeric id are the exact same 404 `RESOURCE_NOT_FOUND`
+(the id is taken as `Params<String>` and parsed in the
+handler; inactive accounts still list with
+`status=inactive`). The list query is parsed strictly by
+hand like units/persons: `search` over the person name
+(every word must match `f_name`/`l_name`; a digit word also
+matches `n_code`, Persian/Arabic digits normalized; blank
+ignored), `status` `active`/`inactive`/`all` (default
+`all`), `role_id` (holders only) and `unit_id` (members
+only; a unit outside the scope is an empty page, never an
+error or a leak) positive-id filters, `sort` only from
+`id, name, created_at, updated_at` (`name` is the person's
+first then last name via correlated subqueries on the
+national-code join; `n_code` is not sortable) with
+`direction` `asc`/`desc` (default `id` ascending, `id`
+ascending as tiebreak), and the one v1 pagination shape
+with `per_page` default 20, cap 100 — any invalid
+`page`/`per_page`/filter/sort/direction is 422
+`VALIDATION_FAILED` with `errors.<field>`. Responses are
+the explicit `ApiUser` DTO with exactly `{id, person_id,
+name, n_code, is_active, must_change_password, roles,
+direct_permissions, units, created_at, updated_at}`:
+`n_code` masked 3+2 (never the full code, never a path
+parameter), roles/direct permissions as `{id, name, label}`
+(guard `web` only, id order, a null label falls back to the
+name — the contract requires a string), units as in `/me`,
+timestamps ISO-8601 UTC, password/`settings`/`phone`/
+`birth_date` absent; DTOs are assembled with three batch
+queries (roles, direct permissions, memberships), not per
+user. Show wraps the DTO in `{data: {...}}` and carries the
+contract `ETag` header (opaque, from id + `updated_at`;
+users have no internal version column yet, so `updated_at`
+is the validator until the write task). Person-candidates
+lists persons whose `u_id` is in scope with NO account at
+all (`doesnt_have(Person::user)` — a soft-deleted account
+excludes its person too, because the service refuses to
+recreate one: restore, don't recreate; the contract text
+said "no active account" and was corrected to match), with
+the same search, a `unit_id` filter (outside scope = empty
+page), sort `id`/`name` only, and the exact
+`{person_id, name, n_code, unit_id, unit_name}` DTO. The
+three operations left `x-planned`/`x-implementation-task`
+in `contracts/openapi.yaml` and the `PLANNED` list in
+`tests/api_contract.rs` (26 to 23); a planned operation
+whose path is now routed for another method (`POST /users`,
+`PUT /users/{id}`) answers 405 with the same
+`RESOURCE_NOT_FOUND` envelope instead of 404, and the
+contract test and spec notes say so. No write handler in
+this task (create is task 5). Tests in `tests/api_users.rs`
+(6 new, real `.token(...)` requests: scope both ways +
+exact DTO + identical 404s, empty scope + admin no
+shortcut, gate on all three routes, pagination shape and
+strict 422s, search/filters/sorts and their 422s,
+person-candidates incl. soft-deleted exclusion and the
+literal route; 279 total), clippy and fmt clean.

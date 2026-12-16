@@ -43,14 +43,10 @@ const TESTING_ONLY_ROUTES: [(&str, &str); 0] = [];
 /// them may be routed yet, and every other documented operation
 /// must be routed. Remove an entry in the task that implements
 /// it (and drop its `x-planned` markers in the spec).
-const PLANNED: [(&str, &str); 26] = [
-    // Users read (task 4 of 12). The literal person-candidates
-    // path is declared before `/users/{id}` so it can never be
-    // read as a user id.
-    ("get", "/api/v1/users"),
-    ("get", "/api/v1/users/person-candidates"),
-    ("get", "/api/v1/users/{id}"),
+const PLANNED: [(&str, &str); 23] = [
     // Create (task 5 of 12), edit/lifecycle (task 6 of 12).
+    // (Users read — list, person-candidates, show — landed in
+    // task 4 of 12 and left this list.)
     ("post", "/api/v1/users"),
     ("put", "/api/v1/users/{id}"),
     ("post", "/api/v1/users/{id}/reset-password"),
@@ -284,8 +280,11 @@ fn the_spec_covers_exactly_the_production_v1_routes() {
 #[laravel::test]
 async fn planned_operations_still_answer_the_unknown_route_404(app: Application) {
     // No handler exists for a PLANNED operation yet, so every one
-    // answers exactly like any unknown v1 path: the ADR-2 404
-    // envelope, indistinguishable and with no extra keys. The
+    // answers with the ADR-2 `RESOURCE_NOT_FOUND` envelope and
+    // no extra keys: 404 like any unknown v1 path, or 405 when
+    // the path itself is already routed for another method
+    // (since task 4 of 12, `POST /users` and `PUT /users/{id}`
+    // share their path with the implemented GETs). The
     // implementation task for each entry replaces this probe for
     // its routes with real-endpoint tests.
     for (method, path) in PLANNED {
@@ -303,7 +302,11 @@ async fn planned_operations_still_answer_the_unknown_route_404(app: Application)
             "delete" => app.delete(&concrete).await,
             other => panic!("unexpected PLANNED method {other}"),
         };
-        response.assert_status(404);
+        let status = response.status();
+        assert!(
+            status == 404 || status == 405,
+            "{method} {concrete} is unimplemented (404, or 405 on a routed path), got {status}"
+        );
         let body = response.json();
         let object = body
             .as_object()
@@ -313,7 +316,7 @@ async fn planned_operations_still_answer_the_unknown_route_404(app: Application)
         assert_eq!(
             keys,
             ["code", "message"],
-            "{method} {concrete} is the exact 404 envelope"
+            "{method} {concrete} is the exact not-found envelope"
         );
         assert_eq!(body["code"], "RESOURCE_NOT_FOUND", "{method} {concrete}");
         assert!(

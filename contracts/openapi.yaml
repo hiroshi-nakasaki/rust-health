@@ -9,8 +9,8 @@ info:
         user/role management operation, marked `x-planned: true` with its implementation task in `x-implementation-task`.
         The contract test (`tests/api_contract.rs`) accounts exactly: documented operations = implemented routes + the explicit
         PLANNED list, no overlap and no gap, and each implementation task removes its entries from PLANNED as its handler
-        lands. Until then a planned route answers the identical 404 `RESOURCE_NOT_FOUND` envelope as any unknown v1 path,
-        and clients must not call it. `GET /api/version` sits outside v1 and is deliberately not part of this contract.
+        lands. Until then a planned operation answers the `RESOURCE_NOT_FOUND` envelope (404, or 405 when its path is
+        already routed for another method), and clients must not call it. `GET /api/version` sits outside v1 and is deliberately not part of this contract.
 
 
         Authentication is an opaque bearer token issued by `POST /api/v1/login` (24-hour expiry, at most 10 live tokens per
@@ -47,8 +47,8 @@ x-planned-contract:
     section: user-role-management
     note:
         'Operations with x-planned: true are contract only (task 2 of 12); each names its implementation task in x-implementation-task
-        and answers the identical 404 RESOURCE_NOT_FOUND envelope until that task lands and removes it from the contract test
-        PLANNED list.'
+        and answers the RESOURCE_NOT_FOUND envelope (404, or 405 when its path is already routed for another method) until
+        that task lands and removes it from the contract test PLANNED list.'
 servers:
     - url: /
       description: Same origin as the web application; paths are absolute.
@@ -853,11 +853,7 @@ paths:
             description:
                 "Requires the `users:read` ability AND the `manage_users` permission. Only users whose person unit
                 or a unit membership is inside the caller's accessible units are listed (fail-closed, no admin shortcut);
-                search and filters only narrow that set. `n_code` is masked and never a path parameter. PLANNED (user/role
-                management task 2 of 12): documented contract only, no handler yet; the route answers the identical 404 `RESOURCE_NOT_FOUND`
-                envelope until its implementation task lands."
-            x-planned: true
-            x-implementation-task: 4/12
+                search and filters only narrow that set. `n_code` is masked and never a path parameter."
             x-required-abilities:
                 - users:read
             x-required-permissions:
@@ -1095,13 +1091,11 @@ paths:
             operationId: listPersonCandidates
             summary: List persons who can be given an account
             description:
-                "Persons inside the caller's scope (`persons.u_id` in the accessible units) who have no active account
-                yet, for the create-account picker. Returns name, unit and masked `n_code` only — never `phone` or `birth_date`.
-                This literal path is matched before `/api/v1/users/{id}`, so `person-candidates` is never read as a user id.
-                PLANNED (user/role management task 2 of 12): documented contract only, no handler yet; the route answers the
-                identical 404 `RESOURCE_NOT_FOUND` envelope until its implementation task lands."
-            x-planned: true
-            x-implementation-task: 4/12
+                "Persons inside the caller's scope (`persons.u_id` in the accessible units) who have no account at
+                all, for the create-account picker: a person with a soft-deleted account is not a candidate either (the
+                account is restored, not recreated). Returns name, unit and masked `n_code` only — never `phone` or
+                `birth_date`. This literal path is matched before `/api/v1/users/{id}`, so `person-candidates` is never
+                read as a user id."
             x-required-abilities:
                 - users:read
             x-required-permissions:
@@ -1215,11 +1209,7 @@ paths:
             summary: Get one user
             description:
                 'Requires `users:read` + `manage_users`. The DTO carries roles, direct permissions and unit memberships;
-                `n_code` is masked. Outside scope, missing and soft-deleted (ordinary read) are the identical 404. PLANNED
-                (user/role management task 2 of 12): documented contract only, no handler yet; the route answers the identical
-                404 `RESOURCE_NOT_FOUND` envelope until its implementation task lands.'
-            x-planned: true
-            x-implementation-task: 4/12
+                `n_code` is masked. Outside scope, missing and soft-deleted (ordinary read) are the identical 404.'
             x-required-abilities:
                 - users:read
             x-required-permissions:
@@ -4108,8 +4098,8 @@ components:
                 unit_name:
                     type: string
             description:
-                A person in scope without an active account. Name, unit and masked `n_code` only — no `phone`, no
-                `birth_date`.
+                A person in scope without any account (a soft-deleted account is restored, not recreated, so its
+                person is not a candidate). Name, unit and masked `n_code` only — no `phone`, no `birth_date`.
         PersonCandidateListResponse:
             type: object
             additionalProperties: false

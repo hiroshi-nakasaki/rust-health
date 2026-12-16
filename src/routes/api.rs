@@ -4,7 +4,7 @@ use serde_json::json;
 
 use crate::http::handlers::api;
 use crate::http::middleware::{require_api_access, require_api_rate_limit};
-use crate::support::api_tokens::{ApiTokenGuard, PERSONS_READ, TICKETS_WRITE, UNITS_READ};
+use crate::support::api_tokens::{ApiTokenGuard, PERSONS_READ, TICKETS_WRITE, UNITS_READ, USERS_READ};
 
 pub fn routes(route: &mut Router) {
     // Outside v1 and untouched by the ADR-2 envelope (ADR-1).
@@ -30,6 +30,11 @@ pub fn routes(route: &mut Router) {
     // Tickets task 2 adds the create-preparation pair
     // (`/tickets/meta`, `/tickets/target-units`) behind
     // `require_api_access(TICKETS_WRITE, ["create_ticket"])`.
+    // User/role management task 4 of 12 adds the read-only
+    // users group behind
+    // `require_api_access(USERS_READ, ["manage_users"])`; the
+    // literal `/users/person-candidates` is declared before
+    // `/users/{id}` so it is never read as a user id.
     // Errors under
     // `/api/v1` render the ADR-2 envelope via
     // `support::api_error::respond` (registered in `src/app.rs`),
@@ -57,6 +62,15 @@ pub fn routes(route: &mut Router) {
                 route
                     .get("/persons/{id}", api::persons_show)
                     .middleware(require_api_access(PERSONS_READ, &["kargozini", "manage_personnel"]));
+                route
+                    .get("/users", api::users_index)
+                    .middleware(require_api_access(USERS_READ, &["manage_users"]));
+                route
+                    .get("/users/person-candidates", api::users_person_candidates)
+                    .middleware(require_api_access(USERS_READ, &["manage_users"]));
+                route
+                    .get("/users/{id}", api::users_show)
+                    .middleware(require_api_access(USERS_READ, &["manage_users"]));
                 route
                     .get("/tickets/meta", api::tickets_meta)
                     .middleware(require_api_access(TICKETS_WRITE, &["create_ticket"]));

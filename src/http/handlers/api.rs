@@ -18,7 +18,10 @@
 //! task 2 adds the create-preparation pair (`GET
 //! /tickets/meta`, `GET /tickets/target-units`) behind
 //! `tickets:write` + `create_ticket`; no ticket endpoint itself
-//! exists yet (read task 3, create task 4).
+//! exists yet (read task 3, create task 4). User/role
+//! management task 4 of 12 adds the read-only users group
+//! (`GET /users`, `GET /users/person-candidates`,
+//! `GET /users/{id}`) behind `users:read` + `manage_users`.
 //!
 //! Every error here is raised as `ApiError` (or mapped by
 //! `support::api_error::respond`) so it renders the ADR-2
@@ -41,7 +44,7 @@ use crate::http::handlers::auth::NationalCode;
 use crate::models::{Person, Ticket, Unit, User};
 use crate::support::access;
 use crate::support::api_error::ApiError;
-use crate::support::{api_tokens, national_code, tickets};
+use crate::support::{api_tokens, authorization, national_code, tickets};
 
 /// Five failed API logins a minute, per IP and per account — the
 /// web login budget (`LOGIN_LIMIT` in `handlers::auth`), under
@@ -937,6 +940,660 @@ pub async fn persons_show(
     };
 
     Ok(Json(json!({ "data": ApiPerson::from(person) })))
+}
+
+/// One role or direct permission as the user DTO carries it
+/// (user/role management task 4 of 12): exactly `{id, name,
+/// label}`. The `label` column is nullable in the database
+/// (PHP display metadata); the contract requires a string, so
+/// a missing label falls back to the name.
+#[derive(serde::Serialize)]
+pub struct ApiNamedSummary {
+    pub id: i64,
+    pub name: String,
+    pub label: String,
+}
+
+/// One unit membership as the user DTO carries it: exactly
+/// `{id, name, role, is_primary}`, like `/me`.
+#[derive(serde::Serialize)]
+pub struct ApiUserUnit {
+    pub id: i64,
+    pub name: String,
+    pub role: String,
+    pub is_primary: bool,
+}
+
+/// One user account as the v1 API returns it (user/role
+/// management task 4 of 12) — an explicit DTO, never the model
+/// serialized directly. Exactly these keys, in list and show
+/// alike: `n_code` masked (first three + last two, never the
+/// full code), `name`/`person_id` from the linked person,
+/// `is_active` false for a soft-deleted account, roles and
+/// direct permissions as `{id, name, label}` summaries, unit
+/// memberships as in `/me`, timestamps ISO-8601 UTC. The
+/// password, `settings`, `phone` and `birth_date` never leave.
+#[derive(serde::Serialize)]
+pub struct ApiUser {
+    pub id: i64,
+    pub person_id: i64,
+    pub name: String,
+    pub n_code: String,
+    pub is_active: bool,
+    pub must_change_password: bool,
+    pub roles: Vec<ApiNamedSummary>,
+    pub direct_permissions: Vec<ApiNamedSummary>,
+    pub units: Vec<ApiUserUnit>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+/// One `model_has_roles` / `model_has_permissions` row joined
+/// to its role/permission, for batch DTO assembly.
+#[derive(db::FromRow)]
+struct UserNamedRow {
+    model_id: i64,
+    id: i64,
+    name: String,
+    label: Option<String>,
+}
+
+/// One `user_units` row joined to its unit, for batch DTO
+/// assembly.
+#[derive(db::FromRow)]
+struct UserUnitRow {
+    user_id: i64,
+    id: i64,
+    name: String,
+    role: String,
+    is_primary: bool,
+}
+
+/// Assemble the DTOs for a page (or one) of users with three
+/// batch queries — roles, direct permissions, unit
+/// memberships — instead of three queries per user. Roles and
+/// permissions are guard `web` only, like every other read of
+/// those tables; each summary list is in id order. The person
+/// must be eager-loaded (`.with(User::person)`).
+async fn api_users(users: Vec<User>) -> laravel::Result<Vec<ApiUser>> {
+    let user_ids: Vec<i64> = users.iter().map(|user| user.id).collect();
+
+    let role_rows: Vec<UserNamedRow> = db::table("model_has_roles")
+        .select([
+            col("model_has_roles.model_id"),
+            col("roles.id"),
+            col("roles.name"),
+            col("roles.label"),
+        ])
+        .join("roles", col("roles.id").eq(col("model_has_roles.role_id")))
+        .filter(
+            col("model_has_roles.model_type").eq(authorization::USER_MORPH)
+                & col("model_has_roles.model_id").is_in(&user_ids)
+                & col("roles.guard_name").eq(authorization::GUARD),
+        )
+        .get()
+        .await?;
+    let permission_rows: Vec<UserNamedRow> = db::table("model_has_permissions")
+        .select([
+            col("model_has_permissions.model_id"),
+            col("permissions.id"),
+            col("permissions.name"),
+            col("permissions.label"),
+        ])
+        .join(
+            "permissions",
+            col("permissions.id").eq(col("model_has_permissions.permission_id")),
+        )
+        .filter(
+            col("model_has_permissions.model_type").eq(authorization::USER_MORPH)
+                & col("model_has_permissions.model_id").is_in(&user_ids)
+                & col("permissions.guard_name").eq(authorization::GUARD),
+        )
+        .get()
+        .await?;
+    let unit_rows: Vec<UserUnitRow> = db::table("user_units")
+        .select([
+            col("user_units.user_id"),
+            col("units.id"),
+            col("units.name"),
+            col("user_units.role"),
+            col("user_units.is_primary"),
+        ])
+        .join("units", col("units.id").eq(col("user_units.unit_id")))
+        .filter(col("user_units.user_id").is_in(&user_ids))
+        .get()
+        .await?;
+
+    let summaries = |rows: &[UserNamedRow], user_id: i64| {
+        let mut summaries: Vec<ApiNamedSummary> = rows
+            .iter()
+            .filter(|row| row.model_id == user_id)
+            .map(|row| ApiNamedSummary {
+                id: row.id,
+                name: row.name.clone(),
+                label: row.label.clone().unwrap_or_else(|| row.name.clone()),
+            })
+            .collect();
+        summaries.sort_by_key(|summary| summary.id);
+        summaries
+    };
+
+    Ok(users
+        .into_iter()
+        .map(|user| {
+            let mut units: Vec<ApiUserUnit> = unit_rows
+                .iter()
+                .filter(|row| row.user_id == user.id)
+                .map(|row| ApiUserUnit {
+                    id: row.id,
+                    name: row.name.clone(),
+                    role: row.role.clone(),
+                    is_primary: row.is_primary,
+                })
+                .collect();
+            units.sort_by_key(|unit| unit.id);
+            ApiUser {
+                id: user.id,
+                person_id: user.person.try_loaded().map(|person| person.id).unwrap_or(0),
+                name: user.display_name(),
+                n_code: national_code::mask_national_code(&user.n_code),
+                is_active: user.deleted_at.is_none(),
+                must_change_password: user.must_change_password,
+                roles: summaries(&role_rows, user.id),
+                direct_permissions: summaries(&permission_rows, user.id),
+                units,
+                created_at: user.created_at,
+                updated_at: user.updated_at,
+            }
+        })
+        .collect())
+}
+
+/// The validated query of `GET /api/v1/users` — strict like
+/// the units/persons lists: an invalid `page`/`per_page`,
+/// filter, sort or direction is a 422 naming the field, never
+/// a silent clamp or fallback. `status` defaults to `all`
+/// (soft-deleted accounts are listed, `is_active: false`);
+/// `n_code` is not a sort key (the returned value is masked).
+struct UsersQuery {
+    search: Option<String>,
+    status: String,
+    role_id: Option<i64>,
+    unit_id: Option<i64>,
+    sort: String,
+    descending: bool,
+    per_page: u64,
+}
+
+const USERS_SORTS: [&str; 4] = ["id", "name", "created_at", "updated_at"];
+
+fn parse_users_query(request: &Request) -> Result<UsersQuery, ApiError> {
+    let params = query_params(request);
+    let mut errors: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut invalid = |field: &str| {
+        errors
+            .entry(field.to_string())
+            .or_default()
+            .push("مقدار این فیلد معتبر نیست.".to_string());
+    };
+
+    if let Some(page) = params.get("page")
+        && page
+            .parse::<u64>()
+            .map_or(true, |page| page == 0 || page > u64::from(u32::MAX))
+    {
+        invalid("page");
+    }
+
+    let per_page = match params.get("per_page") {
+        None => 20,
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(value) if (1..=100).contains(&value) => value,
+            _ => {
+                invalid("per_page");
+                20
+            }
+        },
+    };
+
+    let mut id_filter = |field: &str| match params.get(field) {
+        None => None,
+        Some(raw) => match raw.parse::<i64>() {
+            Ok(value) if value > 0 => Some(value),
+            _ => {
+                invalid(field);
+                None
+            }
+        },
+    };
+    let role_id = id_filter("role_id");
+    let unit_id = id_filter("unit_id");
+
+    let status = match params.get("status").map(String::as_str) {
+        None => "all".to_string(),
+        Some(value @ ("active" | "inactive" | "all")) => value.to_string(),
+        Some(_) => {
+            invalid("status");
+            "all".to_string()
+        }
+    };
+
+    let sort = match params.get("sort") {
+        None => "id".to_string(),
+        Some(raw) if USERS_SORTS.contains(&raw.as_str()) => raw.clone(),
+        Some(_) => {
+            invalid("sort");
+            "id".to_string()
+        }
+    };
+    let descending = match params.get("direction").map(String::as_str) {
+        None | Some("asc") => false,
+        Some("desc") => true,
+        Some(_) => {
+            invalid("direction");
+            false
+        }
+    };
+
+    if errors.is_empty() {
+        Ok(UsersQuery {
+            search: params.get("search").cloned().filter(|term| !term.trim().is_empty()),
+            status,
+            role_id,
+            unit_id,
+            sort,
+            descending,
+            per_page,
+        })
+    } else {
+        Err(ApiError::validation(errors))
+    }
+}
+
+/// The search condition on the linked person, shared by the
+/// users list and person-candidates: every whitespace-separated
+/// word must match the person name (`f_name` or `l_name`), and
+/// a word of digits (Persian/Arabic digits normalized) also
+/// matches the national code. A blank search is no condition.
+fn person_search_words(search: &str) -> Vec<String> {
+    national_code::normalize_national_code(search)
+        .split_whitespace()
+        .map(str::to_string)
+        .collect()
+}
+
+/// `GET /api/v1/users` — the read-only users list (user/role
+/// management task 4 of 12), behind the token guard, the
+/// general rate limit and the `users:read` + `manage_users`
+/// gate (both halves required; the ability only attenuates).
+/// Scoped fail-closed by decision 4 (person unit OR a unit
+/// membership inside the caller's accessible units, no admin
+/// shortcut): an empty scope is an empty list, and
+/// search/filters only ever narrow that set — a `unit_id`
+/// filter outside the scope is an empty page, not an error
+/// and not a leak. `status` filters active/inactive/all
+/// (default all). Pagination is the one v1 shape; invalid
+/// pagination/filter/sort values are 422, and the default
+/// order is `id` ascending (`id` ascending breaks sort ties).
+pub async fn users_index(
+    Authenticated(user): Authenticated<User>,
+    request: Request,
+) -> laravel::Result<Json<serde_json::Value>> {
+    let query = match parse_users_query(&request) {
+        Ok(query) => query,
+        Err(error) => return Err(error.into_error()),
+    };
+
+    let accessible_ids = access::accessible_unit_ids(&user).await?;
+    // Decision 4 scope: the person's unit OR any membership
+    // inside the accessible units; an empty set matches nobody.
+    let in_scope = || {
+        User::person.exists_where(Person::u_id.is_in(accessible_ids.clone()))
+            | User::units.exists_where(Unit::id.is_in(accessible_ids.clone()))
+    };
+    let mut users = User::query()
+        .with(User::person)
+        .filter(in_scope())
+        .filter(match query.status.as_str() {
+            "active" => Some(User::deleted_at.is_null()),
+            "inactive" => Some(User::deleted_at.is_not_null()),
+            _ => None,
+        });
+
+    if let Some(role_id) = query.role_id {
+        let holder_ids: Vec<i64> = db::table("model_has_roles")
+            .filter(col("model_type").eq(authorization::USER_MORPH) & col("role_id").eq(role_id))
+            .pluck("model_id")
+            .await?;
+        users = users.filter(User::id.is_in(holder_ids));
+    }
+    if let Some(unit_id) = query.unit_id {
+        // A unit outside the scope yields an empty page: the
+        // filter never widens (or probes) beyond the scope.
+        let member_ids: Vec<i64> = if accessible_ids.contains(&unit_id) {
+            db::table("user_units")
+                .filter(col("unit_id").eq(unit_id))
+                .pluck("user_id")
+                .await?
+        } else {
+            Vec::new()
+        };
+        users = users.filter(User::id.is_in(member_ids));
+    }
+    if let Some(search) = &query.search {
+        let words = person_search_words(search);
+        if !words.is_empty() {
+            users = users.filter(db::all(words.into_iter().map(|word| {
+                let name = Person::f_name.contains(&word) | Person::l_name.contains(&word);
+                let person = if word.bytes().all(|byte| byte.is_ascii_digit()) {
+                    name | Person::n_code.contains(&word)
+                } else {
+                    name
+                };
+                User::person.exists_where(person)
+            })));
+        }
+    }
+
+    users = match query.sort.as_str() {
+        "name" => {
+            // The person's first, then last name, via correlated
+            // subqueries on the national-code join (the same
+            // pattern as the reference-name sorts).
+            let first = db::table("persons")
+                .select([col("persons.f_name")])
+                .filter(col("persons.n_code").eq(col("users.n_code")));
+            let last = db::table("persons")
+                .select([col("persons.l_name")])
+                .filter(col("persons.n_code").eq(col("users.n_code")));
+            if query.descending {
+                users.order_by(first.desc()).order_by(last.desc())
+            } else {
+                users.order_by(first.asc()).order_by(last.asc())
+            }
+        }
+        "created_at" => users.order_by(if query.descending {
+            User::created_at.desc()
+        } else {
+            User::created_at.asc()
+        }),
+        "updated_at" => users.order_by(if query.descending {
+            User::updated_at.desc()
+        } else {
+            User::updated_at.asc()
+        }),
+        _ => users.order_by(if query.descending {
+            User::id.desc()
+        } else {
+            User::id.asc()
+        }),
+    };
+    if query.sort != "id" {
+        // Deterministic pages: the sort column alone may tie.
+        users = users.order_by(User::id.asc());
+    }
+
+    let page = users.paginate(query.per_page).await?.with_query_string();
+    let data = api_users(page.items().to_vec()).await?;
+
+    Ok(Json(json!({
+        "data": data,
+        "meta": {
+            "current_page": page.current_page(),
+            "per_page": page.per_page(),
+            "total": page.total(),
+            "last_page": page.last_page(),
+        },
+        "links": {
+            "first": page.url(1),
+            "last": page.url(page.last_page()),
+            "prev": page.previous_page_url(),
+            "next": page.next_page_url(),
+        },
+    })))
+}
+
+/// `GET /api/v1/users/{id}` — one user in `{data: {...}}`,
+/// same gate and scope as the list, with the contract's
+/// `ETag` header (opaque, derived from the id and
+/// `updated_at`; users have no internal version column, so
+/// `updated_at` is the validator until the write task adds
+/// one). This is an ordinary read: a soft-deleted account,
+/// a user outside the caller's scope, a missing id and a
+/// non-numeric id are all the exact same
+/// `404 RESOURCE_NOT_FOUND` envelope — existence never leaks,
+/// and there is no separate out-of-scope code. (Inactive
+/// accounts are still visible in the list with
+/// `status=inactive`; restore in task 6 resolves its target
+/// separately.)
+pub async fn users_show(
+    Params(id): Params<String>,
+    Authenticated(user): Authenticated<User>,
+) -> laravel::Result<Response> {
+    let Ok(id) = id.parse::<i64>() else {
+        return Err(ApiError::not_found().into_error());
+    };
+    if id <= 0 {
+        return Err(ApiError::not_found().into_error());
+    }
+
+    let accessible_ids = access::accessible_unit_ids(&user).await?;
+    let in_scope = || {
+        User::person.exists_where(Person::u_id.is_in(accessible_ids.clone()))
+            | User::units.exists_where(Unit::id.is_in(accessible_ids.clone()))
+    };
+    let target = User::query()
+        .with(User::person)
+        .filter(User::id.eq(id))
+        .filter(User::deleted_at.is_null())
+        .filter(in_scope())
+        .first()
+        .await?;
+    let Some(target) = target else {
+        return Err(ApiError::not_found().into_error());
+    };
+
+    let etag = format!("\"user-{}-{}\"", target.id, target.updated_at.as_second());
+    let mut data = api_users(vec![target]).await?;
+    let data = data.pop().expect("one user in, one DTO out");
+    Ok(Response::new(Json(json!({ "data": data }))).with_header("etag", etag))
+}
+
+/// One person who can be given an account, as the picker
+/// returns it (user/role management task 4 of 12) — an
+/// explicit DTO with exactly these keys: name, unit and
+/// masked `n_code` only, never `phone` or `birth_date`.
+#[derive(serde::Serialize)]
+pub struct ApiPersonCandidate {
+    pub person_id: i64,
+    pub name: String,
+    pub n_code: String,
+    pub unit_id: i64,
+    pub unit_name: String,
+}
+
+impl From<Person> for ApiPersonCandidate {
+    fn from(person: Person) -> Self {
+        Self {
+            person_id: person.id,
+            name: person.full_name(),
+            n_code: national_code::mask_national_code(&person.n_code),
+            // The scope filter guarantees a unit inside the
+            // accessible set, so both are present; the
+            // fallbacks only keep a broken row from panicking.
+            unit_id: person.u_id.unwrap_or(0),
+            unit_name: person.unit.as_ref().map(|unit| unit.name.clone()).unwrap_or_default(),
+        }
+    }
+}
+
+/// The validated query of `GET /api/v1/users/person-candidates`
+/// — strict like the other v1 lists. Sort is `id` or `name`
+/// only (the contract's allowlist for the picker).
+struct PersonCandidatesQuery {
+    search: Option<String>,
+    unit_id: Option<i64>,
+    sort: String,
+    descending: bool,
+    per_page: u64,
+}
+
+const PERSON_CANDIDATES_SORTS: [&str; 2] = ["id", "name"];
+
+fn parse_person_candidates_query(request: &Request) -> Result<PersonCandidatesQuery, ApiError> {
+    let params = query_params(request);
+    let mut errors: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut invalid = |field: &str| {
+        errors
+            .entry(field.to_string())
+            .or_default()
+            .push("مقدار این فیلد معتبر نیست.".to_string());
+    };
+
+    if let Some(page) = params.get("page")
+        && page
+            .parse::<u64>()
+            .map_or(true, |page| page == 0 || page > u64::from(u32::MAX))
+    {
+        invalid("page");
+    }
+
+    let per_page = match params.get("per_page") {
+        None => 20,
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(value) if (1..=100).contains(&value) => value,
+            _ => {
+                invalid("per_page");
+                20
+            }
+        },
+    };
+
+    let unit_id = match params.get("unit_id") {
+        None => None,
+        Some(raw) => match raw.parse::<i64>() {
+            Ok(value) if value > 0 => Some(value),
+            _ => {
+                invalid("unit_id");
+                None
+            }
+        },
+    };
+
+    let sort = match params.get("sort") {
+        None => "id".to_string(),
+        Some(raw) if PERSON_CANDIDATES_SORTS.contains(&raw.as_str()) => raw.clone(),
+        Some(_) => {
+            invalid("sort");
+            "id".to_string()
+        }
+    };
+    let descending = match params.get("direction").map(String::as_str) {
+        None | Some("asc") => false,
+        Some("desc") => true,
+        Some(_) => {
+            invalid("direction");
+            false
+        }
+    };
+
+    if errors.is_empty() {
+        Ok(PersonCandidatesQuery {
+            search: params.get("search").cloned().filter(|term| !term.trim().is_empty()),
+            unit_id,
+            sort,
+            descending,
+            per_page,
+        })
+    } else {
+        Err(ApiError::validation(errors))
+    }
+}
+
+/// `GET /api/v1/users/person-candidates` — the create-account
+/// picker (user/role management task 4 of 12), same gate as
+/// the users list. The literal path is routed before
+/// `/users/{id}`, so `person-candidates` is never read as a
+/// user id. Persons whose `u_id` is inside the caller's
+/// accessible units and who have NO account at all: a person
+/// with a soft-deleted account is not a candidate either —
+/// the plan's matrix says "without an existing account" and
+/// the service layer refuses to recreate one (restore, don't
+/// recreate), so offering them here would dead-end at create.
+/// (The contract text says "no active account"; that wording
+/// is the recorded gap, the plan/service behavior wins.)
+/// Search and the `unit_id` filter only narrow the scope (a
+/// unit outside it is an empty page); pagination is the one
+/// v1 shape with strict 422s.
+pub async fn users_person_candidates(
+    Authenticated(user): Authenticated<User>,
+    request: Request,
+) -> laravel::Result<Json<serde_json::Value>> {
+    let query = match parse_person_candidates_query(&request) {
+        Ok(query) => query,
+        Err(error) => return Err(error.into_error()),
+    };
+
+    let accessible_ids = access::accessible_unit_ids(&user).await?;
+    let mut persons = Person::query()
+        .with(Person::unit)
+        .filter(Person::u_id.is_in(accessible_ids))
+        .doesnt_have(Person::user)
+        .filter(query.unit_id.map(|id| Person::u_id.eq(id)));
+
+    if let Some(search) = &query.search {
+        let words = person_search_words(search);
+        if !words.is_empty() {
+            persons = persons.filter(db::all(words.into_iter().map(|word| {
+                let name = Person::f_name.contains(&word) | Person::l_name.contains(&word);
+                if word.bytes().all(|byte| byte.is_ascii_digit()) {
+                    name | Person::n_code.contains(&word)
+                } else {
+                    name
+                }
+            })));
+        }
+    }
+
+    persons = match query.sort.as_str() {
+        "name" => {
+            if query.descending {
+                persons.order_by(Person::f_name.desc()).order_by(Person::l_name.desc())
+            } else {
+                persons.order_by(Person::f_name.asc()).order_by(Person::l_name.asc())
+            }
+        }
+        _ => persons.order_by(if query.descending {
+            Person::id.desc()
+        } else {
+            Person::id.asc()
+        }),
+    };
+    if query.sort != "id" {
+        persons = persons.order_by(Person::id.asc());
+    }
+
+    let page = persons
+        .paginate(query.per_page)
+        .await?
+        .with_query_string()
+        .map(ApiPersonCandidate::from);
+
+    Ok(Json(json!({
+        "data": page.items(),
+        "meta": {
+            "current_page": page.current_page(),
+            "per_page": page.per_page(),
+            "total": page.total(),
+            "last_page": page.last_page(),
+        },
+        "links": {
+            "first": page.url(1),
+            "last": page.url(page.last_page()),
+            "prev": page.previous_page_url(),
+            "next": page.next_page_url(),
+        },
+    })))
 }
 
 /// `GET /api/v1/tickets/meta` — the ticket vocabulary a create
