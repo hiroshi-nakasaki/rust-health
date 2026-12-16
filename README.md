@@ -44,6 +44,9 @@
 - [x] فاز API-first، تسک ۱۲ از ۱۲ — سخت‌سازی و بستن فاز: CORS از `Any` به فهرست صریح محیط تبدیل شد (`CORS_ALLOWED_ORIGINS` با مقادیر جداشده با کاما در `src/config/cors.rs`؛ خالی/تنظیم‌نشده یعنی هیچ origin مرورگری مجاز نیست — fail-closed، چون کلاینت Flutter نیتیو CORS نمی‌خواهد و پنل وب هم‌origin است؛ `credentials=false` ماند و methods/headers به نیاز واقعی v1 محدود شدند: `GET`/`POST`/`OPTIONS` و `Authorization`/`Content-Type`/`Accept`؛ مسیر `api/*` حفظ شد و متغیر در `.env.example` مستند شد). prune روزانه توکن‌ها: `api_tokens::prune_expired` ردیف‌هایی را که بیش از ۲۴ ساعت از انقضایشان گذشته hard-delete می‌کند (معادل `sanctum:prune-expired` با grace ‏۲۴ ساعت؛ عملاً حذف حدود ۴۸ ساعت بعد از صدور)، ردیف‌های منقضی‌نشده — حتی revoked/rotated — دست نمی‌خورند تا تشخیص reuse تا پایان عمر+grace ممکن بماند، idempotent است و فقط شمارش حذف‌شده‌ها لاگ می‌شود؛ command ‏`api-tokens:prune-expired` روزانه (`0 0 * * *`) در scheduler ثبت شد. معیار خروج عددی بخش ۷ طرح تک‌تک با شاهد راستی‌آزمایی شد (بخش «API» پایین). تست‌ها در `tests/api_hardening.rs`؛ فاز ۴ کامل شد (۱۲/۱۲)
 - [x] بخش ۵ بک‌لاگ — هدر `Clear-Site-Data` روی خروج وب: پاسخ `POST /logout` هدر `Clear-Site-Data: "cache"` می‌فرستد، دقیقاً مثل h-dashboard (#2074؛ فقط `"cache"`، نه `"cookies"`/`"storage"` — کوکی‌های سشن/remember را `auth.logout()` باطل می‌کند و داده‌ای در DOM storage نیست)؛ با middleware ‏`clear_site_data_on_logout` در `src/http/middleware/clear_site_data.rs` فقط روی همین route. پاسخ‌های عادی (صفحه ورود، صفحه احرازشده) و `POST /api/v1/logout` این هدر را ندارند (کلاینت native داده مرورگری برای پاک‌کردن ندارد) و redirect و رفتار سشن عوض نشده. تست‌ها در `tests/auth.rs` و `tests/api_auth.rs`؛ ۲۴۰ تست سبز، clippy و fmt تمیز
 - [x] بخش تیکت‌ها، تسک ۱ از ۱۴ — Migration و مدل‌ها: migration ‏`000011` هر هفت جدول را می‌سازد (`tickets` با `ticket_code` یکتا `T-` + ۸ نویسه، CHECK اولویت فقط `low|normal|urgent` و وضعیت فقط `created|forwarded|accepted|completed|rejected` با پیش‌فرض `created`، `version` از ۱ برای If-Match آینده، بدون `task_id`/`schedule_id` تا بخش todos؛ `task_activities` بدون CHECK روی `action` چون واژگان h-dashboard باز است؛ `attachments`؛ `ticket_comments` درختی با soft delete ستونی و بدون `body_html`؛ `ticket_comment_reactions` با یکتایی سه‌تایی؛ `notification_outbox` فقط ثبت رویداد؛ `idempotency_keys` با یکتایی `(user_id, route, key)`) و ایندکس‌های `(unit_id, status)`، `(current_assignee_id, status)` و `(ticket_id, parent_id, created_at)`. مدل‌ها و روابط (از جمله روابط معکوس روی `User`/`Unit`)، ثابت‌های وضعیت/اولویت و predicate مشترک باز/بسته (archived هم بسته است)، تولید کد با retry محدود، factory هر هفت مدل و seeder نمونه جدا و idempotent ‏`sample_tickets` (پنج تیکت با هر پنج وضعیت). هیچ endpoint/route/policy/ability یا تغییر OpenAPI در این تسک نیست (تسک ۲/۱۴). تست‌ها در `tests/tickets.rs`؛ ۲۵۱ تست سبز، clippy و fmt تمیز
+- [x] بخش تیکت‌ها، تسک ۲ از ۱۴ — لایه دسترسی و آماده‌سازی ساخت: دو ability به نگاشت واحد `ABILITY_PERMISSIONS` اضافه شد (`tickets:read` از هر چهار مجوز تیکت — از جمله فقط `create_ticket`، انحراف عمدی از h-dashboard تا نقش `user` تیکت خودش را ببیند — و `tickets:write` از `create_ticket|manage_unit_tickets`؛ ability فقط تضعیف‌کننده است و login/refresh از همان `api_token_abilities` صادر می‌کنند). `TicketPolicy` کنار مدل: مشاهده = سازنده/مسئول فعلی یا (مقصد در اسکوپ و `view_assigned_tickets|view_all_tickets`)، مدیریت = `manage_unit_tickets` + مقصد در اسکوپ (استثنای سازنده/مسئول مدیریت نمی‌دهد)، ساخت = `create_ticket` + مقصد واجد شرایط و cross-unit؛ بدون میان‌بر ادمین، اسکوپ خالی fail-closed. predicate واحد مقصد در `src/support/tickets.rs` (`can_receive_tickets` + فعال + نبودن واحد خود سازنده؛ بدون `u_id` استثنا اعمال نمی‌شود) که picker و validator ساخت و فرم وب هر سه از آن استفاده می‌کنند. دو endpoint پشت `tickets:write` + `create_ticket`: ‏`GET /api/v1/tickets/meta` با شکل دقیق `{data:{statuses,priorities}}` و برچسب‌های رسمی فارسی، و `GET /api/v1/tickets/target-units` فقط واحدهای واجد شرایط (از جمله بیرون اسکوپ) با جستجو در نام، pagination یک‌شکل v1 ‏(پیش‌فرض ۲۰، سقف ۱۰۰، نامعتبر 422) و DTO دقیق ۸کلیدی. هر دو عملیات در `contracts/openapi.yaml` با متادیتای دسترسی؛ invariant قرارداد: مجوز عملیات زیرمجموعه مجوزهای صادرکننده ability است (meta فقط `create_ticket` می‌خواهد ولی `tickets:write` با `manage_unit_tickets` هم صادر می‌شود). هیچ endpoint خواندن/ساخت تیکت در این تسک نیست (تسک‌های ۳ و ۴). تست‌ها در `tests/api_tickets.rs`؛ ۲۵۶ تست سبز، clippy و fmt تمیز
+
+- [x] بخش مدیریت کاربران و نقش‌ها، تسک ۲ از ۱۲ — قرارداد OpenAPI و abilities: چهار ability به نگاشت واحد `ABILITY_PERMISSIONS` اضافه شد (`users:read`+`users:write` فقط از `manage_users` و `roles:read`+`roles:write` فقط از `manage_roles`؛ هیچ‌کدام جفت دیگر را صادر نمی‌کند، ability فقط تضعیف‌کننده است و login/refresh از همان `api_token_abilities` صادر می‌کنند و refresh از مجوز فعلی بازسازی می‌کند؛ توکن‌های قبلی abilityهای جدید را تا login/refresh بعدی ندارند و مهاجرت توکن ساخته نمی‌شود). قرارداد بخش پیش از هر handler در `contracts/openapi.yaml` بسته شد: ۲۶ عملیات برنامه‌ریزی‌شده با `x-planned: true` و تسک پیاده‌سازی هرکدام (خواندن کاربران/person-candidates تسک ۴، ساخت ۵، ویرایش full-sync/بازنشانی رمز/غیرفعال/بازیابی ۶، نقش/مجوز و انتساب رویدادمحور و effective-access تسک ۷، عضویت واحدی ۸، activity-log تسک ۱۱) کنار ۱۱ عملیات پیاده‌شده؛ تخصیص امتیاز گیت دوگانه است (`users:write`+`roles:write` و `manage_users`+`manage_roles` با `x-required-permissions-mode: all`)، ساخت/حذف/تغییرنام مجوز فقط admin، `Idempotency-Key` روی `POST /users` و `POST /roles` و `If-Match` روی ویرایش کاربر/نقش، `n_code` فقط ماسک‌شده و هرگز در مسیر، `must_change_password` در DTO کاربر و `current_password` فقط write-only. هشت کد خطای تازه به `ApiErrorCode` و enum قرارداد اضافه شد (`STEP_UP_REQUIRED`/`PASSWORD_CHANGE_REQUIRED` افزوده محلی؛ شش کد بخش ۱۰ قرارداد دسترسی)؛ `ACCESS_DENIED` جدا نمی‌شود و به `AUTH_FORBIDDEN` نگاشت می‌شود و کدهای تفویض موکول‌اند. تست قرارداد دقیق حساب می‌کند: عملیات spec = پیاده‌شده + فهرست صریح `PLANNED` (بدون کم/زیاد/هم‌پوشانی)، مسیرهای PLANNED هنوز همان 404 پاکت خطا را می‌دهند و هر تسک بعدی ورودی‌اش را از `PLANNED` حذف می‌کند. هیچ handler/RoleGuard/migration در این تسک نیست (تسک ۳). تست‌ها در `tests/api_contract.rs` و `tests/api_ability_gate.rs`؛ ۲۶۰ تست سبز، clippy و fmt تمیز
 
 ### نقش‌ها و مجوزها
 
@@ -110,19 +113,33 @@ CI تولید و کامپایل می‌شود (`bash scripts/generate-api-client
   `AUTH_UNAUTHENTICATED`، `AUTH_FORBIDDEN`، `RESOURCE_NOT_FOUND`،
   `VALIDATION_FAILED`، `RATE_LIMITED` (با `Retry-After`)،
   `TOKEN_REFRESH_TOO_EARLY`، `CONFLICT`، `PRECONDITION_FAILED`،
-  `SERVER_ERROR` (بدون جزئیات داخلی).
+  `SERVER_ERROR` (بدون جزئیات داخلی)، به‌علاوه از تسک ۲/۱۲ مدیریت
+  کاربران و نقش‌ها: `STEP_UP_REQUIRED` و `PASSWORD_CHANGE_REQUIRED`
+  (افزوده محلی rust-health) و `ROLE_NOT_FOUND`، `PERMISSION_NOT_FOUND`،
+  `ROLE_ASSIGNMENT_CONFLICT`، `SCOPE_REQUIRED`، `SCOPE_INVALID`،
+  `SCOPE_OUT_OF_AUTHORITY`.
 - **صفحه‌بندی یک‌شکل:** `{data, meta:{current_page, per_page, total,
   last_page}, links:{first, last, prev, next}}`؛ `per_page` پیش‌فرض ۲۰،
   سقف ۱۰۰، مقدار نامعتبر 422 بدون clamp خاموش.
 - **ماسک کد ملی:** `n_code` هرگز کامل برنمی‌گردد (۳ اول + ۲ آخر) و
   هرگز پارامتر مسیر نیست؛ در persons هم `phone`/`birth_date` عمداً در
   v1 نیست (کمینه‌سازی PII).
-- **فقط ability خواندنی:** در v1 فقط `units:read` و `persons:read`
-  صادر می‌شود؛ ability فقط محدودکننده است و permission اسپاتی هم
-  لازم است (هر دو نیمه). scope سازمانی fail-closed است و خارج از
-  scope همان 404 یکسان `RESOURCE_NOT_FOUND` برمی‌گردد.
-- **Idempotency-Key / If-Match:** فقط رزرو قراردادی در spec تا اولین
-  endpoint نوشتنی؛ هنوز هیچ عملیاتی آن‌ها را نمی‌پذیرد.
+- **abilityها:** `units:read` (از `organization`)، `persons:read`
+  (از `kargozini`/`manage_personnel`)، `tickets:read`/`tickets:write`
+  (از مجوزهای تیکت) و از تسک ۲/۱۲ مدیریت کاربران و نقش‌ها
+  `users:read`+`users:write` (فقط از `manage_users`) و
+  `roles:read`+`roles:write` (فقط از `manage_roles`)؛ ability فقط
+  محدودکننده است و permission اسپاتی تازه هم لازم است (هر دو نیمه؛
+  تخصیص امتیاز گیت دوگانه هر دو جفت را می‌خواهد). توکن‌های صادرشده
+  پیش از گسترش نگاشت، abilityهای جدید را تا login/refresh بعدی
+  ندارند (refresh از permission فعلی بازسازی می‌کند؛ مهاجرت توکن
+  نیست). scope سازمانی fail-closed است و خارج از scope همان 404
+  یکسان `RESOURCE_NOT_FOUND` برمی‌گردد.
+- **Idempotency-Key / If-Match:** در قرارداد عملیات برنامه‌ریزی‌شده
+  مدیریت کاربران و نقش‌ها (`Idempotency-Key` روی `POST /users` و
+  `POST /roles`؛ `If-Match` روی ویرایش کاربر/نقش)؛ هنوز هیچ handler
+  پیاده‌شده‌ای آن‌ها را نمی‌خواند و با تسک handler هر عملیات فعال
+  می‌شوند.
 - **چرخه عمر توکن:** عمر ۲۴ ساعت، refresh فقط در ۶۰ دقیقه آخر (چرخش
   با تشخیص reuse)، سقف ۱۰ توکن زنده برای هر کاربر، prune روزانه با
   grace ‏۲۴ ساعت بعد از انقضا.
@@ -396,6 +413,9 @@ permissions" below).
 - [x] API-first phase, task 12 of 12 — hardening and phase close: CORS went from `Any` to an explicit per-environment list (`CORS_ALLOWED_ORIGINS`, comma-separated, in `src/config/cors.rs`; empty/unset allows no browser origin — fail-closed, because the native Flutter client needs no CORS and the web panel is same-origin; `credentials=false` stays and methods/headers are limited to what v1 uses: `GET`/`POST`/`OPTIONS` and `Authorization`/`Content-Type`/`Accept`; the `api/*` path is kept and the variable is documented in `.env.example`). Daily token prune: `api_tokens::prune_expired` hard-deletes rows expired more than 24 hours ago (the `sanctum:prune-expired` 24-hour grace; in practice deletion about 48 hours after issue), never touches unexpired rows — revoked/rotated included — so reuse detection works for the whole life plus grace, is idempotent, and logs only the deleted count; the `api-tokens:prune-expired` command is scheduled daily (`0 0 * * *`). The numeric exit criteria of plan section 7 were verified one by one with evidence (the API section below). Tests in `tests/api_hardening.rs`; phase 4 is complete (12/12)
 - [x] Backlog section 5 — `Clear-Site-Data` header on web logout: the `POST /logout` response sends `Clear-Site-Data: "cache"`, exactly like h-dashboard (#2074; `"cache"` only, not `"cookies"`/`"storage"` — `auth.logout()` already invalidates the session/remember cookies and no DOM storage holds session data), via the `clear_site_data_on_logout` middleware in `src/http/middleware/clear_site_data.rs` mounted only on that route. Ordinary responses (login page, an authenticated page) and `POST /api/v1/logout` carry no such header (the native client has no browser site data to clear), and the redirect/session behavior is unchanged. Tests in `tests/auth.rs` and `tests/api_auth.rs`; 240 tests green, clippy and fmt clean
 - [x] Tickets section, task 1 of 14 — migration and models: migration `000011` creates all seven tables (`tickets` with a unique `ticket_code` of `T-` + 8 characters, priority CHECK only `low|normal|urgent`, status CHECK only `created|forwarded|accepted|completed|rejected` defaulting to `created`, `version` starting at 1 for the future If-Match, no `task_id`/`schedule_id` until the todos section; `task_activities` with no CHECK on `action` because h-dashboard's vocabulary is open; `attachments`; tree `ticket_comments` with column-only soft delete and no `body_html`; `ticket_comment_reactions` with the unique triple; `notification_outbox` recording events only; `idempotency_keys` unique on `(user_id, route, key)`) and the `(unit_id, status)`, `(current_assignee_id, status)` and `(ticket_id, parent_id, created_at)` indexes. Models and relations (including the reverse relations on `User`/`Unit`), status/priority constants with the one shared open/closed predicate (archived counts as closed), bounded-retry code generation, factories for all seven models and the separate idempotent `sample_tickets` seeder (five tickets, every status once). No endpoint, route, policy, ability or OpenAPI change in this task (task 2 of 14). Tests in `tests/tickets.rs`; 251 tests green, clippy and fmt clean
+- [x] Tickets section, task 2 of 14 — access layer and create preparation: two abilities join the single `ABILITY_PERMISSIONS` mapping (`tickets:read` from any of the four ticket permissions — including `create_ticket` alone, a deliberate deviation from h-dashboard so the `user` role sees its own tickets — and `tickets:write` from `create_ticket|manage_unit_tickets`; abilities only attenuate and login/refresh mint them through the same `api_token_abilities`). `TicketPolicy` beside the model: view = creator/current assignee or (destination in scope + `view_assigned_tickets|view_all_tickets`), manage = `manage_unit_tickets` + destination in scope (the creator/assignee exception grants no management), create = `create_ticket` + an eligible destination, cross-unit; no admin shortcut, empty scope fail-closed. The one destination predicate in `src/support/tickets.rs` (`can_receive_tickets` + active + not the creator's own unit; no `u_id` means no exclusion) shared by the picker, the create validator and the web form. Two endpoints behind `tickets:write` + `create_ticket`: `GET /api/v1/tickets/meta` with the exact `{data:{statuses,priorities}}` shape and official Persian labels, and `GET /api/v1/tickets/target-units` with only eligible units (out-of-scope included), name search, the one v1 pagination shape (default 20, cap 100, invalid 422) and an exact 8-key DTO. Both operations are in `contracts/openapi.yaml` with access metadata; the contract invariant is now that an operation's permissions are a subset of the ability's issuing permissions (meta requires only `create_ticket` while `tickets:write` is also issued for `manage_unit_tickets`). No ticket read/create endpoint in this task (tasks 3 and 4). Tests in `tests/api_tickets.rs`; 256 tests green, clippy and fmt clean
+
+- [x] User/role management section, task 2 of 12 — OpenAPI contract and abilities: four abilities join the single `ABILITY_PERMISSIONS` mapping (`users:read` + `users:write` only from `manage_users`, `roles:read` + `roles:write` only from `manage_roles`; neither permission issues the other pair, abilities only attenuate, login/refresh mint through the same `api_token_abilities` and refresh rebuilds from current permissions; tokens issued before the widening carry the new abilities only after their next login/refresh and no token migration is made). The section contract is closed in `contracts/openapi.yaml` before any handler: 26 planned operations marked `x-planned: true` with their implementation task (users read/person-candidates task 4, create 5, full-sync update/reset-password/deactivate/restore 6, roles/permissions, event-sourced assignments and effective-access 7, unit membership 8, activity log 11) beside the 11 implemented ones; privilege assignment is a dual gate (`users:write` + `roles:write` and `manage_users` + `manage_roles`, `x-required-permissions-mode: all`), permission create/delete/rename is admin-only, `Idempotency-Key` sits on `POST /users` and `POST /roles` and `If-Match` on user/role edits, `n_code` is masked only and never in a path, `must_change_password` is in the user DTO and `current_password` is write-only. Eight new error codes join `ApiErrorCode` and the contract enum (`STEP_UP_REQUIRED`/`PASSWORD_CHANGE_REQUIRED` local additions; the six access-control section-10 codes); `ACCESS_DENIED` is not split out and maps to `AUTH_FORBIDDEN`, and the delegation codes are deferred. The contract test accounts exactly: spec operations = implemented + the explicit `PLANNED` list (no gap, extra or overlap), PLANNED routes still answer the same 404 error envelope, and each later task removes its entries from `PLANNED`. No handler, RoleGuard or migration in this task (task 3). Tests in `tests/api_contract.rs` and `tests/api_ability_gate.rs`; 260 tests green, clippy and fmt clean
 
 ### Roles and permissions
 
@@ -631,21 +651,35 @@ Fixed v1 contracts:
   code list: `AUTH_INVALID_CREDENTIALS`, `AUTH_UNAUTHENTICATED`,
   `AUTH_FORBIDDEN`, `RESOURCE_NOT_FOUND`, `VALIDATION_FAILED`,
   `RATE_LIMITED` (with `Retry-After`), `TOKEN_REFRESH_TOO_EARLY`,
-  `CONFLICT`, `PRECONDITION_FAILED`, `SERVER_ERROR` (no internals).
+  `CONFLICT`, `PRECONDITION_FAILED`, `SERVER_ERROR` (no internals),
+  plus, from user/role management task 2 of 12, `STEP_UP_REQUIRED`
+  and `PASSWORD_CHANGE_REQUIRED` (rust-health local additions) and
+  `ROLE_NOT_FOUND`, `PERMISSION_NOT_FOUND`,
+  `ROLE_ASSIGNMENT_CONFLICT`, `SCOPE_REQUIRED`, `SCOPE_INVALID`,
+  `SCOPE_OUT_OF_AUTHORITY`.
 - **One pagination shape:** `{data, meta:{current_page, per_page,
   total, last_page}, links:{first, last, prev, next}}`; `per_page`
   default 20, cap 100, invalid values 422 with no silent clamp.
 - **Masked national code:** `n_code` is never returned in full
   (first three + last two) and is never a path parameter; persons
   deliberately omits `phone`/`birth_date` in v1 (PII minimisation).
-- **Read abilities only:** v1 issues only `units:read` and
-  `persons:read`; an ability only attenuates and the Spatie
-  permission is also required (both halves). Organizational scope
-  is fail-closed and out-of-scope is the same uniform 404
-  `RESOURCE_NOT_FOUND`.
-- **Idempotency-Key / If-Match:** a documented contract reservation
-  only, until the first write endpoint; no operation accepts them
-  yet.
+- **Abilities:** `units:read` (from `organization`), `persons:read`
+  (from `kargozini`/`manage_personnel`), `tickets:read`/
+  `tickets:write` (from the ticket permissions) and, from user/role
+  management task 2 of 12, `users:read` + `users:write` (only from
+  `manage_users`) and `roles:read` + `roles:write` (only from
+  `manage_roles`); an ability only attenuates and the fresh Spatie
+  permission is also required (both halves; privilege assignment
+  is a dual gate needing both pairs). Tokens issued before the
+  mapping widened do not carry the new abilities until their next
+  login or refresh (refresh rebuilds from current permissions; no
+  token migration). Organizational scope is fail-closed and
+  out-of-scope is the same uniform 404 `RESOURCE_NOT_FOUND`.
+- **Idempotency-Key / If-Match:** in the planned user/role
+  management contract (`Idempotency-Key` on `POST /users` and
+  `POST /roles`; `If-Match` on user/role edits); no implemented
+  handler reads them yet — each activates with its operation's
+  handler task.
 - **Token lifecycle:** 24-hour lifetime, refresh only in the last
   60 minutes (rotation with reuse detection), cap of 10 live
   tokens per user, daily prune with a 24-hour post-expiry grace.

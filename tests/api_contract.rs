@@ -3,24 +3,125 @@ use std::path::PathBuf;
 
 use app::support::api_error::ApiErrorCode;
 use app::support::api_tokens::ABILITY_PERMISSIONS;
+use laravel::testing::prelude::*;
 use serde_yaml_ng::Value;
 
 // API-first phase, task 9 of 12: the OpenAPI contract
 // (`contracts/openapi.yaml`) and its contract test. The spec is
 // the client-facing source of truth for `/api/v1`; these tests
 // pin it to the code so the two cannot drift: every production
-// v1 route is documented (and nothing else is), every operation
-// declares how it is reached, the abilities a gated route names
-// are exactly what `api_token_abilities` can issue for its
-// permissions, and the error-code enum is the closed ADR-2 list.
-// No database is needed: the route table comes from the built
-// application, the mapping from `ABILITY_PERMISSIONS` (the table
-// `api_token_abilities` reads), and the codes from `ApiErrorCode`.
+// v1 route is documented, every operation declares how it is
+// reached, the abilities a gated route names are exactly what
+// `api_token_abilities` can issue for its permissions, and the
+// error-code enum is the closed ADR-2 list.
+//
+// User/role management, task 2 of 12: the section's contract is
+// documented before any handler exists, so the accounting is now
+// exact in three sets — documented operations = implemented
+// routes + the explicit `PLANNED` list below, with no overlap
+// and no gap. A planned operation carries `x-planned: true` and
+// its implementation task in the spec, still answers the plain
+// unknown-route 404 envelope, and each implementation task
+// (4/12 users read, 5/12 create, 6/12 edit/lifecycle, 7/12
+// roles/permissions/assignments, 8/12 unit membership, 11/12
+// activity log) removes its entries from `PLANNED` as its
+// handler lands; forgetting either half turns this file red.
+// Except for the planned-404 probe, no database is needed: the
+// route table comes from the built application, the mapping from
+// `ABILITY_PERMISSIONS` (the table `api_token_abilities` reads),
+// and the codes from `ApiErrorCode`.
 
 /// No v1 route is excluded from the contract: task 11 removed
 /// the last testing-only probe when the persons endpoints
 /// landed, so every routed v1 operation must be documented.
 const TESTING_ONLY_ROUTES: [(&str, &str); 0] = [];
+
+/// The user/role management operations documented in task 2 of
+/// 12 but not implemented yet, as `(method, path)`. This list is
+/// the only place a documented-but-unrouted operation may hide:
+/// the spec must mark exactly these `x-planned: true`, none of
+/// them may be routed yet, and every other documented operation
+/// must be routed. Remove an entry in the task that implements
+/// it (and drop its `x-planned` markers in the spec).
+const PLANNED: [(&str, &str); 26] = [
+    // Users read (task 4 of 12). The literal person-candidates
+    // path is declared before `/users/{id}` so it can never be
+    // read as a user id.
+    ("get", "/api/v1/users"),
+    ("get", "/api/v1/users/person-candidates"),
+    ("get", "/api/v1/users/{id}"),
+    // Create (task 5 of 12), edit/lifecycle (task 6 of 12).
+    ("post", "/api/v1/users"),
+    ("put", "/api/v1/users/{id}"),
+    ("post", "/api/v1/users/{id}/reset-password"),
+    ("post", "/api/v1/users/{id}/deactivate"),
+    ("post", "/api/v1/users/{id}/restore"),
+    // Unit membership (task 8 of 12).
+    ("put", "/api/v1/users/{id}/units"),
+    // Roles and permissions (task 7 of 12).
+    ("get", "/api/v1/roles"),
+    ("post", "/api/v1/roles"),
+    ("get", "/api/v1/roles/{role_id}"),
+    ("patch", "/api/v1/roles/{role_id}"),
+    ("delete", "/api/v1/roles/{role_id}"),
+    ("put", "/api/v1/roles/{role_id}/permissions"),
+    ("get", "/api/v1/permissions"),
+    ("post", "/api/v1/permissions"),
+    ("patch", "/api/v1/permissions/{id}"),
+    ("delete", "/api/v1/permissions/{id}"),
+    // Event-sourced assignments, grants, effective access
+    // (task 7 of 12).
+    ("get", "/api/v1/users/{user_id}/role-assignments"),
+    ("post", "/api/v1/users/{user_id}/role-assignments"),
+    ("post", "/api/v1/role-assignments/{assignment_id}/end"),
+    ("post", "/api/v1/users/{user_id}/permission-grants"),
+    ("post", "/api/v1/permission-grants/{grant_id}/end"),
+    ("get", "/api/v1/users/{user_id}/effective-access"),
+    // Activity log (task 11 of 12).
+    ("get", "/api/v1/activity-log"),
+];
+
+fn planned_set() -> BTreeSet<(String, String)> {
+    PLANNED
+        .iter()
+        .map(|(method, path)| (method.to_string(), path.to_string()))
+        .collect()
+}
+
+/// The operations the spec itself marks `x-planned: true`.
+fn spec_planned_set(spec: &Value) -> BTreeSet<(String, String)> {
+    operations(spec)
+        .into_iter()
+        .filter(|(_, _, operation)| get(operation, "x-planned").and_then(Value::as_bool) == Some(true))
+        .map(|(method, path, _)| (method, path))
+        .collect()
+}
+
+/// Parameter names of an operation, resolving `$ref`s into
+/// `components/parameters` (the shared Idempotency-Key/If-Match
+/// headers), as `(name, in)` pairs.
+fn parameter_names(spec: &Value, operation: &Value) -> Vec<(String, String)> {
+    let mut names = Vec::new();
+    let Some(parameters) = get(operation, "parameters") else {
+        return names;
+    };
+    for parameter in parameters.as_sequence().expect("parameters is a list") {
+        let resolved = match get(parameter, "$ref").and_then(Value::as_str) {
+            Some(reference) => {
+                let name = reference
+                    .strip_prefix("#/components/parameters/")
+                    .unwrap_or_else(|| panic!("unexpected parameter $ref {reference}"));
+                required(required(required(spec, "components"), "parameters"), name)
+            }
+            None => parameter,
+        };
+        names.push((
+            required(resolved, "name").as_str().expect("parameter name").to_string(),
+            required(resolved, "in").as_str().expect("parameter in").to_string(),
+        ));
+    }
+    names
+}
 
 fn spec() -> Value {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("contracts/openapi.yaml");
@@ -126,9 +227,30 @@ fn the_spec_covers_exactly_the_production_v1_routes() {
         excluded, expected_excluded,
         "no testing-only route remains to exclude from the contract"
     );
+
+    // Exact three-set accounting (user/role management task 2 of
+    // 12): documented = implemented + PLANNED, PLANNED disjoint
+    // from implemented, and the spec's own `x-planned` markers
+    // are exactly the PLANNED list. Deleting a path from the
+    // spec, documenting an unlisted future route, landing a
+    // handler without removing its PLANNED entry, or removing an
+    // entry without landing the handler all fail here.
+    let planned = planned_set();
+    assert_eq!(planned.len(), PLANNED.len(), "PLANNED has no duplicates");
+    assert!(
+        planned.is_disjoint(&routed),
+        "a PLANNED operation is already routed: {:?}",
+        planned.intersection(&routed).collect::<Vec<_>>()
+    );
+    let accounted: BTreeSet<(String, String)> = routed.union(&planned).cloned().collect();
     assert_eq!(
-        documented, routed,
-        "100% of production /api/v1 routes are in the spec, and nothing else is"
+        documented, accounted,
+        "documented operations are exactly the implemented routes plus PLANNED"
+    );
+    assert_eq!(
+        spec_planned_set(&spec),
+        planned,
+        "the spec marks exactly the PLANNED operations x-planned"
     );
     assert!(
         documented.contains(&("get".to_string(), "/api/v1/health".to_string())),
@@ -138,6 +260,67 @@ fn the_spec_covers_exactly_the_production_v1_routes() {
         !documented.iter().any(|(_, path)| path == "/api/version"),
         "/api/version is outside v1 and outside the contract"
     );
+
+    // The literal person-candidates path is declared before the
+    // parameterised user path, so it can never be read as an id
+    // when task 4 of 12 routes both (the spec says so too).
+    let paths: Vec<String> = required(&spec, "paths")
+        .as_mapping()
+        .expect("paths is a mapping")
+        .keys()
+        .map(|path| path.as_str().expect("path is a string").to_string())
+        .collect();
+    let candidates = paths
+        .iter()
+        .position(|path| path == "/api/v1/users/person-candidates")
+        .expect("person-candidates is documented");
+    let user = paths
+        .iter()
+        .position(|path| path == "/api/v1/users/{id}")
+        .expect("user show is documented");
+    assert!(candidates < user, "person-candidates is declared before /users/{{id}}");
+}
+
+#[laravel::test]
+async fn planned_operations_still_answer_the_unknown_route_404(app: Application) {
+    // No handler exists for a PLANNED operation yet, so every one
+    // answers exactly like any unknown v1 path: the ADR-2 404
+    // envelope, indistinguishable and with no extra keys. The
+    // implementation task for each entry replaces this probe for
+    // its routes with real-endpoint tests.
+    for (method, path) in PLANNED {
+        let concrete = path
+            .replace("{id}", "1")
+            .replace("{user_id}", "1")
+            .replace("{role_id}", "1")
+            .replace("{assignment_id}", "1")
+            .replace("{grant_id}", "1");
+        let response = match method {
+            "get" => app.get(&concrete).await,
+            "post" => app.post(&concrete).await,
+            "put" => app.put(&concrete).await,
+            "patch" => app.patch(&concrete).await,
+            "delete" => app.delete(&concrete).await,
+            other => panic!("unexpected PLANNED method {other}"),
+        };
+        response.assert_status(404);
+        let body = response.json();
+        let object = body
+            .as_object()
+            .unwrap_or_else(|| panic!("{method} {concrete} error body is a JSON object"));
+        let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["code", "message"],
+            "{method} {concrete} is the exact 404 envelope"
+        );
+        assert_eq!(body["code"], "RESOURCE_NOT_FOUND", "{method} {concrete}");
+        assert!(
+            body["message"].as_str().is_some_and(|message| !message.is_empty()),
+            "{method} {concrete} carries a message"
+        );
+    }
 }
 
 #[test]
@@ -173,6 +356,21 @@ fn every_operation_declares_its_access() {
         assert!(
             operation_ids.insert(operation_id.to_string()),
             "duplicate operationId {operation_id}"
+        );
+
+        // Planned markers are all-or-nothing: a PLANNED operation
+        // names its implementation task, an implemented one
+        // carries neither marker.
+        let is_planned = planned_set().contains(&(method.clone(), path.clone()));
+        assert_eq!(
+            get(&operation, "x-planned").and_then(Value::as_bool),
+            is_planned.then_some(true),
+            "{method} {path} x-planned matches the PLANNED list"
+        );
+        assert_eq!(
+            get(&operation, "x-implementation-task").is_some(),
+            is_planned,
+            "{method} {path} names its implementation task iff planned"
         );
 
         let access = get(&operation, "x-access").and_then(Value::as_str);
@@ -211,6 +409,26 @@ fn every_operation_declares_its_access() {
                 );
                 assert!(!abilities.is_empty(), "{method} {path} names an ability");
                 assert!(!permissions.is_empty(), "{method} {path} names a permission");
+                // Permission mode: absent means any one named
+                // permission satisfies the gate (persons); `all`
+                // is the dual gate, where every named ability AND
+                // every named permission is required. Naming
+                // several abilities without `all` would be
+                // ambiguous, so it is refused here.
+                match get(&operation, "x-required-permissions-mode").and_then(Value::as_str) {
+                    None => assert_eq!(
+                        abilities.len(),
+                        1,
+                        "{method} {path} names several abilities without mode all"
+                    ),
+                    Some("all") => {
+                        assert!(
+                            abilities.len() > 1 && permissions.len() > 1,
+                            "{method} {path} mode all is a real dual gate"
+                        );
+                    }
+                    Some(other) => panic!("{method} {path} has unknown permissions mode {other}"),
+                }
                 assert_eq!(security.len(), 1, "{method} {path} needs the bearer token");
                 assert!(
                     get(&security[0], "bearerAuth").is_some(),
@@ -219,6 +437,47 @@ fn every_operation_declares_its_access() {
             }
         }
     }
+}
+
+#[test]
+fn permission_definition_is_admin_only_in_the_contract() {
+    // The shared contract names only GET /permissions; creating,
+    // deleting or renaming a permission is the recorded local
+    // extension (task 2 of 12) and is admin-only on top of the
+    // roles:write + manage_roles gate, while a label-only edit
+    // stays with manage_roles. The metadata must say so, not
+    // just the prose.
+    let spec = spec();
+    let mut seen = BTreeSet::new();
+    for (method, path, operation) in operations(&spec) {
+        match (method.as_str(), path.as_str()) {
+            ("post", "/api/v1/permissions") | ("delete", "/api/v1/permissions/{id}") => {
+                assert_eq!(
+                    get(&operation, "x-required-role").and_then(Value::as_str),
+                    Some("admin"),
+                    "{method} {path} is admin-only"
+                );
+                seen.insert((method, path));
+            }
+            ("patch", "/api/v1/permissions/{id}") => {
+                assert_eq!(
+                    get(&operation, "x-required-role-for-rename").and_then(Value::as_str),
+                    Some("admin"),
+                    "renaming a permission is admin-only"
+                );
+                assert!(
+                    get(&operation, "x-required-role").is_none(),
+                    "a label edit is not admin-only"
+                );
+                seen.insert((method, path));
+            }
+            _ => assert!(
+                get(&operation, "x-required-role").is_none() && get(&operation, "x-required-role-for-rename").is_none(),
+                "{method} {path} carries no stray role requirement"
+            ),
+        }
+    }
+    assert_eq!(seen.len(), 3, "all three permission writes are pinned");
 }
 
 #[test]
@@ -235,36 +494,98 @@ fn gated_abilities_are_derivable_from_their_permissions() {
         .collect();
     assert_eq!(documented, issued, "Ability enum matches the mapping");
 
-    // For every gated operation, each named ability is issued by
-    // `api_token_abilities` for exactly the named permissions: the
-    // spec's permission set for an ability is the mapping's set, so
-    // a token carrying the ability is always derivable from a user
-    // holding one of those permissions, and no permission that
-    // would issue the ability is left undocumented.
+    // For every gated operation, the named abilities and named
+    // permissions must be derivable from each other through the
+    // mapping, in both directions: every named ability is issued
+    // by at least one named permission (a caller passing the
+    // permission half can be minted the ability half), and every
+    // named permission issues at least one named ability (no
+    // permission is named that cannot contribute to the gate).
+    //
+    // Any-of operations (the default mode, one ability) keep the
+    // stricter subset rule: every named permission issues that
+    // ability. The subset may be strict — tickets meta/target-
+    // units require `create_ticket` while `tickets:write` is also
+    // issued for `manage_unit_tickets`, whose holders still fail
+    // that permission gate.
+    //
+    // Dual-gate operations (`x-required-permissions-mode: all`,
+    // user/role management task 2 of 12) name several abilities
+    // and several permissions and require every one of both: the
+    // pairing is pinned exactly — `users:write` + `roles:write`
+    // with `manage_users` + `manage_roles` — so privilege
+    // assignment can never be reached with only one half, and
+    // neither permission issues the other pair.
+    let mut dual_gates = 0;
     for (method, path, operation) in operations(&spec) {
         let Some(abilities) = get(&operation, "x-required-abilities") else {
             continue;
         };
+        let abilities: BTreeSet<String> = string_list(abilities).into_iter().collect();
         let permissions: BTreeSet<String> = string_list(required(&operation, "x-required-permissions"))
             .into_iter()
             .collect();
-        for ability in string_list(abilities) {
-            let mapped = ABILITY_PERMISSIONS
+        let issuing = |ability: &str| -> BTreeSet<String> {
+            ABILITY_PERMISSIONS
                 .iter()
                 .find(|(name, _)| *name == ability)
-                .unwrap_or_else(|| panic!("{method} {path} requires unissuable ability {ability}"));
-            let mapped_permissions: BTreeSet<String> =
-                mapped.1.iter().map(|permission| permission.to_string()).collect();
-            assert_eq!(
-                permissions, mapped_permissions,
-                "{method} {path}: {ability} is issued for exactly these permissions"
+                .unwrap_or_else(|| panic!("{method} {path} requires unissuable ability {ability}"))
+                .1
+                .iter()
+                .map(|permission| permission.to_string())
+                .collect()
+        };
+        for ability in &abilities {
+            assert!(
+                !permissions.is_disjoint(&issuing(ability)),
+                "{method} {path}: a named permission issues {ability}"
             );
         }
+        for permission in &permissions {
+            assert!(
+                abilities.iter().any(|ability| issuing(ability).contains(permission)),
+                "{method} {path}: {permission} issues a named ability"
+            );
+        }
+        if get(&operation, "x-required-permissions-mode").and_then(Value::as_str) == Some("all") {
+            dual_gates += 1;
+            assert_eq!(
+                abilities,
+                ["roles:write", "users:write"]
+                    .iter()
+                    .map(|ability| ability.to_string())
+                    .collect::<BTreeSet<String>>(),
+                "{method} {path} dual gate abilities"
+            );
+            assert_eq!(
+                permissions,
+                ["manage_roles", "manage_users"]
+                    .iter()
+                    .map(|permission| permission.to_string())
+                    .collect::<BTreeSet<String>>(),
+                "{method} {path} dual gate permissions"
+            );
+            // Each half is issued by exactly its own permission:
+            // manage_users never mints roles:write and vice versa.
+            assert_eq!(issuing("users:write"), ["manage_users".to_string()].into());
+            assert_eq!(issuing("roles:write"), ["manage_roles".to_string()].into());
+        } else {
+            for ability in &abilities {
+                assert!(
+                    permissions.is_subset(&issuing(ability)),
+                    "{method} {path}: every permission for {ability} issues it"
+                );
+            }
+        }
     }
+    assert_eq!(
+        dual_gates, 6,
+        "create/update user, role assignment create/end and permission grant create/end"
+    );
 }
 
 #[test]
-fn the_error_code_enum_is_the_closed_adr2_list() {
+fn the_error_code_enum_is_the_closed_list() {
     let spec = spec();
     let documented: BTreeSet<String> = string_list(required(
         required(required(schema(&spec, "ApiError"), "properties"), "code"),
@@ -273,6 +594,14 @@ fn the_error_code_enum_is_the_closed_adr2_list() {
     .into_iter()
     .collect();
 
+    // The closed list: the ten ADR-2 codes, the two rust-health
+    // local additions (STEP_UP_REQUIRED, PASSWORD_CHANGE_REQUIRED
+    // — not in the shared contracts yet) and the six access-
+    // control section-10 codes. The shared contract's
+    // ACCESS_DENIED is deliberately not a separate code here (it
+    // maps to AUTH_FORBIDDEN) and DELEGATION_NOT_ALLOWED /
+    // DELEGATION_EXPIRED are deferred with general delegation, so
+    // neither may appear.
     let expected: BTreeSet<String> = [
         "AUTH_INVALID_CREDENTIALS",
         "AUTH_UNAUTHENTICATED",
@@ -284,11 +613,19 @@ fn the_error_code_enum_is_the_closed_adr2_list() {
         "CONFLICT",
         "PRECONDITION_FAILED",
         "SERVER_ERROR",
+        "STEP_UP_REQUIRED",
+        "PASSWORD_CHANGE_REQUIRED",
+        "ROLE_NOT_FOUND",
+        "PERMISSION_NOT_FOUND",
+        "ROLE_ASSIGNMENT_CONFLICT",
+        "SCOPE_REQUIRED",
+        "SCOPE_INVALID",
+        "SCOPE_OUT_OF_AUTHORITY",
     ]
     .iter()
     .map(|code| code.to_string())
     .collect();
-    assert_eq!(documented, expected, "the spec enum is the ADR-2 list");
+    assert_eq!(documented, expected, "the spec enum is the closed list");
 
     // And the code's own list is the same set: adding an
     // `ApiErrorCode` variant without documenting it (or the
@@ -304,11 +641,35 @@ fn the_error_code_enum_is_the_closed_adr2_list() {
         ApiErrorCode::Conflict,
         ApiErrorCode::PreconditionFailed,
         ApiErrorCode::ServerError,
+        ApiErrorCode::StepUpRequired,
+        ApiErrorCode::PasswordChangeRequired,
+        ApiErrorCode::RoleNotFound,
+        ApiErrorCode::PermissionNotFound,
+        ApiErrorCode::RoleAssignmentConflict,
+        ApiErrorCode::ScopeRequired,
+        ApiErrorCode::ScopeInvalid,
+        ApiErrorCode::ScopeOutOfAuthority,
     ]
     .iter()
     .map(|code| code.as_str().to_string())
     .collect();
     assert_eq!(documented, implemented, "spec and ApiErrorCode agree");
+    for absent in ["ACCESS_DENIED", "DELEGATION_NOT_ALLOWED", "DELEGATION_EXPIRED"] {
+        assert!(!documented.contains(absent), "{absent} is not a local code");
+    }
+    // The new codes carry their contract statuses in code.
+    for (code, status) in [
+        (ApiErrorCode::StepUpRequired, 403),
+        (ApiErrorCode::PasswordChangeRequired, 403),
+        (ApiErrorCode::RoleNotFound, 404),
+        (ApiErrorCode::PermissionNotFound, 404),
+        (ApiErrorCode::RoleAssignmentConflict, 409),
+        (ApiErrorCode::ScopeRequired, 422),
+        (ApiErrorCode::ScopeInvalid, 422),
+        (ApiErrorCode::ScopeOutOfAuthority, 403),
+    ] {
+        assert_eq!(code.status().as_u16(), status, "{}", code.as_str());
+    }
 
     // The envelope itself: message and code always, errors only
     // when fields are named (422), so it is not required.
@@ -324,7 +685,7 @@ fn the_error_code_enum_is_the_closed_adr2_list() {
 #[test]
 fn response_schemas_pin_the_exact_shapes() {
     let spec = spec();
-    let cases: [(&str, &[&str]); 6] = [
+    let cases: [(&str, &[&str]); 17] = [
         (
             "TokenResponse",
             &["token", "token_type", "expires_at", "expires_in", "abilities"],
@@ -376,6 +737,84 @@ fn response_schemas_pin_the_exact_shapes() {
             ],
         ),
         ("PersonListResponse", &["data", "meta", "links"]),
+        ("TicketStatusEntry", &["value", "label"]),
+        ("TicketPriorityEntry", &["value", "label"]),
+        ("TicketMeta", &["statuses", "priorities"]),
+        ("TicketMetaResponse", &["data"]),
+        (
+            "User",
+            &[
+                "id",
+                "person_id",
+                "name",
+                "n_code",
+                "is_active",
+                "must_change_password",
+                "roles",
+                "direct_permissions",
+                "units",
+                "created_at",
+                "updated_at",
+            ],
+        ),
+        (
+            "PersonCandidate",
+            &["person_id", "name", "n_code", "unit_id", "unit_name"],
+        ),
+        (
+            "Role",
+            &[
+                "id",
+                "name",
+                "label",
+                "permissions",
+                "users_count",
+                "created_at",
+                "updated_at",
+            ],
+        ),
+        (
+            "Permission",
+            &[
+                "id",
+                "name",
+                "label",
+                "roles_count",
+                "users_count",
+                "created_at",
+                "updated_at",
+            ],
+        ),
+        ("EffectiveAccess", &["user_id", "permissions", "evaluated_at"]),
+        (
+            "ActivityLogEntry",
+            &[
+                "id",
+                "actor_user_id",
+                "actor_name",
+                "type",
+                "subject_type",
+                "subject_id",
+                "description",
+                "old_values",
+                "new_values",
+                "ip_address",
+                "created_at",
+            ],
+        ),
+        (
+            "TicketTargetUnit",
+            &[
+                "id",
+                "name",
+                "unit_type_id",
+                "unit_type_name",
+                "parent_id",
+                "parent_name",
+                "region_id",
+                "region_name",
+            ],
+        ),
     ];
     for (name, fields) in cases {
         let documented: BTreeSet<String> = string_list(required(schema(&spec, name), "required"))
@@ -402,43 +841,200 @@ fn every_429_documents_retry_after() {
 }
 
 #[test]
-fn the_reserved_contract_is_documented_but_not_implemented() {
+fn idempotency_and_if_match_live_only_on_the_planned_writes() {
+    // Task 9 reserved Idempotency-Key/If-Match + 409/412 with no
+    // operation using them. User/role management task 2 of 12
+    // moves them into the planned contract: Idempotency-Key on
+    // POST /users and POST /roles only, If-Match on the user/role
+    // edits (PUT /users/{id}, PATCH /roles/{role_id} and the
+    // role-permissions replace) only, and 409/412 answers only
+    // on planned operations. No implemented operation reads
+    // either header or answers either status yet; each header
+    // starts being honoured when its operation is implemented.
     let spec = spec();
-    let reserved = required(&spec, "x-reserved-contract");
-    assert_eq!(
-        get(reserved, "status").and_then(Value::as_str),
-        Some("reserved-not-implemented")
-    );
-    assert_eq!(
-        string_list(required(reserved, "request_headers")),
-        ["Idempotency-Key", "If-Match"]
-    );
-    assert_eq!(
-        string_list(required(reserved, "error_codes")),
-        ["CONFLICT", "PRECONDITION_FAILED"]
+    assert!(
+        get(&spec, "x-reserved-contract").is_none(),
+        "the task-9 reservation block is superseded by the planned contract"
     );
 
-    // No operation accepts the reserved headers or answers the
-    // reserved codes yet; they arrive with the first write
-    // endpoint, and this test is updated in that task.
+    let idempotency = required(required(required(&spec, "components"), "parameters"), "IdempotencyKey");
+    assert_eq!(required(idempotency, "name").as_str(), Some("Idempotency-Key"));
+    let key_schema = required(idempotency, "schema");
+    assert_eq!(required(key_schema, "minLength").as_i64(), Some(8));
+    assert_eq!(required(key_schema, "maxLength").as_i64(), Some(128));
+    let if_match = required(required(required(&spec, "components"), "parameters"), "IfMatch");
+    assert_eq!(required(if_match, "name").as_str(), Some("If-Match"));
+
+    let mut idempotency_on = BTreeSet::new();
+    let mut if_match_on = BTreeSet::new();
     for (method, path, operation) in operations(&spec) {
-        if let Some(parameters) = get(&operation, "parameters") {
-            for parameter in parameters.as_sequence().expect("parameters is a list") {
-                let name = get(parameter, "name").and_then(Value::as_str);
+        let is_planned = planned_set().contains(&(method.clone(), path.clone()));
+        for (name, location) in parameter_names(&spec, &operation) {
+            if name == "Idempotency-Key" {
+                assert_eq!(location, "header");
+                idempotency_on.insert((method.clone(), path.clone()));
+            }
+            if name == "If-Match" {
+                assert_eq!(location, "header");
+                if_match_on.insert((method.clone(), path.clone()));
+            }
+        }
+        if !is_planned {
+            let responses = required(&operation, "responses");
+            for status in ["409", "412"] {
                 assert!(
-                    name != Some("Idempotency-Key") && name != Some("If-Match"),
-                    "{method} {path} uses a reserved header before it is implemented"
+                    get(responses, status).is_none(),
+                    "{method} {path} is implemented but answers planned-only {status}"
                 );
             }
         }
+    }
+    assert_eq!(
+        idempotency_on,
+        [
+            ("post".to_string(), "/api/v1/users".to_string()),
+            ("post".to_string(), "/api/v1/roles".to_string()),
+        ]
+        .into_iter()
+        .collect::<BTreeSet<_>>(),
+        "Idempotency-Key is exactly on POST /users and POST /roles"
+    );
+    assert_eq!(
+        if_match_on,
+        [
+            ("put".to_string(), "/api/v1/users/{id}".to_string()),
+            ("patch".to_string(), "/api/v1/roles/{role_id}".to_string()),
+            ("put".to_string(), "/api/v1/roles/{role_id}/permissions".to_string()),
+        ]
+        .into_iter()
+        .collect::<BTreeSet<_>>(),
+        "If-Match is exactly on the planned user/role edits"
+    );
+    // And those operations document the matching refusal.
+    for (method, path, operation) in operations(&spec) {
         let responses = required(&operation, "responses");
-        for status in ["409", "412"] {
+        if idempotency_on.contains(&(method.clone(), path.clone())) {
             assert!(
-                get(responses, status).is_none(),
-                "{method} {path} answers reserved {status} before it is implemented"
+                get(responses, "409").is_some(),
+                "{method} {path} documents the idempotency conflict"
+            );
+        }
+        if if_match_on.contains(&(method.clone(), path.clone())) {
+            assert!(
+                get(responses, "412").is_some(),
+                "{method} {path} documents the stale-ETag refusal"
             );
         }
     }
+}
+
+#[test]
+fn planned_dtos_never_carry_secrets_or_a_full_national_code() {
+    let spec = spec();
+    let schemas = required(required(&spec, "components"), "schemas")
+        .as_mapping()
+        .expect("schemas is a mapping");
+
+    // Every password-shaped property in every schema is
+    // write-only, so no response can ever carry one; that covers
+    // the step-up `current_password` on the planned writes.
+    let mut current_passwords = 0;
+    for (name, schema) in schemas {
+        let name = name.as_str().expect("schema name");
+        let Some(properties) = get(schema, "properties").and_then(Value::as_mapping) else {
+            continue;
+        };
+        for (property, definition) in properties {
+            let property = property.as_str().expect("property name");
+            if property == "password" || property == "current_password" {
+                assert_eq!(
+                    get(definition, "writeOnly").and_then(Value::as_bool),
+                    Some(true),
+                    "{name}.{property} is write-only"
+                );
+                if property == "current_password" {
+                    current_passwords += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        current_passwords >= 5,
+        "the planned sensitive writes carry step-up current_password"
+    );
+
+    // Response-side n_code is always the masked 3+2 pattern. The
+    // one exception is LoginRequest, where the caller sends
+    // their own code; it is never echoed back unmasked.
+    for name in ["MeResponse", "Person", "User", "PersonCandidate"] {
+        let n_code = required(required(schema(&spec, name), "properties"), "n_code");
+        let pattern = required(n_code, "pattern").as_str().expect("masked pattern");
+        assert!(
+            pattern.contains("{3}") && pattern.contains("{2}"),
+            "{name}.n_code is masked 3+2, got {pattern}"
+        );
+    }
+
+    // Person candidates are minimised: name, unit, masked code —
+    // no phone, no birth_date, not even as optional properties.
+    let candidate = required(schema(&spec, "PersonCandidate"), "properties")
+        .as_mapping()
+        .expect("candidate properties");
+    for forbidden in ["phone", "birth_date"] {
+        assert!(
+            !candidate.keys().any(|key| key.as_str() == Some(forbidden)),
+            "PersonCandidate carries no {forbidden}"
+        );
+    }
+
+    // The user DTO carries must_change_password, and
+    // effective-access says in the contract that it is never
+    // proof of authorization.
+    let user_required = string_list(required(schema(&spec, "User"), "required"));
+    assert!(
+        user_required.iter().any(|field| field == "must_change_password"),
+        "User DTO carries must_change_password"
+    );
+    let effective = required(schema(&spec, "EffectiveAccess"), "description")
+        .as_str()
+        .expect("effective-access description");
+    assert!(
+        effective.contains("never proof of authorization"),
+        "effective-access is display-only in the contract"
+    );
+}
+
+#[test]
+fn planned_lists_keep_the_one_pagination_shape() {
+    // Every list operation, implemented or planned, paginates
+    // the one v1 way: per_page defaults to 20 and caps at 100
+    // (an invalid value is 422 in the handler, never a silent
+    // clamp), and every planned gated operation documents the
+    // reachable 401/403/429 refusals with Retry-After on 429
+    // (pinned separately for all operations).
+    let spec = spec();
+    let mut lists = 0;
+    for (method, path, operation) in operations(&spec) {
+        if planned_set().contains(&(method.clone(), path.clone())) {
+            let responses = required(&operation, "responses");
+            for status in ["401", "403", "429"] {
+                assert!(get(responses, status).is_some(), "{method} {path} documents {status}");
+            }
+        }
+        let Some(parameters) = get(&operation, "parameters") else {
+            continue;
+        };
+        for parameter in parameters.as_sequence().expect("parameters is a list") {
+            if get(parameter, "name").and_then(Value::as_str) == Some("per_page") {
+                lists += 1;
+                let schema = required(parameter, "schema");
+                assert_eq!(required(schema, "default").as_i64(), Some(20), "{method} {path}");
+                assert_eq!(required(schema, "maximum").as_i64(), Some(100), "{method} {path}");
+                assert_eq!(required(schema, "minimum").as_i64(), Some(1), "{method} {path}");
+            }
+        }
+    }
+    assert_eq!(lists, 9, "units, persons, target-units and the six planned lists");
 }
 
 #[test]

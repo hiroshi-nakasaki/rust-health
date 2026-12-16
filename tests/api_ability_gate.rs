@@ -1,5 +1,7 @@
 use app::models::{Person, User};
-use app::support::api_tokens::{self, PERSONS_READ, UNITS_READ};
+use app::support::api_tokens::{
+    self, PERSONS_READ, ROLES_READ, ROLES_WRITE, TICKETS_READ, TICKETS_WRITE, UNITS_READ, USERS_READ, USERS_WRITE,
+};
 use laravel::model::create;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
@@ -69,12 +71,36 @@ fn assert_forbidden(response: &TestResponse) {
 #[laravel::test]
 async fn abilities_come_only_from_the_mapped_permissions(_app: Application) -> laravel::Result<()> {
     // No mapped permission: no abilities. An unrelated
-    // permission changes nothing — in particular nothing
-    // write-shaped is ever issued in v1.
+    // permission changes nothing.
     let user = make_user().await?;
     assert_eq!(api_tokens::api_token_abilities(&user).await?, Vec::<String>::new());
-    grant(&user, &["create_ticket", "manage_users"]).await?;
+    grant(&user, &["map"]).await?;
     assert_eq!(api_tokens::api_token_abilities(&user).await?, Vec::<String>::new());
+
+    // User/role management (task 2 of 12): manage_users yields
+    // exactly users:read + users:write and no roles:* ability;
+    // manage_roles yields exactly roles:read + roles:write and
+    // no users:* ability. Without either permission neither
+    // pair is minted, and holding both yields all four in
+    // table order.
+    let users_only = make_user().await?;
+    grant(&users_only, &["manage_users"]).await?;
+    assert_eq!(
+        api_tokens::api_token_abilities(&users_only).await?,
+        [USERS_READ, USERS_WRITE]
+    );
+    let roles_only = make_user().await?;
+    grant(&roles_only, &["manage_roles"]).await?;
+    assert_eq!(
+        api_tokens::api_token_abilities(&roles_only).await?,
+        [ROLES_READ, ROLES_WRITE]
+    );
+    let both_admin = make_user().await?;
+    grant(&both_admin, &["manage_users", "manage_roles"]).await?;
+    assert_eq!(
+        api_tokens::api_token_abilities(&both_admin).await?,
+        [USERS_READ, USERS_WRITE, ROLES_READ, ROLES_WRITE]
+    );
 
     // organization -> units:read, then kargozini adds
     // persons:read; holding manage_personnel as well does not
@@ -89,7 +115,13 @@ async fn abilities_come_only_from_the_mapped_permissions(_app: Application) -> l
     grant(&user, &["manage_personnel"]).await?;
     let abilities = api_tokens::api_token_abilities(&user).await?;
     assert_eq!(abilities, [UNITS_READ, PERSONS_READ]);
-    assert!(abilities.iter().all(|ability| ability.ends_with(":read")));
+
+    // Tickets (task 2 of 14) appends read + write, in table order.
+    grant(&user, &["create_ticket"]).await?;
+    assert_eq!(
+        api_tokens::api_token_abilities(&user).await?,
+        [UNITS_READ, PERSONS_READ, TICKETS_READ, TICKETS_WRITE]
+    );
 
     // Each persons permission on its own is enough (any-of).
     let kargozini_only = make_user().await?;
@@ -167,10 +199,11 @@ async fn acting_as_without_a_token_fails_closed(app: Application) -> laravel::Re
     // holding both permissions gets 403, never a pass — gated
     // API routes are reachable only with a real token.
     let user = make_user().await?;
-    grant(&user, &["organization", "kargozini"]).await?;
+    grant(&user, &["organization", "kargozini", "create_ticket"]).await?;
 
     assert_forbidden(&app.get("/api/v1/units").acting_as(&user).await);
     assert_forbidden(&app.get("/api/v1/persons").acting_as(&user).await);
+    assert_forbidden(&app.get("/api/v1/tickets/meta").acting_as(&user).await);
 
     Ok(())
 }

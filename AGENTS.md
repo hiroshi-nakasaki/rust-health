@@ -627,7 +627,7 @@ spec compiles in CI) and are checklisted in README's API sections
 24h-grace boundary + idempotent, daily schedule registration).
 Later work (write endpoints, new modules) follows the same fixed
 contracts: error envelope + closed codes, one pagination shape,
-masked `n_code` (never a path param), read-only abilities in v1,
+masked `n_code` (never a path param), abilities only as a permission projection,
 no `phone`/`birth_date` in persons, Idempotency-Key/If-Match
 reserved until the first write endpoint, token lifecycle
 24h/refresh-last-60min/cap-10/daily-prune-24h-grace, CORS via
@@ -653,7 +653,7 @@ browsers honour the header only in secure contexts (HTTPS). Tests:
 `tests/api_auth.rs` logout test; 240 tests green. The Docker smoke
 test remains blocked (needs Hiroshi's server).
 
-## Tickets section (task 1 of 14 done)
+## Tickets section (tasks 1–2 of 14 done)
 
 Data layer only (migration `000011`): `tickets` (unique
 `ticket_code` `T-` + 8, priority CHECK `low|normal|urgent` only,
@@ -679,3 +679,114 @@ insert). Reverse relations live on `User`/`Unit`. Sample data is
 the separate idempotent `sample_tickets` seeder, never the default
 seeder. No endpoint/policy/ability/OpenAPI yet — task 2 of 14.
 Tests in `tests/tickets.rs`; 251 tests green.
+
+Task 2 added the access layer and the create-preparation pair.
+`ABILITY_PERMISSIONS` gains `tickets:read` (any of
+`create_ticket|view_assigned_tickets|view_all_tickets|manage_unit_tickets`
+— `create_ticket` alone included, a deliberate deviation from
+h-dashboard so the `user` role sees its own tickets) and
+`tickets:write` (`create_ticket|manage_unit_tickets`), the first
+write ability; login/refresh mint them through the same
+`api_token_abilities`, and an ability still only attenuates (no
+wildcard). `TicketPolicy` lives beside `Ticket`: `view` =
+creator or current assignee, or destination in
+`accessible_unit_ids` with `view_assigned_tickets|view_all_tickets`;
+`manage` = `manage_unit_tickets` + destination in scope (the
+creator/assignee exception grants no management); `create` =
+`create_ticket` + eligible destination, cross-unit. No admin
+shortcut, empty scope fail-closed; task 3 renders out-of-scope
+as the identical 404. The one destination predicate is
+`support::tickets::is_eligible_target_unit`
+(`can_receive_tickets` + `is_active` + not the creator's
+`persons.u_id`; no person/`u_id` = no exclusion), with
+`is_eligible_target` (validator form) and
+`eligible_target_unit_ids` (picker form) both deciding through
+it, so picker = validator = web form (tasks 4 and 11).
+`GET /api/v1/tickets/meta` and `GET /api/v1/tickets/target-units`
+sit behind `require_api_access(TICKETS_WRITE, ["create_ticket"])`
+(auth -> rate limit -> ability; no current token/`acting_as`
+fails closed 403): meta answers exactly
+`{data:{statuses:[{value,label}],priorities:[{value,label}]}}`
+with the official Persian labels (`Ticket::status_label` /
+`priority_label`, no legacy `medium`/`high`); target-units lists
+only eligible units — out-of-scope included, own/inactive/
+non-receiving never — with name search, the one v1 pagination
+shape (default 20, cap 100, invalid `page`/`per_page` 422) and
+the exact 8-key DTO `{id,name,unit_type_id,unit_type_name,parent_id,parent_name,region_id,region_name}`.
+Both operations are in `contracts/openapi.yaml`
+(`x-required-abilities: [tickets:write]`,
+`x-required-permissions: [create_ticket]`, exact schemas,
+401/403/422/429 with `Retry-After`); the contract invariant is
+now subset, not equality — an operation's permissions must each
+issue its ability, but meta requires only `create_ticket` while
+`tickets:write` is also issued for `manage_unit_tickets` (whose
+holders fail that gate). The Dart smoke constructs `TicketsApi`.
+No ticket read/create endpoint yet (tasks 3 and 4). Tests in
+`tests/api_tickets.rs`; 256 tests green.
+
+## User/role management section (tasks 1–2 of 12 done; tickets paused)
+
+Hiroshi redirected on 2026-12-15: tickets pause after task 2 of
+14 and user/role management (backlog section 8) is the current
+phase. Task 1 was the 12-task plan (Notion only). Task 2 closed
+the contract before any handler: `ABILITY_PERMISSIONS` gains
+`users:read` + `users:write` from `manage_users` alone and
+`roles:read` + `roles:write` from `manage_roles` alone (neither
+permission issues the other pair; login/refresh mint through the
+same `api_token_abilities`, refresh rebuilds from current
+permissions, and tokens issued before the widening carry the new
+abilities only after their next login/refresh — no token
+migration). Abilities still only attenuate: every gated endpoint
+also checks the fresh Spatie permission, no wildcard.
+`contracts/openapi.yaml` now documents 26 PLANNED operations
+(`x-planned: true` + `x-implementation-task`) beside the 11
+implemented ones: users list/show/person-candidates (4/12),
+create (5/12), full-sync update/reset-password/deactivate/
+restore (6/12), unit membership (8/12), roles/permissions CRUD,
+event-sourced role assignments and permission grants,
+effective-access (7/12) and the scoped activity log (11/12).
+Privilege assignment (create/update user, assignment/grant
+create/end) is a dual gate — `x-required-permissions-mode: all`
+with `users:write` + `roles:write` and `manage_users` +
+`manage_roles` together; every other gate stays any-of.
+Permission create/delete/rename is admin-only
+(`x-required-role: admin` / `x-required-role-for-rename: admin`)
+on top of `roles:write` + `manage_roles`, a label edit is not —
+the shared contract names only `GET /permissions`, so the write
+side is a recorded local extension. `Idempotency-Key` (8–128
+chars, 24h, replay = same 201, different body = 409) sits on
+`POST /users` and `POST /roles`; `If-Match` (ETag from
+`updated_at` + internal version, stale = 412) on `PUT
+/users/{id}`, `PATCH /roles/{role_id}` and `PUT
+/roles/{role_id}/permissions`; no implemented handler reads
+either yet. The PUT full-sync and the event-sourced assignment
+model coexist: task 6/12 turns the PUT diff into the same
+assignment/grant service calls (create/end + audit), never a
+second logic path, and the web UI uses that service too.
+`ApiErrorCode` gains `STEP_UP_REQUIRED` 403 and
+`PASSWORD_CHANGE_REQUIRED` 403 (rust-health local, not in the
+shared contracts) plus access-control section 10's
+`ROLE_NOT_FOUND`/`PERMISSION_NOT_FOUND` 404,
+`ROLE_ASSIGNMENT_CONFLICT` 409, `SCOPE_REQUIRED`/`SCOPE_INVALID`
+422 and `SCOPE_OUT_OF_AUTHORITY` 403 (a target user outside
+scope stays the identical 404 `RESOURCE_NOT_FOUND`; that code is
+only for a granted scope beyond the caller's authority). The
+shared contract's `ACCESS_DENIED` maps to `AUTH_FORBIDDEN` (no
+separate code) and `DELEGATION_NOT_ALLOWED`/`DELEGATION_EXPIRED`
+are deferred with general delegation. DTOs stay minimal:
+masked `n_code` (3+2, never in a path), `must_change_password`
+on the user DTO, `current_password`/`password` write-only,
+person-candidates carry name + unit + masked code only (no
+`phone`/`birth_date`) and the literal path is declared before
+`/users/{id}`; effective-access is display-only, never proof of
+authorization. The contract test accounts exactly —
+documented = implemented + the explicit `PLANNED` list in
+`tests/api_contract.rs`, no overlap, no gap, spec `x-planned`
+markers equal to that list, planned routes still answering the
+unknown-route 404 envelope — and each implementation task
+removes its entries from `PLANNED` as its handler lands. No
+handler, RoleGuard, service or `must_change_password` migration
+yet (task 3 of 12).
+Tests in `tests/api_contract.rs` (14) and
+`tests/api_ability_gate.rs`; 262 tests green (from 256 at
+tickets task 2), clippy and fmt clean.

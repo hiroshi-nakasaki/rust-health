@@ -90,18 +90,76 @@ pub const UNITS_READ: &str = "units:read";
 /// The v1 read ability for the persons endpoints (task 11).
 pub const PERSONS_READ: &str = "persons:read";
 
+/// The v1 read ability for the tickets endpoints (tickets task 2).
+pub const TICKETS_READ: &str = "tickets:read";
+
+/// The v1 write ability for the tickets endpoints (tickets
+/// task 2) — the first write ability; the meta/target-units
+/// preparation endpoints already sit behind it, like h-dashboard.
+pub const TICKETS_WRITE: &str = "tickets:write";
+
+/// The v1 read ability for the user-management endpoints
+/// (user/role management task 2 of 12; handlers land in tasks
+/// 4 and 11). Issued only from `manage_users`.
+pub const USERS_READ: &str = "users:read";
+
+/// The v1 write ability for the user-management endpoints
+/// (user/role management task 2 of 12; handlers land in tasks
+/// 5, 6 and 8). Issued only from `manage_users`.
+pub const USERS_WRITE: &str = "users:write";
+
+/// The v1 read ability for the role/permission endpoints
+/// (user/role management task 2 of 12; handlers land in task
+/// 7). Issued only from `manage_roles`.
+pub const ROLES_READ: &str = "roles:read";
+
+/// The v1 write ability for the role/permission endpoints
+/// (user/role management task 2 of 12; handlers land in task
+/// 7). Issued only from `manage_roles`.
+pub const ROLES_WRITE: &str = "roles:write";
+
 /// The single permission -> ability mapping for v1 tokens: each
 /// ability is issued when the user holds ANY of its permissions.
-/// Only read abilities are issued in v1 — no `units:write`, no
-/// `persons:write`, no `notifications:*` — so a leaked v1 token
-/// can never write, whatever permissions its user holds. Login
-/// (task 5) issues abilities only through [`api_token_abilities`],
-/// and the OpenAPI contract test (task 9) pins this same table;
-/// adding a row is how a later phase widens the API, never by
-/// issuing an ability ad hoc at a call site.
+/// Units and persons stay read-only and there is no
+/// `notifications:*`; tickets (task 2 of 14) adds the first write
+/// ability. `tickets:read` comes from any ticket permission —
+/// including `create_ticket` alone, so a plain `user` can see
+/// their own tickets (a deliberate deviation from h-dashboard,
+/// where that role got write without read) — and `tickets:write`
+/// from `create_ticket` or `manage_unit_tickets`. User/role
+/// management (task 2 of 12) adds `users:read` + `users:write`
+/// from `manage_users` alone and `roles:read` + `roles:write`
+/// from `manage_roles` alone: neither permission issues the
+/// other pair, so account creation/editing with a role or
+/// direct-permission assignment needs both permissions (and
+/// both write abilities), exactly like the web panel. Tokens
+/// issued before this mapping widened do not carry the new
+/// abilities until their next login or refresh — refresh
+/// rebuilds abilities from current permissions, never copies
+/// them, and no token migration is made. An ability only
+/// attenuates: every gated endpoint also checks the fresh Spatie
+/// permission, so an ability alone opens nothing and there is no
+/// wildcard. Login and refresh issue abilities only through
+/// [`api_token_abilities`], and the OpenAPI contract test pins
+/// this same table; adding a row is how a later phase widens the
+/// API, never by issuing an ability ad hoc at a call site.
 pub const ABILITY_PERMISSIONS: &[(&str, &[&str])] = &[
     (UNITS_READ, &["organization"]),
     (PERSONS_READ, &["kargozini", "manage_personnel"]),
+    (
+        TICKETS_READ,
+        &[
+            "create_ticket",
+            "view_assigned_tickets",
+            "view_all_tickets",
+            "manage_unit_tickets",
+        ],
+    ),
+    (TICKETS_WRITE, &["create_ticket", "manage_unit_tickets"]),
+    (USERS_READ, &["manage_users"]),
+    (USERS_WRITE, &["manage_users"]),
+    (ROLES_READ, &["manage_roles"]),
+    (ROLES_WRITE, &["manage_roles"]),
 ];
 
 /// The abilities a fresh v1 token for `user` carries, from
@@ -598,19 +656,52 @@ mod tests {
     }
 
     #[test]
-    fn the_mapping_issues_only_the_two_v1_read_abilities() {
-        // The exact table task 9's contract invariant relies on.
+    fn the_mapping_is_exactly_the_v1_abilities() {
+        // The exact table the contract invariant relies on.
         assert_eq!(
             ABILITY_PERMISSIONS,
             [
                 ("units:read", &["organization"][..]),
                 ("persons:read", &["kargozini", "manage_personnel"][..]),
+                (
+                    "tickets:read",
+                    &[
+                        "create_ticket",
+                        "view_assigned_tickets",
+                        "view_all_tickets",
+                        "manage_unit_tickets",
+                    ][..],
+                ),
+                ("tickets:write", &["create_ticket", "manage_unit_tickets"][..],),
+                ("users:read", &["manage_users"][..]),
+                ("users:write", &["manage_users"][..]),
+                ("roles:read", &["manage_roles"][..]),
+                ("roles:write", &["manage_roles"][..]),
             ]
         );
-        for (ability, _) in ABILITY_PERMISSIONS {
-            assert!(ability.ends_with(":read"), "{ability} must be read-only");
+        for (ability, permissions) in ABILITY_PERMISSIONS {
+            assert!(!permissions.is_empty(), "{ability} needs a permission");
             assert!(!ability.starts_with("notifications:"), "{ability}");
             assert_ne!(*ability, "*");
+        }
+        // Write abilities are exactly the three write surfaces;
+        // units/persons stay read-only.
+        let writes: Vec<&str> = ABILITY_PERMISSIONS
+            .iter()
+            .map(|(ability, _)| *ability)
+            .filter(|ability| ability.ends_with(":write"))
+            .collect();
+        assert_eq!(writes, ["tickets:write", "users:write", "roles:write"]);
+        // Neither administration permission issues the other's
+        // pair: manage_users never yields a roles:* ability and
+        // manage_roles never yields a users:* ability.
+        for (ability, permissions) in ABILITY_PERMISSIONS {
+            if ability.starts_with("users:") {
+                assert_eq!(*permissions, ["manage_users"], "{ability}");
+            }
+            if ability.starts_with("roles:") {
+                assert_eq!(*permissions, ["manage_roles"], "{ability}");
+            }
         }
     }
 }

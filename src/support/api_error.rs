@@ -54,6 +54,38 @@ pub enum ApiErrorCode {
     PreconditionFailed,
     /// 500 — unexpected failure; no internal detail is exposed.
     ServerError,
+    /// 403 — a sensitive mutation needs the caller's current
+    /// password in the same request (step-up) and it was absent
+    /// or wrong. A rust-health local addition (user/role
+    /// management task 2 of 12); not in the shared contracts yet.
+    StepUpRequired,
+    /// 403 — the caller must change their own password before
+    /// using the API beyond me/change-password/logout. A
+    /// rust-health local addition (user/role management task 2
+    /// of 12); not in the shared contracts yet.
+    PasswordChangeRequired,
+    /// 404 — a referenced role does not exist (shared contract,
+    /// access-control v1.0 section 10). A target *user* outside
+    /// scope stays `ResourceNotFound`, never this code.
+    RoleNotFound,
+    /// 404 — a referenced permission does not exist or is not
+    /// visible (access-control v1.0 section 10).
+    PermissionNotFound,
+    /// 409 — a role assignment conflicts with the current state
+    /// (duplicate active assignment, or ending an ended one;
+    /// access-control v1.0 section 10).
+    RoleAssignmentConflict,
+    /// 422 — a required organizational scope was not supplied
+    /// (access-control v1.0 section 10).
+    ScopeRequired,
+    /// 422 — a supplied organizational scope is invalid
+    /// (access-control v1.0 section 10).
+    ScopeInvalid,
+    /// 403 — a granted scope reaches beyond the caller's own
+    /// authority (access-control v1.0 section 10). Distinct
+    /// from a target user outside scope, which stays the
+    /// identical 404 `ResourceNotFound`.
+    ScopeOutOfAuthority,
 }
 
 impl ApiErrorCode {
@@ -69,6 +101,14 @@ impl ApiErrorCode {
             Self::Conflict => "CONFLICT",
             Self::PreconditionFailed => "PRECONDITION_FAILED",
             Self::ServerError => "SERVER_ERROR",
+            Self::StepUpRequired => "STEP_UP_REQUIRED",
+            Self::PasswordChangeRequired => "PASSWORD_CHANGE_REQUIRED",
+            Self::RoleNotFound => "ROLE_NOT_FOUND",
+            Self::PermissionNotFound => "PERMISSION_NOT_FOUND",
+            Self::RoleAssignmentConflict => "ROLE_ASSIGNMENT_CONFLICT",
+            Self::ScopeRequired => "SCOPE_REQUIRED",
+            Self::ScopeInvalid => "SCOPE_INVALID",
+            Self::ScopeOutOfAuthority => "SCOPE_OUT_OF_AUTHORITY",
         }
     }
 
@@ -83,6 +123,10 @@ impl ApiErrorCode {
             Self::Conflict => StatusCode::CONFLICT,
             Self::PreconditionFailed => StatusCode::PRECONDITION_FAILED,
             Self::ServerError => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::StepUpRequired | Self::PasswordChangeRequired | Self::ScopeOutOfAuthority => StatusCode::FORBIDDEN,
+            Self::RoleNotFound | Self::PermissionNotFound => StatusCode::NOT_FOUND,
+            Self::RoleAssignmentConflict => StatusCode::CONFLICT,
+            Self::ScopeRequired | Self::ScopeInvalid => StatusCode::UNPROCESSABLE_ENTITY,
         }
     }
 
@@ -100,6 +144,14 @@ impl ApiErrorCode {
             Self::Conflict => "درخواست با وضعیت فعلی منبع تداخل دارد.",
             Self::PreconditionFailed => "منبع از زمان خواندن آن تغییر کرده است. لطفاً دوباره تلاش کنید.",
             Self::ServerError => "خطای داخلی سرور رخ داد. لطفاً کمی بعد دوباره تلاش کنید.",
+            Self::StepUpRequired => "برای انجام این عملیات رمز عبور فعلی خود را وارد کنید.",
+            Self::PasswordChangeRequired => "پیش از ادامه باید رمز عبور خود را تغییر دهید.",
+            Self::RoleNotFound => "نقش درخواستی یافت نشد.",
+            Self::PermissionNotFound => "مجوز درخواستی یافت نشد.",
+            Self::RoleAssignmentConflict => "این انتساب نقش با وضعیت فعلی تداخل دارد.",
+            Self::ScopeRequired => "محدوده سازمانی لازم تعیین نشده است.",
+            Self::ScopeInvalid => "محدوده سازمانی تعیین‌شده معتبر نیست.",
+            Self::ScopeOutOfAuthority => "محدوده درخواستی از اختیار شما فراتر است.",
         }
     }
 
@@ -171,6 +223,48 @@ impl ApiError {
 
     pub fn precondition_failed() -> Self {
         Self::new(ApiErrorCode::PreconditionFailed)
+    }
+
+    pub fn step_up_required() -> Self {
+        Self::new(ApiErrorCode::StepUpRequired)
+    }
+
+    pub fn password_change_required() -> Self {
+        Self::new(ApiErrorCode::PasswordChangeRequired)
+    }
+
+    pub fn role_not_found() -> Self {
+        Self::new(ApiErrorCode::RoleNotFound)
+    }
+
+    pub fn permission_not_found() -> Self {
+        Self::new(ApiErrorCode::PermissionNotFound)
+    }
+
+    pub fn role_assignment_conflict() -> Self {
+        Self::new(ApiErrorCode::RoleAssignmentConflict)
+    }
+
+    /// A 422 scope refusal naming each invalid field, like
+    /// [`Self::validation`] but with the scope code.
+    pub fn scope_required(errors: BTreeMap<String, Vec<String>>) -> Self {
+        Self {
+            errors: Some(errors),
+            ..Self::new(ApiErrorCode::ScopeRequired)
+        }
+    }
+
+    /// A 422 scope refusal naming each invalid field, like
+    /// [`Self::validation`] but with the scope code.
+    pub fn scope_invalid(errors: BTreeMap<String, Vec<String>>) -> Self {
+        Self {
+            errors: Some(errors),
+            ..Self::new(ApiErrorCode::ScopeInvalid)
+        }
+    }
+
+    pub fn scope_out_of_authority() -> Self {
+        Self::new(ApiErrorCode::ScopeOutOfAuthority)
     }
 
     /// A 429 with the `Retry-After` the client must wait, in seconds.
@@ -319,6 +413,14 @@ mod tests {
             (ApiErrorCode::Conflict, 409, "CONFLICT"),
             (ApiErrorCode::PreconditionFailed, 412, "PRECONDITION_FAILED"),
             (ApiErrorCode::ServerError, 500, "SERVER_ERROR"),
+            (ApiErrorCode::StepUpRequired, 403, "STEP_UP_REQUIRED"),
+            (ApiErrorCode::PasswordChangeRequired, 403, "PASSWORD_CHANGE_REQUIRED"),
+            (ApiErrorCode::RoleNotFound, 404, "ROLE_NOT_FOUND"),
+            (ApiErrorCode::PermissionNotFound, 404, "PERMISSION_NOT_FOUND"),
+            (ApiErrorCode::RoleAssignmentConflict, 409, "ROLE_ASSIGNMENT_CONFLICT"),
+            (ApiErrorCode::ScopeRequired, 422, "SCOPE_REQUIRED"),
+            (ApiErrorCode::ScopeInvalid, 422, "SCOPE_INVALID"),
+            (ApiErrorCode::ScopeOutOfAuthority, 403, "SCOPE_OUT_OF_AUTHORITY"),
         ];
         for (code, status, name) in cases {
             assert_eq!(code.status().as_u16(), status, "{name}");
