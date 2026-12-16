@@ -230,8 +230,9 @@ pub enum GuardError {
     PermissionNotFound,
     UnitNotFound,
     /// State conflict: duplicate name, person already has an
-    /// account, deactivate/restore of an already
-    /// deactivated/active user.
+    /// account, deactivate of an already deactivated user.
+    /// (Restoring an already active user is a no-op success,
+    /// per the contract, not a conflict.)
     Conflict {
         message: &'static str,
     },
@@ -1576,6 +1577,264 @@ async fn sync_user_units_inner(
     .await
 }
 
+/// The full desired access state of one user for
+/// [`sync_user_access`]: complete role, direct-permission and
+/// unit-membership sets (full-sync, never a patch).
+pub struct UserAccessSync {
+    pub role_ids: Vec<i64>,
+    pub permission_ids: Vec<i64>,
+    pub unit_memberships: Vec<UnitMembership>,
+}
+
+/// What [`sync_user_access`] did. Unlike [`MutationOutcome`]
+/// it can carry several audit events — one per aspect that
+/// actually changed — while still revoking tokens once.
+pub struct UserAccessSyncOutcome {
+    pub value: User,
+    /// `false` for a fully neutral edit: no audit row, no
+    /// revocation, `updated_at` untouched.
+    pub changed: bool,
+    /// API token rows deleted by the revocation wiring.
+    pub tokens_revoked: u64,
+    /// The audit events written, in role/permission/unit
+    /// order; empty exactly when unchanged.
+    pub audit_events: Vec<AuditEvent>,
+}
+
+/// The judged plan of a [`sync_user_access`], boxed across
+/// the two transaction phases so neither phase's frame
+/// carries the whole state (see the module docs).
+struct AccessSyncPlan {
+    target: User,
+    desired_roles: Vec<ResolvedRole>,
+    current_roles: Vec<(i64, String)>,
+    desired_role_ids: Vec<i64>,
+    roles_unchanged: bool,
+    desired_permissions: Vec<(i64, String)>,
+    current_permissions: Vec<(i64, String)>,
+    desired_permission_ids: Vec<i64>,
+    permissions_unchanged: bool,
+    current_memberships: Vec<UnitMembership>,
+    desired_memberships: Vec<UnitMembership>,
+    current_memberships_sorted: Vec<UnitMembership>,
+    desired_memberships_sorted: Vec<UnitMembership>,
+    units_unchanged: bool,
+}
+
+/// Replace a user's roles, direct permissions and unit
+/// memberships together (the `PUT /users/{id}` full-sync,
+/// task 6 of 12) in ONE transaction: every guard of the
+/// three single-aspect syncs is judged first — dual gate,
+/// self-edit ban, admin reservation, ceiling delta on added
+/// roles/permissions, last-admin survival, unit existence —
+/// and only then is anything written, so a refusal on any
+/// aspect leaves all three untouched (calling the three
+/// syncs in sequence could apply the first and refuse the
+/// second). Each aspect that effectively changes writes its
+/// own audit row (`user.roles_changed` /
+/// `user.permissions_changed` / `user.units_changed`, the
+/// same payloads as the single-aspect syncs); an unchanged
+/// aspect writes none. Any effective change revokes the
+/// target's tokens once and bumps `users.updated_at` (the
+/// ETag validator moves with the edit); a fully neutral
+/// edit changes nothing at all. At least one role is
+/// required, like creation.
+pub fn sync_user_access<'a>(
+    actor: &'a User,
+    context: &'a AuditContext,
+    user_id: i64,
+    input: UserAccessSync,
+) -> BoxFuture<'a, laravel::Result<UserAccessSyncOutcome>> {
+    Box::pin(sync_user_access_inner(actor, context, user_id, input))
+}
+
+async fn sync_user_access_inner(
+    actor: &User,
+    context: &AuditContext,
+    user_id: i64,
+    input: UserAccessSync,
+) -> laravel::Result<UserAccessSyncOutcome> {
+    if input.role_ids.is_empty() {
+        return refuse(GuardError::Validation {
+            message: "برای ویرایش حساب دست‌کم یک نقش لازم است.",
+        });
+    }
+    let actor_id = actor.id;
+    let context = context.clone();
+    Box::pin(db::transaction(async move |_| {
+        // Two boxed phases (guards, then writes) so neither
+        // phase's frame carries the whole mutation body;
+        // see the module docs. Early `return`s in either
+        // phase return from this transaction closure.
+        let plan = Box::pin(async move {
+            let (access, target) =
+                access_mutation_prologue(actor_id, user_id, &["manage_users", "manage_roles"]).await?;
+
+            let desired_roles = resolve_roles(&input.role_ids).await?;
+            let current_role_ids = role_ids_of_user(user_id).await?;
+            let current_roles = names_of("roles", &current_role_ids).await?;
+            let desired_role_ids: Vec<i64> = desired_roles.iter().map(|(id, _, _)| *id).collect();
+            let roles_unchanged = desired_role_ids == current_role_ids;
+            for (id, name, permissions) in &desired_roles {
+                if !current_role_ids.contains(id)
+                    && let Err(error) = check_role_ceiling(&access, name, permissions)
+                {
+                    return refuse(error);
+                }
+            }
+            let removes_admin = current_roles.iter().any(|(_, name)| name == ADMIN_ROLE)
+                && !desired_roles.iter().any(|(_, name, _)| name == ADMIN_ROLE);
+            if removes_admin && target.deleted_at.is_none() {
+                ensure_last_admin_survives(user_id).await?;
+            }
+
+            let desired_permissions = resolve_permissions(&input.permission_ids).await?;
+            let current_permission_ids = direct_permission_ids_of_user(user_id).await?;
+            let current_permissions = names_of("permissions", &current_permission_ids).await?;
+            let desired_permission_ids: Vec<i64> = desired_permissions.iter().map(|(id, _)| *id).collect();
+            let permissions_unchanged = desired_permission_ids == current_permission_ids;
+            let added: BTreeSet<String> = desired_permissions
+                .iter()
+                .filter(|(id, _)| !current_permission_ids.contains(id))
+                .map(|(_, name)| name.clone())
+                .collect();
+            if let Err(error) = check_permission_ceiling(&access, &added) {
+                return refuse(error);
+            }
+
+            let current_memberships = current_memberships(user_id).await?;
+            let current_primary = current_memberships.iter().find(|m| m.is_primary).map(|m| m.unit_id);
+            let desired_memberships = match resolve_memberships(&input.unit_memberships, current_primary) {
+                Ok(desired) => desired,
+                Err(error) => return refuse(error),
+            };
+            ensure_units_exist(&desired_memberships).await?;
+            let mut current_memberships_sorted = current_memberships.clone();
+            let mut desired_memberships_sorted = desired_memberships.clone();
+            current_memberships_sorted.sort_by_key(|m| m.unit_id);
+            desired_memberships_sorted.sort_by_key(|m| m.unit_id);
+            let units_unchanged = current_memberships_sorted == desired_memberships_sorted;
+
+            Ok::<_, laravel::Error>(Box::new(AccessSyncPlan {
+                target,
+                desired_roles,
+                current_roles,
+                desired_role_ids,
+                roles_unchanged,
+                desired_permissions,
+                current_permissions,
+                desired_permission_ids,
+                permissions_unchanged,
+                current_memberships,
+                desired_memberships,
+                current_memberships_sorted,
+                desired_memberships_sorted,
+                units_unchanged,
+            }))
+        })
+        .await?;
+        Box::pin(async move {
+            if plan.roles_unchanged && plan.permissions_unchanged && plan.units_unchanged {
+                return Ok(UserAccessSyncOutcome {
+                    value: plan.target,
+                    changed: false,
+                    tokens_revoked: 0,
+                    audit_events: Vec::new(),
+                });
+            }
+            let registrar = boxed(laravel::resolve::<PermissionRegistrar>()).await?;
+            if !plan.roles_unchanged {
+                boxed(
+                    registrar
+                        .for_model(&plan.target)?
+                        .sync_roles(plan.desired_role_ids.clone()),
+                )
+                .await?;
+            }
+            if !plan.permissions_unchanged {
+                boxed(
+                    registrar
+                        .for_model(&plan.target)?
+                        .sync_permissions(plan.desired_permission_ids.clone()),
+                )
+                .await?;
+            }
+            if !plan.units_unchanged {
+                write_memberships(&plan.target, &plan.current_memberships, &plan.desired_memberships).await?;
+            }
+            // The edit is effective: the ETag validator
+            // (`updated_at`) moves with it, unlike the
+            // single-aspect syncs which leave the row alone.
+            boxed(db::table("users").filter(col("id").eq(user_id)).update(values! {
+                updated_at: laravel::now(),
+            }))
+            .await?;
+            let tokens_revoked = revoke_tokens_of(&[user_id]).await?;
+
+            let mut audit_events = Vec::new();
+            if !plan.roles_unchanged {
+                let (old_ids, old_names) = ids_and_names(&plan.current_roles);
+                let (new_ids, new_names) = ids_and_names(
+                    &plan
+                        .desired_roles
+                        .iter()
+                        .map(|(id, name, _)| (*id, name.clone()))
+                        .collect::<Vec<_>>(),
+                );
+                record_audit(
+                    actor_id,
+                    AuditEvent::UserRolesChanged,
+                    "User",
+                    user_id,
+                    json!({ "role_ids": old_ids, "roles": old_names }),
+                    json!({ "role_ids": new_ids, "roles": new_names }),
+                    &context,
+                )
+                .await?;
+                audit_events.push(AuditEvent::UserRolesChanged);
+            }
+            if !plan.permissions_unchanged {
+                let (old_ids, old_names) = ids_and_names(&plan.current_permissions);
+                let (new_ids, new_names) = ids_and_names(&plan.desired_permissions);
+                record_audit(
+                    actor_id,
+                    AuditEvent::UserPermissionsChanged,
+                    "User",
+                    user_id,
+                    json!({ "permission_ids": old_ids, "permissions": old_names }),
+                    json!({ "permission_ids": new_ids, "permissions": new_names }),
+                    &context,
+                )
+                .await?;
+                audit_events.push(AuditEvent::UserPermissionsChanged);
+            }
+            if !plan.units_unchanged {
+                record_audit(
+                    actor_id,
+                    AuditEvent::UserUnitsChanged,
+                    "User",
+                    user_id,
+                    json!({ "unit_memberships": memberships_json(&plan.current_memberships_sorted) }),
+                    json!({ "unit_memberships": memberships_json(&plan.desired_memberships_sorted) }),
+                    &context,
+                )
+                .await?;
+                audit_events.push(AuditEvent::UserUnitsChanged);
+            }
+
+            let target = load_user(user_id).await?.unwrap_or(plan.target);
+            Ok(UserAccessSyncOutcome {
+                value: target,
+                changed: true,
+                tokens_revoked,
+                audit_events,
+            })
+        })
+        .await
+    }))
+    .await
+}
+
 /// Admin password reset: new hand-set password (min 8),
 /// `must_change_password` set, every API token revoked, one
 /// `user.password_reset` row with no password material. Reset
@@ -1724,7 +1983,11 @@ async fn deactivate_user_inner(
 /// Restore a deactivated user. Tokens are never revived:
 /// deactivation deleted them, and any stray token rows are
 /// deleted here instead of becoming usable again. One
-/// `user.restored` row.
+/// `user.restored` row. Restoring an already active user is
+/// a no-op success (the contract): `changed: false`, no
+/// audit row, no revocation — the admin reservation still
+/// applies first, so a non-admin cannot use the no-op to
+/// touch an admin holder.
 pub fn restore_user<'a>(
     actor: &'a User,
     context: &'a AuditContext,
@@ -1745,7 +2008,7 @@ async fn restore_user_inner(
         // phase's frame carries the whole mutation body;
         // see the module docs. Early `return`s in either
         // phase return from this transaction closure.
-        let target = Box::pin(async move {
+        let (target, already_active) = Box::pin(async move {
             lock_rows("users", &sorted_unique(&[actor_id, user_id])).await?;
             let (_actor, access) = actor_access(actor_id).await?;
             if let Err(error) = access.require("manage_users") {
@@ -1755,15 +2018,14 @@ async fn restore_user_inner(
             let Some(target) = load_user(user_id).await? else {
                 return refuse(GuardError::UserNotFound);
             };
-            if target.deleted_at.is_none() {
-                return refuse(GuardError::Conflict {
-                    message: "این حساب فعال است و نیازی به بازیابی ندارد.",
-                });
-            }
-            Ok::<_, laravel::Error>(target)
+            let already_active = target.deleted_at.is_none();
+            Ok::<_, laravel::Error>((target, already_active))
         })
         .await?;
         Box::pin(async move {
+            if already_active {
+                return Ok(MutationOutcome::unchanged(target));
+            }
             boxed(db::table("users").filter(col("id").eq(user_id)).update(values! {
                 deleted_at: Option::<laravel::time::Timestamp>::None,
                 updated_at: laravel::now(),

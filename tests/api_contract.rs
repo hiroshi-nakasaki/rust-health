@@ -43,14 +43,11 @@ const TESTING_ONLY_ROUTES: [(&str, &str); 0] = [];
 /// them may be routed yet, and every other documented operation
 /// must be routed. Remove an entry in the task that implements
 /// it (and drop its `x-planned` markers in the spec).
-const PLANNED: [(&str, &str); 22] = [
-    // Edit/lifecycle (task 6 of 12). (Users read — list,
-    // person-candidates, show — landed in task 4 of 12 and
-    // create in task 5 of 12; both left this list.)
-    ("put", "/api/v1/users/{id}"),
-    ("post", "/api/v1/users/{id}/reset-password"),
-    ("post", "/api/v1/users/{id}/deactivate"),
-    ("post", "/api/v1/users/{id}/restore"),
+const PLANNED: [(&str, &str); 18] = [
+    // (Users read — list, person-candidates, show — landed
+    // in task 4 of 12, create in task 5 of 12 and the
+    // full-sync edit/lifecycle in task 6 of 12; all left
+    // this list.)
     // Unit membership (task 8 of 12).
     ("put", "/api/v1/users/{id}/units"),
     // Roles and permissions (task 7 of 12).
@@ -281,11 +278,9 @@ async fn planned_operations_still_answer_the_unknown_route_404(app: Application)
     // No handler exists for a PLANNED operation yet, so every one
     // answers with the ADR-2 `RESOURCE_NOT_FOUND` envelope and
     // no extra keys: 404 like any unknown v1 path, or 405 when
-    // the path itself is already routed for another method
-    // (since tasks 4–5 of 12, `PUT /users/{id}` shares its
-    // path with the implemented GET). The
-    // implementation task for each entry replaces this probe for
-    // its routes with real-endpoint tests.
+    // the path itself is already routed for another method.
+    // The implementation task for each entry replaces this
+    // probe for its routes with real-endpoint tests.
     for (method, path) in PLANNED {
         let concrete = path
             .replace("{id}", "1")
@@ -851,8 +846,10 @@ fn idempotency_and_if_match_live_only_on_their_writes() {
     // edits (PUT /users/{id}, PATCH /roles/{role_id} and the
     // role-permissions replace) only. Task 5 of 12 implements
     // POST /users, so its 409 (already-has-an-account and the
-    // idempotency conflict) is the one implemented 409; 412
-    // stays planned-only until an edit lands.
+    // idempotency conflict) is the one implemented 409. Task
+    // 6 of 12 implements PUT /users/{id}, so its 412 (stale
+    // If-Match) is the one implemented 412; the role edits
+    // stay planned.
     let spec = spec();
     assert!(
         get(&spec, "x-reserved-contract").is_none(),
@@ -883,10 +880,12 @@ fn idempotency_and_if_match_live_only_on_their_writes() {
         }
         if !is_planned {
             let responses = required(&operation, "responses");
-            assert!(
-                get(responses, "412").is_none(),
-                "{method} {path} is implemented but answers planned-only 412"
-            );
+            if (method.as_str(), path.as_str()) != ("put", "/api/v1/users/{id}") {
+                assert!(
+                    get(responses, "412").is_none(),
+                    "{method} {path} is implemented but answers 412 outside the user edit"
+                );
+            }
             if (method.as_str(), path.as_str()) != ("post", "/api/v1/users") {
                 assert!(
                     get(responses, "409").is_none(),
@@ -914,7 +913,7 @@ fn idempotency_and_if_match_live_only_on_their_writes() {
         ]
         .into_iter()
         .collect::<BTreeSet<_>>(),
-        "If-Match is exactly on the planned user/role edits"
+        "If-Match is exactly on the user/role edits"
     );
     // And those operations document the matching refusal.
     for (method, path, operation) in operations(&spec) {

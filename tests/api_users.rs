@@ -27,7 +27,10 @@ use spatie_permission::PermissionRegistrar;
 // Task 5 of 12 adds `POST /api/v1/users` behind the dual
 // write gate, with step-up, person/unit scope, the delegation
 // ceiling and `Idempotency-Key` replay, delegating to the
-// task-3 service layer.
+// task-3 service layer. Task 6 of 12 adds the full-sync edit
+// (`PUT /api/v1/users/{id}`, dual gate, `If-Match`, step-up
+// on privilege addition only) and the lifecycle trio
+// (reset-password / deactivate / restore).
 
 const USER_KEYS: [&str; 11] = [
     "created_at",
@@ -1282,6 +1285,966 @@ async fn create_idempotency_replay_conflict_and_expiry(app: Application) -> lara
     reused.assert_status(201);
     assert_eq!(account_count(&second).await?, 1);
     assert_eq!(user_created_audits().await?.len(), 2);
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------
+// Task 6 of 12: full-sync edit (`PUT /api/v1/users/{id}`, dual
+// gate) and the lifecycle trio (reset-password / deactivate /
+// restore, `users:write` + `manage_users`). Real tokens
+// throughout; `acting_as` only to pin fail-closed.
+// ---------------------------------------------------------------------
+
+/// The fully-authorized editor: the dual write gate plus the
+/// permissions the ceiling tests grant from.
+async fn editor() -> laravel::Result<(User, String)> {
+    creator().await
+}
+
+/// The lifecycle caller: `manage_users` + `users:write` only.
+async fn lifecycle_caller() -> laravel::Result<(User, String)> {
+    user_with_token(&["manage_users"], &[USERS_WRITE]).await
+}
+
+/// A person in `unit_id` with an account holding `role_name`.
+async fn target_in(unit_id: i64, role_name: &str) -> laravel::Result<(Person, User)> {
+    let person = make_person("target", "user", Some(unit_id)).await?;
+    let account = make_account(&person).await?;
+    assign_role(&account, role_name).await?;
+    Ok((person, account))
+}
+
+/// A valid full-sync edit body (no step-up password; tests
+/// add it when the diff adds privilege).
+fn update_body(role_ids: &[i64], permission_ids: &[i64], units: serde_json::Value) -> serde_json::Value {
+    json!({
+        "role_ids": role_ids,
+        "direct_permission_ids": permission_ids,
+        "units": units,
+    })
+}
+
+/// Audit rows on one subject user, in write order.
+async fn audit_rows_for(subject_id: i64) -> laravel::Result<Vec<ActivityLog>> {
+    let mut rows: Vec<ActivityLog> = ActivityLog::query()
+        .get()
+        .await?
+        .into_iter()
+        .filter(|row| row.subject_id == Some(subject_id))
+        .collect();
+    rows.sort_by_key(|row| row.id);
+    Ok(rows)
+}
+
+async fn audit_types_for(subject_id: i64) -> laravel::Result<Vec<String>> {
+    Ok(audit_rows_for(subject_id)
+        .await?
+        .into_iter()
+        .map(|row| row.activity_type)
+        .collect())
+}
+
+async fn api_token_count(user_id: i64) -> laravel::Result<u64> {
+    db::table("api_tokens").filter(col("user_id").eq(user_id)).count().await
+}
+
+/// A real token for an existing user with exactly `abilities`.
+async fn give_token(user: &User, abilities: &[&str]) -> laravel::Result<String> {
+    let issued = api_tokens::issue(
+        user,
+        "flutter",
+        abilities.iter().map(|ability| (*ability).to_string()).collect(),
+    )
+    .await?;
+    Ok(issued.plain_text_token)
+}
+
+#[laravel::test]
+async fn update_full_sync_audits_each_aspect_and_revokes_tokens(app: Application) -> laravel::Result<()> {
+    let (caller, token) = editor().await?;
+    let root = make_unit("root-unit").await?;
+    let child = make_unit_under("child-unit", root.id).await?;
+    attach_to(&caller, root.id, "staff").await?;
+
+    let (_person, target) = target_in(child.id, "expert").await?;
+    let expert = role_id("expert").await?;
+    let user_role = role_id("user").await?;
+    let organization = permission_id("organization").await?;
+    let view_assigned = permission_id("view_assigned_tickets").await?;
+    grant(&target, &["organization"]).await?;
+    attach_to(&target, root.id, "staff").await?;
+    let target_token = give_token(&target, &[USERS_READ]).await?;
+
+    // Add a role and a direct permission, move the primary
+    // membership: all three aspects change in one PUT.
+    let mut body = update_body(
+        &[expert, user_role],
+        &[organization, view_assigned],
+        json!([
+            { "unit_id": root.id, "role": "staff" },
+            { "unit_id": child.id, "role": "responsible", "is_primary": true },
+        ]),
+    );
+    body["current_password"] = json!("password");
+    let response = app
+        .put(format!("/api/v1/users/{}", target.id))
+        .token(&token)
+        .json(body.clone())
+        .await;
+    response.assert_ok();
+    let etag = response.header("etag").expect("update carries an ETag").to_string();
+    assert!(etag.starts_with('"') && etag.ends_with('"'), "ETag is quoted: {etag}");
+    let data = &response.json()["data"];
+    assert_keys(data, &USER_KEYS);
+    assert_eq!(data["id"], target.id);
+    assert_eq!(data["is_active"], true);
+    let role_ids: Vec<i64> = data["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|role| role["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(role_ids, [expert, user_role]);
+    let permission_ids: Vec<i64> = data["direct_permissions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|permission| permission["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(permission_ids, [organization, view_assigned]);
+    assert_eq!(
+        data["units"],
+        json!([
+            { "id": root.id, "name": "root-unit", "role": "staff", "is_primary": false },
+            { "id": child.id, "name": "child-unit", "role": "responsible", "is_primary": true },
+        ])
+    );
+    assert!(!response.text().contains("\"password\":"), "password key leaked");
+
+    // One audit row per changed aspect, all by the caller;
+    // the target's token is revoked.
+    assert_eq!(
+        audit_types_for(target.id).await?,
+        ["user.roles_changed", "user.permissions_changed", "user.units_changed"]
+    );
+    assert!(
+        audit_rows_for(target.id)
+            .await?
+            .iter()
+            .all(|row| row.user_id == Some(caller.id)),
+        "audit actor is the caller"
+    );
+    assert_eq!(api_token_count(target.id).await?, 0);
+    assert_envelope(
+        &app.get("/api/v1/me").token(&target_token).await,
+        401,
+        "AUTH_UNAUTHENTICATED",
+    );
+
+    // The identical edit again is neutral: no step-up
+    // needed, no new audit row, no revocation, same ETag.
+    let target_token = give_token(&target, &[USERS_READ]).await?;
+    body.as_object_mut().unwrap().remove("current_password");
+    let response = app
+        .put(format!("/api/v1/users/{}", target.id))
+        .token(&token)
+        .json(body)
+        .await;
+    response.assert_ok();
+    assert_eq!(
+        response.header("etag").expect("ETag"),
+        etag,
+        "neutral edit keeps the ETag"
+    );
+    assert_eq!(audit_types_for(target.id).await?.len(), 3);
+    assert_eq!(api_token_count(target.id).await?, 1);
+    app.get("/api/v1/me").token(&target_token).await.assert_ok();
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn update_needs_the_dual_gate_and_lifecycle_the_single_gate(app: Application) -> laravel::Result<()> {
+    let root = make_unit("root-unit").await?;
+    let (_person, target) = target_in(root.id, "user").await?;
+    let user_role = role_id("user").await?;
+    let body = update_body(&[user_role], &[], json!([]));
+    let url = format!("/api/v1/users/{}", target.id);
+
+    // Each half of each PUT gate missing in turn.
+    for (permissions, abilities) in [
+        (&[][..], &[USERS_WRITE, ROLES_WRITE][..]),
+        (&["manage_users"][..], &[USERS_WRITE, ROLES_WRITE][..]),
+        (&["manage_roles"][..], &[USERS_WRITE, ROLES_WRITE][..]),
+        (&["manage_users", "manage_roles"][..], &[USERS_WRITE][..]),
+        (&["manage_users", "manage_roles"][..], &[ROLES_WRITE][..]),
+        (&["manage_users", "manage_roles"][..], &[][..]),
+    ] {
+        let (caller, token) = user_with_token(permissions, abilities).await?;
+        attach_to(&caller, root.id, "staff").await?;
+        assert_envelope(
+            &app.put(&url).token(&token).json(body.clone()).await,
+            403,
+            "AUTH_FORBIDDEN",
+        );
+    }
+    assert_envelope(&app.put(&url).json(body.clone()).await, 401, "AUTH_UNAUTHENTICATED");
+    let (caller, _token) = editor().await?;
+    attach_to(&caller, root.id, "staff").await?;
+    assert_envelope(
+        &app.put(&url).acting_as(&caller).json(body).await,
+        403,
+        "AUTH_FORBIDDEN",
+    );
+
+    // The lifecycle trio needs `users:write` + `manage_users`
+    // — the roles half never substitutes, and neither half
+    // alone is enough.
+    let lifecycle: Vec<(String, Option<serde_json::Value>)> = vec![
+        (
+            format!("/api/v1/users/{}/reset-password", target.id),
+            Some(json!({ "password": "new-password-1", "current_password": "password" })),
+        ),
+        (
+            format!("/api/v1/users/{}/deactivate", target.id),
+            Some(json!({ "current_password": "password" })),
+        ),
+        (format!("/api/v1/users/{}/restore", target.id), None),
+    ];
+    for (permissions, abilities) in [
+        (&[][..], &[USERS_WRITE][..]),
+        (&["manage_users"][..], &[][..]),
+        (&["manage_roles"][..], &[USERS_WRITE, ROLES_WRITE][..]),
+        (&["manage_users"][..], &[ROLES_WRITE][..]),
+    ] {
+        let (caller, token) = user_with_token(permissions, abilities).await?;
+        attach_to(&caller, root.id, "staff").await?;
+        for (url, payload) in &lifecycle {
+            let request = app.post(url).token(&token);
+            let response = match payload {
+                Some(payload) => request.json(payload.clone()).await,
+                None => request.await,
+            };
+            assert_envelope(&response, 403, "AUTH_FORBIDDEN");
+        }
+    }
+    let (caller, _token) = lifecycle_caller().await?;
+    attach_to(&caller, root.id, "staff").await?;
+    for (url, payload) in &lifecycle {
+        let request = app.post(url).acting_as(&caller);
+        let response = match payload {
+            Some(payload) => request.json(payload.clone()).await,
+            None => request.await,
+        };
+        assert_envelope(&response, 403, "AUTH_FORBIDDEN");
+    }
+    assert_envelope(
+        &app.post(format!("/api/v1/users/{}/restore", target.id)).await,
+        401,
+        "AUTH_UNAUTHENTICATED",
+    );
+
+    // Nothing was touched.
+    assert_eq!(audit_types_for(target.id).await?.len(), 0);
+    let reloaded = User::query().find_or_fail(target.id).await?;
+    assert!(reloaded.deleted_at.is_none());
+    assert!(laravel::hash::check("password", &reloaded.password).await);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn edit_and_lifecycle_scope_is_fail_closed_with_identical_404s(app: Application) -> laravel::Result<()> {
+    let (caller, token) = editor().await?;
+    let root = make_unit("root-unit").await?;
+    let outside_unit = make_unit("outside-unit").await?;
+    attach_to(&caller, root.id, "staff").await?;
+    let user_role = role_id("user").await?;
+    let body = update_body(&[user_role], &[], json!([]));
+
+    let (_p, _inside) = target_in(root.id, "user").await?;
+    let (_p, outside) = target_in(outside_unit.id, "user").await?;
+    let (_p, deleted) = target_in(root.id, "user").await?;
+    soft_delete(&deleted).await?;
+
+    // Out of scope, missing, non-numeric, zero and (except
+    // restore) soft-deleted are the exact same 404 on every
+    // operation.
+    let expected = assert_envelope(
+        &app.put(format!("/api/v1/users/{}", outside.id))
+            .token(&token)
+            .json(body.clone())
+            .await,
+        404,
+        "RESOURCE_NOT_FOUND",
+    );
+    for id in [
+        "999999999".to_string(),
+        "abc".to_string(),
+        "0".to_string(),
+        deleted.id.to_string(),
+    ] {
+        assert_eq!(
+            assert_envelope(
+                &app.put(format!("/api/v1/users/{id}"))
+                    .token(&token)
+                    .json(body.clone())
+                    .await,
+                404,
+                "RESOURCE_NOT_FOUND",
+            ),
+            expected,
+            "identical PUT 404 for {id}"
+        );
+        assert_eq!(
+            assert_envelope(
+                &app.post(format!("/api/v1/users/{id}/reset-password"))
+                    .token(&token)
+                    .json(json!({ "password": "new-password-1", "current_password": "password" }))
+                    .await,
+                404,
+                "RESOURCE_NOT_FOUND",
+            ),
+            expected,
+            "identical reset 404 for {id}"
+        );
+        assert_eq!(
+            assert_envelope(
+                &app.post(format!("/api/v1/users/{id}/deactivate"))
+                    .token(&token)
+                    .json(json!({ "current_password": "password" }))
+                    .await,
+                404,
+                "RESOURCE_NOT_FOUND",
+            ),
+            expected,
+            "identical deactivate 404 for {id}"
+        );
+    }
+    for id in [outside.id.to_string(), "999999999".to_string(), "abc".to_string()] {
+        assert_eq!(
+            assert_envelope(
+                &app.post(format!("/api/v1/users/{id}/restore")).token(&token).await,
+                404,
+                "RESOURCE_NOT_FOUND",
+            ),
+            expected,
+            "identical restore 404 for {id}"
+        );
+    }
+
+    // No admin shortcut: an admin outside the scope sees the
+    // same 404, restore included.
+    let admin = make_user().await?;
+    assign_role(&admin, "admin").await?;
+    let admin_token = give_token(&admin, &[USERS_WRITE, ROLES_WRITE]).await?;
+    assert_envelope(
+        &app.put(format!("/api/v1/users/{}", _inside.id))
+            .token(&admin_token)
+            .json(body.clone())
+            .await,
+        404,
+        "RESOURCE_NOT_FOUND",
+    );
+    assert_envelope(
+        &app.post(format!("/api/v1/users/{}/restore", deleted.id))
+            .token(&admin_token)
+            .await,
+        404,
+        "RESOURCE_NOT_FOUND",
+    );
+
+    // Visible through a membership alone (person outside),
+    // and through the person's unit alone (no membership).
+    let (_p, member_only) = target_in(outside_unit.id, "user").await?;
+    attach_to(&member_only, root.id, "staff").await?;
+    app.put(format!("/api/v1/users/{}", member_only.id))
+        .token(&token)
+        .json(update_body(
+            &[user_role],
+            &[],
+            json!([{ "unit_id": root.id, "role": "staff", "is_primary": true }]),
+        ))
+        .await
+        .assert_ok();
+    app.put(format!("/api/v1/users/{}", _inside.id))
+        .token(&token)
+        .json(body)
+        .await
+        .assert_ok();
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn self_edit_ceiling_delta_and_admin_reservation(app: Application) -> laravel::Result<()> {
+    let (caller, token) = editor().await?;
+    let root = make_unit("root-unit").await?;
+    attach_to(&caller, root.id, "staff").await?;
+    let user_role = role_id("user").await?;
+    let unit_manager = role_id("unit_manager").await?;
+    let manage_hardware = permission_id("manage_hardware").await?;
+
+    // Nobody edits their own access.
+    let mut body = update_body(&[user_role], &[], json!([]));
+    body["current_password"] = json!("password");
+    assert_envelope(
+        &app.put(format!("/api/v1/users/{}", caller.id))
+            .token(&token)
+            .json(body)
+            .await,
+        403,
+        "AUTH_FORBIDDEN",
+    );
+
+    // Adding above the ceiling is refused and changes
+    // nothing: a role whose permissions the caller does not
+    // all hold, and a direct permission they do not hold.
+    let (_p, target) = target_in(root.id, "user").await?;
+    let mut body = update_body(&[user_role, unit_manager], &[], json!([]));
+    body["current_password"] = json!("password");
+    assert_envelope(
+        &app.put(format!("/api/v1/users/{}", target.id))
+            .token(&token)
+            .json(body)
+            .await,
+        403,
+        "AUTH_FORBIDDEN",
+    );
+    let mut body = update_body(&[user_role], &[manage_hardware], json!([]));
+    body["current_password"] = json!("password");
+    assert_envelope(
+        &app.put(format!("/api/v1/users/{}", target.id))
+            .token(&token)
+            .json(body)
+            .await,
+        403,
+        "AUTH_FORBIDDEN",
+    );
+    assert_eq!(audit_types_for(target.id).await?.len(), 0);
+
+    // Neutral and removing edits above the ceiling are
+    // allowed, without step-up (nothing is added).
+    let (_p, senior) = target_in(root.id, "unit_manager").await?;
+    assign_role(&senior, "user").await?;
+    grant(&senior, &["manage_hardware"]).await?;
+    app.put(format!("/api/v1/users/{}", senior.id))
+        .token(&token)
+        .json(update_body(&[unit_manager, user_role], &[manage_hardware], json!([])))
+        .await
+        .assert_ok();
+    assert_eq!(audit_types_for(senior.id).await?.len(), 0, "neutral above ceiling");
+    app.put(format!("/api/v1/users/{}", senior.id))
+        .token(&token)
+        .json(update_body(&[user_role], &[], json!([])))
+        .await
+        .assert_ok();
+    assert_eq!(
+        audit_types_for(senior.id).await?,
+        ["user.roles_changed", "user.permissions_changed"]
+    );
+
+    // An admin holder is reserved: a non-admin cannot edit,
+    // reset, deactivate or even no-op-restore them.
+    let (_p, admin_target) = target_in(root.id, "admin").await?;
+    let admin_role = role_id("admin").await?;
+    assert_envelope(
+        &app.put(format!("/api/v1/users/{}", admin_target.id))
+            .token(&token)
+            .json(update_body(&[admin_role], &[], json!([])))
+            .await,
+        403,
+        "AUTH_FORBIDDEN",
+    );
+    let (manager, manager_token) = lifecycle_caller().await?;
+    attach_to(&manager, root.id, "staff").await?;
+    assert_envelope(
+        &app.post(format!("/api/v1/users/{}/reset-password", admin_target.id))
+            .token(&manager_token)
+            .json(json!({ "password": "new-password-1", "current_password": "password" }))
+            .await,
+        403,
+        "AUTH_FORBIDDEN",
+    );
+    assert_envelope(
+        &app.post(format!("/api/v1/users/{}/deactivate", admin_target.id))
+            .token(&manager_token)
+            .json(json!({ "current_password": "password" }))
+            .await,
+        403,
+        "AUTH_FORBIDDEN",
+    );
+    assert_envelope(
+        &app.post(format!("/api/v1/users/{}/restore", admin_target.id))
+            .token(&manager_token)
+            .await,
+        403,
+        "AUTH_FORBIDDEN",
+    );
+
+    // Self-deactivation is refused; self-reset is not access
+    // self-edit and works (revoking the caller's own token).
+    assert_envelope(
+        &app.post(format!("/api/v1/users/{}/deactivate", manager.id))
+            .token(&manager_token)
+            .json(json!({ "current_password": "password" }))
+            .await,
+        403,
+        "AUTH_FORBIDDEN",
+    );
+    let response = app
+        .post(format!("/api/v1/users/{}/reset-password", manager.id))
+        .token(&manager_token)
+        .json(json!({ "password": "my-new-password", "current_password": "password" }))
+        .await;
+    response.assert_ok();
+    assert_eq!(response.json()["data"]["must_change_password"], true);
+    assert_envelope(
+        &app.get("/api/v1/me").token(&manager_token).await,
+        401,
+        "AUTH_UNAUTHENTICATED",
+    );
+
+    // An admin edits another admin, and removing the admin
+    // role from one of two admins is allowed (the last
+    // active admin survives; a sequential last-admin
+    // refusal is unreachable by design).
+    let admin_caller = make_user().await?;
+    assign_role(&admin_caller, "admin").await?;
+    attach_to(&admin_caller, root.id, "staff").await?;
+    let admin_token = give_token(&admin_caller, &[USERS_WRITE, ROLES_WRITE]).await?;
+    app.put(format!("/api/v1/users/{}", admin_target.id))
+        .token(&admin_token)
+        .json(update_body(&[admin_role], &[], json!([])))
+        .await
+        .assert_ok();
+    let mut body = update_body(&[user_role], &[], json!([]));
+    body["current_password"] = json!("password");
+    let response = app
+        .put(format!("/api/v1/users/{}", admin_target.id))
+        .token(&admin_token)
+        .json(body)
+        .await;
+    response.assert_ok();
+    assert_eq!(response.json()["data"]["roles"][0]["name"], "user");
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn update_if_match_and_step_up_follow_the_diff(app: Application) -> laravel::Result<()> {
+    let (caller, _token) = editor().await?;
+    let root = make_unit("root-unit").await?;
+    attach_to(&caller, root.id, "staff").await?;
+    let token = give_token(&caller, &[USERS_READ, USERS_WRITE, ROLES_WRITE]).await?;
+    let (_p, target) = target_in(root.id, "expert").await?;
+    let expert = role_id("expert").await?;
+    let user_role = role_id("user").await?;
+    let url = format!("/api/v1/users/{}", target.id);
+
+    let show = app.get(&url).token(&token).await;
+    show.assert_ok();
+    let etag = show.header("etag").expect("show ETag").to_string();
+
+    // Adding a role without step-up (missing or wrong) is
+    // 403 STEP_UP_REQUIRED and changes nothing.
+    for current in [None, Some("wrong-password")] {
+        let mut body = update_body(&[expert, user_role], &[], json!([]));
+        if let Some(current) = current {
+            body["current_password"] = json!(current);
+        }
+        assert_envelope(&app.put(&url).token(&token).json(body).await, 403, "STEP_UP_REQUIRED");
+    }
+    assert_eq!(audit_types_for(target.id).await?.len(), 0);
+
+    // A stale If-Match is 412 and changes nothing, even
+    // with step-up satisfied.
+    let mut body = update_body(&[expert, user_role], &[], json!([]));
+    body["current_password"] = json!("password");
+    assert_envelope(
+        &app.put(&url)
+            .token(&token)
+            .header("if-match", format!("\"user-{}-1\"", target.id))
+            .json(body.clone())
+            .await,
+        412,
+        "PRECONDITION_FAILED",
+    );
+    assert_eq!(audit_types_for(target.id).await?.len(), 0);
+
+    // The fresh ETag proceeds; absent If-Match proceeds too
+    // (the removal below), and neither removal nor a
+    // unit-only change needs step-up.
+    app.put(&url)
+        .token(&token)
+        .header("if-match", &etag)
+        .json(body)
+        .await
+        .assert_ok();
+    app.put(&url)
+        .token(&token)
+        .json(update_body(&[expert], &[], json!([])))
+        .await
+        .assert_ok();
+    app.put(&url)
+        .token(&token)
+        .json(update_body(
+            &[expert],
+            &[],
+            json!([{ "unit_id": root.id, "role": "responsible", "is_primary": true }]),
+        ))
+        .await
+        .assert_ok();
+    assert_eq!(
+        audit_types_for(target.id).await?,
+        ["user.roles_changed", "user.roles_changed", "user.units_changed"]
+    );
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn reset_password_step_up_revocation_and_login(app: Application) -> laravel::Result<()> {
+    let (caller, token) = lifecycle_caller().await?;
+    let root = make_unit("root-unit").await?;
+    attach_to(&caller, root.id, "staff").await?;
+    let (person, target) = target_in(root.id, "user").await?;
+    let target_token = give_token(&target, &[USERS_READ]).await?;
+    let url = format!("/api/v1/users/{}/reset-password", target.id);
+
+    // Step-up missing or wrong: 403, nothing changes.
+    for current in [None, Some("wrong-password")] {
+        let mut body = json!({ "password": "reset-secret-1" });
+        if let Some(current) = current {
+            body["current_password"] = json!(current);
+        }
+        assert_envelope(&app.post(&url).token(&token).json(body).await, 403, "STEP_UP_REQUIRED");
+    }
+    // Validation: short password, unknown field.
+    assert_validation(
+        &app.post(&url)
+            .token(&token)
+            .json(json!({ "password": "short", "current_password": "password" }))
+            .await,
+        "password",
+    );
+    assert_validation(
+        &app.post(&url)
+            .token(&token)
+            .json(json!({ "password": "reset-secret-1", "current_password": "password", "role_ids": [] }))
+            .await,
+        "role_ids",
+    );
+    assert_eq!(audit_types_for(target.id).await?.len(), 0);
+    assert_eq!(api_token_count(target.id).await?, 1);
+
+    let response = app
+        .post(&url)
+        .token(&token)
+        .json(json!({ "password": "reset-secret-1", "current_password": "password" }))
+        .await;
+    response.assert_ok();
+    assert!(response.header("etag").is_some(), "reset carries an ETag");
+    let data = &response.json()["data"];
+    assert_keys(data, &USER_KEYS);
+    assert_eq!(data["must_change_password"], true);
+    assert_eq!(data["is_active"], true);
+    assert!(!response.text().contains("reset-secret-1"), "new password leaked");
+
+    assert_eq!(audit_types_for(target.id).await?, ["user.password_reset"]);
+    assert_eq!(api_token_count(target.id).await?, 0);
+    assert_envelope(
+        &app.get("/api/v1/me").token(&target_token).await,
+        401,
+        "AUTH_UNAUTHENTICATED",
+    );
+
+    // The old password no longer logs in; the new one does.
+    assert_envelope(
+        &app.post("/api/v1/login")
+            .json(json!({ "n_code": person.n_code, "password": "password" }))
+            .await,
+        401,
+        "AUTH_INVALID_CREDENTIALS",
+    );
+    app.post("/api/v1/login")
+        .json(json!({ "n_code": person.n_code, "password": "reset-secret-1" }))
+        .await
+        .assert_ok();
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn deactivate_and_restore_lifecycle(app: Application) -> laravel::Result<()> {
+    let (caller, token) = lifecycle_caller().await?;
+    let root = make_unit("root-unit").await?;
+    attach_to(&caller, root.id, "staff").await?;
+    let (person, target) = target_in(root.id, "user").await?;
+    let target_token = give_token(&target, &[USERS_READ]).await?;
+    let deactivate_url = format!("/api/v1/users/{}/deactivate", target.id);
+    let restore_url = format!("/api/v1/users/{}/restore", target.id);
+
+    // Step-up missing or wrong: 403. Validation: over-long
+    // reason, unknown field.
+    for current in [None, Some("wrong-password")] {
+        let mut body = json!({});
+        if let Some(current) = current {
+            body["current_password"] = json!(current);
+        }
+        assert_envelope(
+            &app.post(&deactivate_url).token(&token).json(body).await,
+            403,
+            "STEP_UP_REQUIRED",
+        );
+    }
+    assert_validation(
+        &app.post(&deactivate_url)
+            .token(&token)
+            .json(json!({ "current_password": "password", "reason": "x".repeat(501) }))
+            .await,
+        "reason",
+    );
+    assert_validation(
+        &app.post(&deactivate_url)
+            .token(&token)
+            .json(json!({ "current_password": "password", "force": true }))
+            .await,
+        "force",
+    );
+
+    // The reason is accepted but never persisted (audit
+    // carries ids/booleans only).
+    let response = app
+        .post(&deactivate_url)
+        .token(&token)
+        .json(json!({ "current_password": "password", "reason": "reason-secret-text" }))
+        .await;
+    response.assert_ok();
+    assert!(response.header("etag").is_some(), "deactivate carries an ETag");
+    let data = &response.json()["data"];
+    assert_keys(data, &USER_KEYS);
+    assert_eq!(data["is_active"], false);
+    assert!(!response.text().contains("reason-secret-text"));
+    assert_eq!(audit_types_for(target.id).await?, ["user.deactivated"]);
+    let rows = audit_rows_for(target.id).await?;
+    let serialized = format!("{:?} {:?}", rows[0].old_values, rows[0].new_values);
+    assert!(
+        !serialized.contains("reason-secret-text"),
+        "reason reached the audit trail"
+    );
+
+    // Login and the old token are refused; deactivating or
+    // resetting again is the identical 404.
+    assert_eq!(api_token_count(target.id).await?, 0);
+    assert_envelope(
+        &app.get("/api/v1/me").token(&target_token).await,
+        401,
+        "AUTH_UNAUTHENTICATED",
+    );
+    assert_envelope(
+        &app.post("/api/v1/login")
+            .json(json!({ "n_code": person.n_code, "password": "password" }))
+            .await,
+        401,
+        "AUTH_INVALID_CREDENTIALS",
+    );
+    assert_envelope(
+        &app.post(&deactivate_url)
+            .token(&token)
+            .json(json!({ "current_password": "password" }))
+            .await,
+        404,
+        "RESOURCE_NOT_FOUND",
+    );
+
+    // Restore takes no body: a non-empty one is a 422.
+    assert_validation(
+        &app.post(&restore_url)
+            .token(&token)
+            .json(json!({ "force": true }))
+            .await,
+        "body",
+    );
+    let response = app.post(&restore_url).token(&token).await;
+    response.assert_ok();
+    assert!(response.header("etag").is_some(), "restore carries an ETag");
+    assert_eq!(response.json()["data"]["is_active"], true);
+    assert_eq!(audit_types_for(target.id).await?, ["user.deactivated", "user.restored"]);
+    // The old token stays revoked; a fresh login works.
+    assert_envelope(
+        &app.get("/api/v1/me").token(&target_token).await,
+        401,
+        "AUTH_UNAUTHENTICATED",
+    );
+    let login = app
+        .post("/api/v1/login")
+        .json(json!({ "n_code": person.n_code, "password": "password" }))
+        .await;
+    login.assert_ok();
+    let fresh_token = login.json()["token"].as_str().expect("login token").to_string();
+
+    // Restoring the already active user is a no-op success:
+    // no audit row, the live token keeps working.
+    app.post(&restore_url).token(&token).json(json!({})).await.assert_ok();
+    assert_eq!(audit_types_for(target.id).await?.len(), 2);
+    app.get("/api/v1/me").token(&fresh_token).await.assert_ok();
+
+    // A stray token row created while deactivated is
+    // deleted by restore, never revived.
+    let (_p, second) = target_in(root.id, "user").await?;
+    app.post(format!("/api/v1/users/{}/deactivate", second.id))
+        .token(&token)
+        .json(json!({ "current_password": "password" }))
+        .await
+        .assert_ok();
+    let stray = give_token(&second, &[USERS_READ]).await?;
+    assert_eq!(api_token_count(second.id).await?, 1);
+    app.post(format!("/api/v1/users/{}/restore", second.id))
+        .token(&token)
+        .await
+        .assert_ok();
+    assert_eq!(api_token_count(second.id).await?, 0);
+    assert_envelope(&app.get("/api/v1/me").token(&stray).await, 401, "AUTH_UNAUTHENTICATED");
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn update_validation_unknown_ids_and_unit_scope(app: Application) -> laravel::Result<()> {
+    let (caller, token) = editor().await?;
+    let root = make_unit("root-unit").await?;
+    let child = make_unit_under("child-unit", root.id).await?;
+    let outside_unit = make_unit("outside-unit").await?;
+    let inactive_unit = make_unit_under("inactive-unit", root.id).await?;
+    db::table("units")
+        .filter(col("id").eq(inactive_unit.id))
+        .update(values! { is_active: false })
+        .await?;
+    attach_to(&caller, root.id, "staff").await?;
+    let (_p, target) = target_in(root.id, "user").await?;
+    let user_role = role_id("user").await?;
+    let expert = role_id("expert").await?;
+    let url = format!("/api/v1/users/{}", target.id);
+
+    // Structural validation names each field.
+    let cases: Vec<(serde_json::Value, &str)> = vec![
+        (update_body(&[], &[], json!([])), "role_ids"),
+        (update_body(&[user_role, user_role], &[], json!([])), "role_ids"),
+        (update_body(&[0], &[], json!([])), "role_ids"),
+        (json!({ "role_ids": [user_role], "units": [] }), "direct_permission_ids"),
+        (json!({ "role_ids": [user_role], "direct_permission_ids": [] }), "units"),
+        (
+            json!({ "role_ids": [user_role], "direct_permission_ids": [], "units": [], "person_id": 1 }),
+            "person_id",
+        ),
+        (
+            update_body(
+                &[user_role],
+                &[],
+                json!([{ "unit_id": root.id, "role": "staff", "extra": true }]),
+            ),
+            "units",
+        ),
+        (
+            update_body(&[user_role], &[], json!([{ "unit_id": root.id, "role": "boss" }])),
+            "units",
+        ),
+    ];
+    for (body, field) in cases {
+        assert_validation(&app.put(&url).token(&token).json(body).await, field);
+    }
+    assert_validation(&app.put(&url).token(&token).json(json!([user_role])).await, "body");
+
+    // Unknown role/permission ids keep their contract codes
+    // (after step-up: an unknown id counts as added).
+    let mut body = update_body(&[999_999], &[], json!([]));
+    body["current_password"] = json!("password");
+    assert_envelope(&app.put(&url).token(&token).json(body).await, 404, "ROLE_NOT_FOUND");
+    let mut body = update_body(&[user_role], &[999_999], json!([]));
+    body["current_password"] = json!("password");
+    assert_envelope(
+        &app.put(&url).token(&token).json(body).await,
+        404,
+        "PERMISSION_NOT_FOUND",
+    );
+
+    // Atomicity: a valid role addition beside an unknown
+    // permission applies nothing at all.
+    let mut body = update_body(&[user_role, expert], &[999_999], json!([]));
+    body["current_password"] = json!("password");
+    assert_envelope(
+        &app.put(&url).token(&token).json(body).await,
+        404,
+        "PERMISSION_NOT_FOUND",
+    );
+    assert_eq!(audit_types_for(target.id).await?.len(), 0);
+    let role_rows: Vec<i64> = db::table("model_has_roles")
+        .filter(col("model_id").eq(target.id))
+        .pluck("role_id")
+        .await?;
+    assert_eq!(role_rows, [user_role], "the valid half was not applied");
+
+    // Unit scope: duplicate, two primaries, unknown and
+    // inactive are SCOPE_INVALID; an active unit beyond the
+    // caller's authority is SCOPE_OUT_OF_AUTHORITY.
+    for units in [
+        json!([
+            { "unit_id": root.id, "role": "staff" },
+            { "unit_id": root.id, "role": "responsible" },
+        ]),
+        json!([
+            { "unit_id": root.id, "role": "staff", "is_primary": true },
+            { "unit_id": child.id, "role": "staff", "is_primary": true },
+        ]),
+        json!([{ "unit_id": 999_999, "role": "staff" }]),
+        json!([{ "unit_id": inactive_unit.id, "role": "staff" }]),
+    ] {
+        assert_scope_invalid(
+            &app.put(&url)
+                .token(&token)
+                .json(update_body(&[user_role], &[], units))
+                .await,
+        );
+    }
+    assert_envelope(
+        &app.put(&url)
+            .token(&token)
+            .json(update_body(
+                &[user_role],
+                &[],
+                json!([{ "unit_id": outside_unit.id, "role": "staff" }]),
+            ))
+            .await,
+        403,
+        "SCOPE_OUT_OF_AUTHORITY",
+    );
+    assert_eq!(audit_types_for(target.id).await?.len(), 0);
+
+    // Keeping an existing membership that sits outside the
+    // caller's scope is refused the same way (the edit
+    // never re-grants scope the caller no longer has);
+    // removing it is fine.
+    attach_to(&target, outside_unit.id, "staff").await?;
+    assert_envelope(
+        &app.put(&url)
+            .token(&token)
+            .json(update_body(
+                &[user_role],
+                &[],
+                json!([{ "unit_id": outside_unit.id, "role": "staff", "is_primary": true }]),
+            ))
+            .await,
+        403,
+        "SCOPE_OUT_OF_AUTHORITY",
+    );
+    app.put(&url)
+        .token(&token)
+        .json(update_body(&[user_role], &[], json!([])))
+        .await
+        .assert_ok();
+    assert_eq!(audit_types_for(target.id).await?, ["user.units_changed"]);
 
     Ok(())
 }

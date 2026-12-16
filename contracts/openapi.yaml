@@ -34,8 +34,8 @@ info:
 
         `Idempotency-Key` (8-128 characters, kept 24 hours; same key and body replays the same 201, a different body is 409
         `CONFLICT`) is honoured on `POST /api/v1/users` and part of the planned `POST /api/v1/roles` contract, and `If-Match`
-        (an `ETag` from `updated_at` plus an internal version; a stale value is 412 `PRECONDITION_FAILED`) is part of the
-        planned user/role edit contract, honoured only when its planned operation is implemented.
+        (an `ETag` from `updated_at` plus an internal version; a stale value is 412 `PRECONDITION_FAILED`) is honoured on
+        `PUT /api/v1/users/{id}` and part of the planned role-edit contract.
 
 
         This document carries no examples, so no real or personal data can leak through it.
@@ -1282,11 +1282,7 @@ paths:
                 an invalid unit set is 422 `SCOPE_INVALID`. Unknown role/permission ids are 404 `ROLE_NOT_FOUND` / `PERMISSION_NOT_FOUND`.
                 `If-Match` is honoured when sent. Requires BOTH write abilities (`users:write` AND `roles:write`) AND BOTH
                 fresh permissions (`manage_users` AND `manage_roles`, `x-required-permissions-mode: all`): assigning a role
-                or a direct permission is privilege assignment, not plain user editing. PLANNED (user/role management task
-                2 of 12): documented contract only, no handler yet; the route answers the identical 404 `RESOURCE_NOT_FOUND`
-                envelope until its implementation task lands."
-            x-planned: true
-            x-implementation-task: 6/12
+                or a direct permission is privilege assignment, not plain user editing."
             x-required-abilities:
                 - users:write
                 - roles:write
@@ -1386,10 +1382,7 @@ paths:
             description:
                 'The administrator sets a new password (minimum 8 characters, never returned, delivered out of band);
                 `must_change_password` becomes true and every API token of the user is revoked. Step-up: `current_password`
-                is required. PLANNED (user/role management task 2 of 12): documented contract only, no handler yet; the route
-                answers the identical 404 `RESOURCE_NOT_FOUND` envelope until its implementation task lands.'
-            x-planned: true
-            x-implementation-task: 6/12
+                is required.'
             x-required-abilities:
                 - users:write
             x-required-permissions:
@@ -1475,11 +1468,7 @@ paths:
             description:
                 'Soft-deletes the account: login is refused and every API token is revoked (a later restore does
                 not revive them). Step-up: `current_password` is required. Deactivating yourself or the last active admin
-                is refused with 403 `AUTH_FORBIDDEN`. PLANNED (user/role management task 2 of 12): documented contract only,
-                no handler yet; the route answers the identical 404 `RESOURCE_NOT_FOUND` envelope until its implementation
-                task lands.'
-            x-planned: true
-            x-implementation-task: 6/12
+                is refused with 403 `AUTH_FORBIDDEN`.'
             x-required-abilities:
                 - users:write
             x-required-permissions:
@@ -1564,10 +1553,7 @@ paths:
             summary: Restore a deactivated user account
             description:
                 'Clears the soft delete. Old tokens stay revoked; the user logs in again. Restoring an already active
-                user is a no-op success. PLANNED (user/role management task 2 of 12): documented contract only, no handler
-                yet; the route answers the identical 404 `RESOURCE_NOT_FOUND` envelope until its implementation task lands.'
-            x-planned: true
-            x-implementation-task: 6/12
+                user is a no-op success. No request body: an absent or empty body (or `{}`) only.'
             x-required-abilities:
                 - users:write
             x-required-permissions:
@@ -3386,8 +3372,9 @@ components:
             in: header
             required: false
             description:
-                'PLANNED with this operation: the `ETag` from the last read of this resource. When sent and stale,
-                the answer is 412 `PRECONDITION_FAILED`; when absent, the edit proceeds without the precondition.'
+                'The `ETag` from the last read of this resource. Honoured on `PUT /users/{id}`; PLANNED with the role
+                edits. When sent and stale, the answer is 412 `PRECONDITION_FAILED`; when absent, the edit proceeds
+                without the precondition.'
             schema:
                 type: string
     schemas:
@@ -4250,7 +4237,7 @@ components:
                 reason:
                     type: string
                     maxLength: 500
-                    description: Optional human reason, recorded in the audit trail.
+                    description: 'Optional human reason, accepted and validated but not persisted: the audit trail carries ids, names and booleans only, never free-text content.'
         ReplaceUserUnitsRequest:
             type: object
             additionalProperties: false

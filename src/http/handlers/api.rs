@@ -26,7 +26,12 @@
 //! gate (`users:write` + `manage_users` AND `roles:write` +
 //! `manage_roles`), with step-up and `Idempotency-Key`
 //! support, delegating the mutation itself to
-//! `support::user_role_management::create_user`.
+//! `support::user_role_management::create_user`. Task 6 of 12
+//! adds the full-sync edit and the account lifecycle
+//! (`PUT /users/{id}` behind the same dual gate;
+//! `POST /users/{id}/reset-password`, `.../deactivate` and
+//! `.../restore` behind `users:write` + `manage_users`),
+//! delegating to the same service layer.
 //!
 //! Every error here is raised as `ApiError` (or mapped by
 //! `support::api_error::respond`) so it renders the ADR-2
@@ -52,7 +57,7 @@ use crate::models::{IdempotencyKey, Person, Ticket, Unit, User};
 use crate::support::access;
 use crate::support::api_error::{ApiError, ApiErrorCode};
 use crate::support::user_role_management::{
-    self, AuditContext, CreateUser, GuardError, StepUpAction, UnitMembership, UnitMembershipRole,
+    self, AuditContext, CreateUser, GuardError, StepUpAction, UnitMembership, UnitMembershipRole, UserAccessSync,
 };
 use crate::support::{api_tokens, authorization, national_code, tickets};
 
@@ -1403,7 +1408,7 @@ pub async fn users_show(
         return Err(ApiError::not_found().into_error());
     };
 
-    let etag = format!("\"user-{}-{}\"", target.id, target.updated_at.as_second());
+    let etag = user_etag(&target);
     let mut data = api_users(vec![target]).await?;
     let data = data.pop().expect("one user in, one DTO out");
     Ok(Response::new(Json(json!({ "data": data }))).with_header("etag", etag))
@@ -1670,13 +1675,9 @@ pub async fn users_create(Authenticated(user): Authenticated<User>, request: Req
     // and silently ignore unknown fields, none of which this
     // contract allows (passwords are exact, unknown fields
     // are a 422, a missing step-up password is a 403).
-    let body: serde_json::Value = match request.content().and_then(|bytes| serde_json::from_slice(bytes).ok()) {
-        Some(body @ serde_json::Value::Object(_)) => body,
-        _ => {
-            return Err(
-                ApiError::validation(field_errors("body", "بدنه درخواست باید یک شیء JSON معتبر باشد.")).into_error(),
-            );
-        }
+    let body = match json_object_body(&request) {
+        Ok(body) => body,
+        Err(error) => return Err(error.into_error()),
     };
     let request_hash = hex::encode(Sha256::digest(
         serde_json::to_string(&canonical_json(&body))
@@ -1734,10 +1735,7 @@ pub async fn users_create(Authenticated(user): Authenticated<User>, request: Req
         }
     }
 
-    let context = AuditContext {
-        ip_address: Some(request.ip().to_string()),
-        user_agent: request.header("user-agent").map(str::to_string),
-    };
+    let context = audit_context(&request);
     match create_user_from_body(&user, &context, &body).await {
         Ok((response_body, etag)) => {
             if let Some(mut row) = reservation {
@@ -1949,26 +1947,9 @@ fn parse_create_user_body(body: &serde_json::Value) -> Result<CreateUserBody, Ap
         None => Vec::new(),
     };
 
-    let mut memberships = Vec::new();
-    if let Some(units) = object.get("units") {
-        match units.as_array() {
-            Some(items) => {
-                for item in items {
-                    match parse_unit_membership(item) {
-                        Some(membership) => memberships.push(membership),
-                        None => invalid(&mut errors, "units"),
-                    }
-                }
-            }
-            None => invalid(&mut errors, "units"),
-        }
-    }
+    let memberships = parse_unit_memberships(object.get("units"), false, &mut errors);
 
-    let current_password = object
-        .get("current_password")
-        .and_then(serde_json::Value::as_str)
-        .filter(|password| (1..=1024).contains(&password.chars().count()))
-        .map(str::to_string);
+    let current_password = step_up_password(object);
 
     if errors.is_empty() {
         Ok(CreateUserBody {
@@ -2071,11 +2052,7 @@ async fn create_user_from_body(
     // the caller's own password before any scope answer, so a
     // stolen token alone cannot probe persons or units.
     debug_assert!(user_role_management::requires_step_up(StepUpAction::CreateUser));
-    let step_up_ok = match &parsed.current_password {
-        Some(current_password) => hash::check(current_password, &user.password).await,
-        None => false,
-    };
-    if !step_up_ok {
+    if !step_up_ok(user, parsed.current_password.as_deref()).await {
         return Err(ApiError::step_up_required().into_error());
     }
 
@@ -2092,41 +2069,7 @@ async fn create_user_from_body(
         return Err(ApiError::not_found().into_error());
     }
 
-    // Unit-membership scope. A duplicate or more than one
-    // primary is invalid on its face; then unknown or
-    // inactive units (one identical 422, so an inactive
-    // out-of-authority unit is indistinguishable from a
-    // missing one), then existing active units beyond the
-    // caller's authority.
-    let mut seen_units = BTreeSet::new();
-    let duplicate_unit = parsed
-        .memberships
-        .iter()
-        .any(|membership| !seen_units.insert(membership.unit_id));
-    let primaries = parsed
-        .memberships
-        .iter()
-        .filter(|membership| membership.is_primary)
-        .count();
-    if duplicate_unit || primaries > 1 {
-        return Err(ApiError::scope_invalid(field_errors(
-            "units",
-            "هر واحد فقط یک بار می‌تواند باشد و فقط یک واحد اصلی مجاز است.",
-        ))
-        .into_error());
-    }
-    if !parsed.memberships.is_empty() {
-        let unit_ids: Vec<i64> = parsed.memberships.iter().map(|membership| membership.unit_id).collect();
-        let units = Unit::query().filter(Unit::id.is_in(unit_ids.clone())).get().await?;
-        if units.len() != unit_ids.len() || units.iter().any(|unit| !unit.is_active) {
-            return Err(
-                ApiError::scope_invalid(field_errors("units", "یکی از واحدهای انتخاب‌شده معتبر نیست.")).into_error(),
-            );
-        }
-        if unit_ids.iter().any(|unit_id| !accessible_ids.contains(unit_id)) {
-            return Err(ApiError::scope_out_of_authority().into_error());
-        }
-    }
+    validate_unit_memberships(&parsed.memberships, &accessible_ids).await?;
 
     let outcome = user_role_management::create_user(
         user,
@@ -2142,11 +2085,11 @@ async fn create_user_from_body(
     .await;
     let created = match outcome {
         Ok(outcome) => outcome.value,
-        Err(error) => return Err(map_create_user_error(error)),
+        Err(error) => return Err(map_user_management_error(error)),
     };
 
     let created = User::query().with(User::person).find_or_fail(created.id).await?;
-    let etag = format!("\"user-{}-{}\"", created.id, created.updated_at.as_second());
+    let etag = user_etag(&created);
     let mut data = api_users(vec![created]).await?;
     let data = data.pop().expect("one user in, one DTO out");
     Ok((json!({ "data": data }), etag))
@@ -2158,7 +2101,7 @@ async fn create_user_from_body(
 /// concurrent creations under different keys) is the same
 /// `409 CONFLICT` as the sequential already-has-an-account;
 /// anything else propagates as the framework error it is.
-fn map_create_user_error(error: laravel::Error) -> laravel::Error {
+fn map_user_management_error(error: laravel::Error) -> laravel::Error {
     if let Some(guard) = error.downcast_ref::<GuardError>() {
         let message = guard.to_string();
         return if guard.api_code() == ApiErrorCode::ValidationFailed {
@@ -2173,6 +2116,578 @@ fn map_create_user_error(error: laravel::Error) -> laravel::Error {
         return ApiError::conflict().into_error();
     }
     error
+}
+
+/// The audit metadata handlers hand the service: request IP
+/// and user-agent, never invented.
+fn audit_context(request: &Request) -> AuditContext {
+    AuditContext {
+        ip_address: Some(request.ip().to_string()),
+        user_agent: request.header("user-agent").map(str::to_string),
+    }
+}
+
+/// The raw request body as a JSON object, parsed by hand for
+/// the same reason as create (typed input would trim
+/// passwords, null empty strings and ignore unknown fields).
+/// Anything else — no body, invalid JSON, a non-object — is
+/// one 422 naming `body`.
+fn json_object_body(request: &Request) -> Result<serde_json::Value, ApiError> {
+    match request.content().and_then(|bytes| serde_json::from_slice(bytes).ok()) {
+        Some(body @ serde_json::Value::Object(_)) => Ok(body),
+        _ => Err(ApiError::validation(field_errors(
+            "body",
+            "بدنه درخواست باید یک شیء JSON معتبر باشد.",
+        ))),
+    }
+}
+
+/// The contract `ETag` of a user: opaque, from the id and
+/// `updated_at` (users have no internal version column, so
+/// `updated_at` is the validator). Show, create and every
+/// task-6 write answer this exact form, and `If-Match` on
+/// the edit compares against it.
+fn user_etag(user: &User) -> String {
+    format!("\"user-{}-{}\"", user.id, user.updated_at.as_second())
+}
+
+/// A path id as a positive user id; anything else (missing
+/// shape, non-numeric, zero, negative) is the identical 404,
+/// exactly like show.
+fn parse_user_id(raw: &str) -> Option<i64> {
+    raw.parse::<i64>().ok().filter(|id| *id > 0)
+}
+
+/// Resolve a target user inside the caller's scope —
+/// decision 4, fail-closed, no admin shortcut: the person's
+/// `u_id` OR one of the target's `user_units` memberships
+/// inside `accessible_unit_ids`. `include_deleted` is the
+/// restore read (the one operation that finds soft-deleted
+/// accounts); every other operation treats a soft-deleted
+/// target as missing. Out of scope, missing and (unless
+/// included) soft-deleted are indistinguishable here: the
+/// caller answers the identical 404 for all of them. The
+/// accessible set rides along for the unit-membership
+/// pre-validation of the edit.
+async fn scoped_user_target(
+    caller: &User,
+    id: i64,
+    include_deleted: bool,
+) -> laravel::Result<Option<(User, Vec<i64>)>> {
+    let accessible_ids = access::accessible_unit_ids(caller).await?;
+    let in_scope = || {
+        User::person.exists_where(Person::u_id.is_in(accessible_ids.clone()))
+            | User::units.exists_where(Unit::id.is_in(accessible_ids.clone()))
+    };
+    let target = User::query()
+        .with(User::person)
+        .filter(User::id.eq(id))
+        .filter(if include_deleted {
+            None
+        } else {
+            Some(User::deleted_at.is_null())
+        })
+        .filter(in_scope())
+        .first()
+        .await?;
+    Ok(target.map(|target| (target, accessible_ids)))
+}
+
+/// The `200 {data: {...}}` answer of the task-6 writes: the
+/// task-4 DTO reloaded after the mutation (soft-deleted
+/// included — deactivation answers the deactivated DTO, and
+/// the column-only soft delete never filters this read),
+/// with the show-form `ETag`.
+async fn user_dto_response(user_id: i64) -> laravel::Result<Response> {
+    let target = User::query().with(User::person).find_or_fail(user_id).await?;
+    let etag = user_etag(&target);
+    let mut data = api_users(vec![target]).await?;
+    let data = data.pop().expect("one user in, one DTO out");
+    Ok(Response::new(Json(json!({ "data": data }))).with_header("etag", etag))
+}
+
+/// Step-up verification: the caller's own current password,
+/// checked against the caller's hash. Missing, empty,
+/// over-long, non-string (all collapsed to `None` by
+/// [`step_up_password`]) and wrong are the same refusal.
+async fn step_up_ok(caller: &User, current_password: Option<&str>) -> bool {
+    match current_password {
+        Some(current_password) => hash::check(current_password, &caller.password).await,
+        None => false,
+    }
+}
+
+/// The step-up password out of a request object: `None` when
+/// absent, empty, over-long or not a string — all of those
+/// are the step-up refusal (`403 STEP_UP_REQUIRED`), never
+/// a 422, the decision create already recorded.
+fn step_up_password(object: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    object
+        .get("current_password")
+        .and_then(serde_json::Value::as_str)
+        .filter(|password| (1..=1024).contains(&password.chars().count()))
+        .map(str::to_string)
+}
+
+/// One invalid field in a validation error map, the shared
+/// Persian message of the strict body parsers.
+fn push_invalid(errors: &mut BTreeMap<String, Vec<String>>, field: &str) {
+    errors
+        .entry(field.to_string())
+        .or_default()
+        .push("مقدار این فیلد معتبر نیست.".to_string());
+}
+
+/// The `units` array of a write body, strictly: every item a
+/// [`parse_unit_membership`], a missing array an error only
+/// when the contract requires it (the edit), never a silent
+/// default.
+fn parse_unit_memberships(
+    value: Option<&serde_json::Value>,
+    required: bool,
+    errors: &mut BTreeMap<String, Vec<String>>,
+) -> Vec<UnitMembership> {
+    let mut memberships = Vec::new();
+    match value {
+        Some(units) => match units.as_array() {
+            Some(items) => {
+                for item in items {
+                    match parse_unit_membership(item) {
+                        Some(membership) => memberships.push(membership),
+                        None => push_invalid(errors, "units"),
+                    }
+                }
+            }
+            None => push_invalid(errors, "units"),
+        },
+        None if required => push_invalid(errors, "units"),
+        None => {}
+    }
+    memberships
+}
+
+/// Unit-membership scope, pre-validated by the handler
+/// before the service (its `UnitNotFound` would be the
+/// wrong code): a duplicate or more than one primary is
+/// invalid on its face; then unknown or inactive units (one
+/// identical 422 `SCOPE_INVALID`, so an inactive
+/// out-of-authority unit is indistinguishable from a
+/// missing one), then existing active units beyond the
+/// caller's authority (403 `SCOPE_OUT_OF_AUTHORITY`). Every
+/// desired membership must sit inside the caller's
+/// accessible set — including one the target already holds:
+/// keeping a membership that has fallen outside the
+/// caller's scope is refused the same way, so the edit
+/// never silently re-grants scope the caller no longer has
+/// (the task-6 decision; removing it, or a caller whose
+/// scope covers it, is the way through).
+async fn validate_unit_memberships(memberships: &[UnitMembership], accessible_ids: &[i64]) -> laravel::Result<()> {
+    let mut seen_units = BTreeSet::new();
+    let duplicate_unit = memberships
+        .iter()
+        .any(|membership| !seen_units.insert(membership.unit_id));
+    let primaries = memberships.iter().filter(|membership| membership.is_primary).count();
+    if duplicate_unit || primaries > 1 {
+        return Err(ApiError::scope_invalid(field_errors(
+            "units",
+            "هر واحد فقط یک بار می‌تواند باشد و فقط یک واحد اصلی مجاز است.",
+        ))
+        .into_error());
+    }
+    if !memberships.is_empty() {
+        let unit_ids: Vec<i64> = memberships.iter().map(|membership| membership.unit_id).collect();
+        let units = Unit::query().filter(Unit::id.is_in(unit_ids.clone())).get().await?;
+        if units.len() != unit_ids.len() || units.iter().any(|unit| !unit.is_active) {
+            return Err(
+                ApiError::scope_invalid(field_errors("units", "یکی از واحدهای انتخاب‌شده معتبر نیست.")).into_error(),
+            );
+        }
+        if unit_ids.iter().any(|unit_id| !accessible_ids.contains(unit_id)) {
+            return Err(ApiError::scope_out_of_authority().into_error());
+        }
+    }
+    Ok(())
+}
+
+/// The target's current role and direct-permission ids, for
+/// the edit's step-up diff (the service re-judges the same
+/// delta in its transaction; this read only decides whether
+/// step-up is demanded at all).
+async fn current_access_ids(user_id: i64) -> laravel::Result<(Vec<i64>, Vec<i64>)> {
+    let role_ids: Vec<i64> = db::table("model_has_roles")
+        .filter(col("model_type").eq(authorization::USER_MORPH) & col("model_id").eq(user_id))
+        .pluck("role_id")
+        .await?;
+    let permission_ids: Vec<i64> = db::table("model_has_permissions")
+        .filter(col("model_type").eq(authorization::USER_MORPH) & col("model_id").eq(user_id))
+        .pluck("permission_id")
+        .await?;
+    Ok((role_ids, permission_ids))
+}
+
+/// The structurally validated edit body. `current_password`
+/// is `None` when absent or unusable — that is only a
+/// refusal when the diff adds privilege.
+struct UpdateUserBody {
+    role_ids: Vec<i64>,
+    permission_ids: Vec<i64>,
+    memberships: Vec<UnitMembership>,
+    current_password: Option<String>,
+}
+
+/// Strict structural validation of the edit body against
+/// `UpdateUserRequest`: all three sets are required arrays
+/// (`role_ids` non-empty, ids unique and positive, unit
+/// items exact), unknown fields named in one 422.
+fn parse_update_user_body(body: &serde_json::Value) -> Result<UpdateUserBody, ApiError> {
+    let object = body.as_object().expect("caller checked the object shape");
+    let mut errors: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+    for field in object.keys() {
+        if !matches!(
+            field.as_str(),
+            "role_ids" | "direct_permission_ids" | "units" | "current_password"
+        ) {
+            push_invalid(&mut errors, field);
+        }
+    }
+
+    let role_ids = match object.get("role_ids") {
+        Some(value) => id_list(value, "role_ids", true, &mut errors),
+        None => {
+            push_invalid(&mut errors, "role_ids");
+            Vec::new()
+        }
+    };
+    let permission_ids = match object.get("direct_permission_ids") {
+        Some(value) => id_list(value, "direct_permission_ids", false, &mut errors),
+        None => {
+            push_invalid(&mut errors, "direct_permission_ids");
+            Vec::new()
+        }
+    };
+    let memberships = parse_unit_memberships(object.get("units"), true, &mut errors);
+    let current_password = step_up_password(object);
+
+    if errors.is_empty() {
+        Ok(UpdateUserBody {
+            role_ids,
+            permission_ids,
+            memberships,
+            current_password,
+        })
+    } else {
+        Err(ApiError::validation(errors))
+    }
+}
+
+/// `PUT /api/v1/users/{id}` — full-sync edit of a user's
+/// roles, direct permissions and unit memberships
+/// (user/role management task 6 of 12), behind the dual
+/// write gate like create (assigning privilege is not plain
+/// user editing). The three desired sets are complete; the
+/// mutation is the service's one-transaction
+/// `sync_user_access`, so a refusal on any aspect (ceiling
+/// delta, self-edit, admin target, last admin, unknown
+/// role/permission) leaves all three untouched, each
+/// changed aspect writes its own audit row, an effective
+/// change revokes the target's tokens once, and a neutral
+/// edit writes no audit row and revokes nothing.
+///
+/// The handler owns scope (fail-closed, no admin shortcut;
+/// out-of-scope, missing, soft-deleted and non-numeric are
+/// the identical 404), `If-Match` (honoured when sent: a
+/// stale ETag is 412 `PRECONDITION_FAILED` and nothing
+/// changes; absent, the edit proceeds), step-up (required
+/// exactly when the diff adds a role or a direct permission
+/// — an unknown id counts as added, so it is refused
+/// step-up first and `ROLE_NOT_FOUND` /
+/// `PERMISSION_NOT_FOUND` only after step-up passes;
+/// removals, neutral edits and unit-only changes need
+/// none) and unit-membership scope (see
+/// [`validate_unit_memberships`]). Success is
+/// `200 {data: {...}}` with the task-4 DTO and its ETag.
+pub async fn users_update(
+    Params(id): Params<String>,
+    Authenticated(user): Authenticated<User>,
+    request: Request,
+) -> laravel::Result<Response> {
+    let Some(id) = parse_user_id(&id) else {
+        return Err(ApiError::not_found().into_error());
+    };
+    let body = match json_object_body(&request) {
+        Ok(body) => body,
+        Err(error) => return Err(error.into_error()),
+    };
+    let parsed = match parse_update_user_body(&body) {
+        Ok(parsed) => parsed,
+        Err(error) => return Err(error.into_error()),
+    };
+
+    let Some((target, accessible_ids)) = scoped_user_target(&user, id, false).await? else {
+        return Err(ApiError::not_found().into_error());
+    };
+
+    if let Some(if_match) = request.header("if-match")
+        && if_match.trim() != user_etag(&target)
+    {
+        return Err(ApiError::precondition_failed().into_error());
+    }
+
+    let (current_role_ids, current_permission_ids) = current_access_ids(id).await?;
+    let added = parsed
+        .role_ids
+        .iter()
+        .any(|role_id| !current_role_ids.contains(role_id))
+        || parsed
+            .permission_ids
+            .iter()
+            .any(|permission_id| !current_permission_ids.contains(permission_id));
+    if user_role_management::requires_step_up(StepUpAction::PrivilegeChange { added })
+        && !step_up_ok(&user, parsed.current_password.as_deref()).await
+    {
+        return Err(ApiError::step_up_required().into_error());
+    }
+
+    validate_unit_memberships(&parsed.memberships, &accessible_ids).await?;
+
+    let context = audit_context(&request);
+    let outcome = user_role_management::sync_user_access(
+        &user,
+        &context,
+        id,
+        UserAccessSync {
+            role_ids: parsed.role_ids,
+            permission_ids: parsed.permission_ids,
+            unit_memberships: parsed.memberships,
+        },
+    )
+    .await;
+    if let Err(error) = outcome {
+        return Err(map_user_management_error(error));
+    }
+    user_dto_response(id).await
+}
+
+/// The structurally validated reset body.
+struct ResetPasswordBody {
+    password: String,
+    current_password: Option<String>,
+}
+
+/// Strict structural validation against
+/// `ResetPasswordRequest`: the new password 8–1024 chars,
+/// unknown fields named; `current_password` is step-up,
+/// not validation.
+fn parse_reset_password_body(body: &serde_json::Value) -> Result<ResetPasswordBody, ApiError> {
+    let object = body.as_object().expect("caller checked the object shape");
+    let mut errors: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+    for field in object.keys() {
+        if !matches!(field.as_str(), "password" | "current_password") {
+            push_invalid(&mut errors, field);
+        }
+    }
+    let password = match object.get("password").and_then(serde_json::Value::as_str) {
+        Some(password) if (8..=1024).contains(&password.chars().count()) => password.to_string(),
+        _ => {
+            push_invalid(&mut errors, "password");
+            String::new()
+        }
+    };
+    let current_password = step_up_password(object);
+
+    if errors.is_empty() {
+        Ok(ResetPasswordBody {
+            password,
+            current_password,
+        })
+    } else {
+        Err(ApiError::validation(errors))
+    }
+}
+
+/// `POST /api/v1/users/{id}/reset-password` — an
+/// administrator sets a new password (task 6 of 12), behind
+/// `users:write` + `manage_users`. Step-up is always
+/// required and verified before any scope answer, like
+/// create, so a stolen token cannot probe targets; then
+/// scope is fail-closed with the identical 404. The
+/// mutation is the service's `reset_user_password`
+/// (`must_change_password` set, bcrypt cost 12, tokens
+/// revoked, one `user.password_reset` audit row with no
+/// password material; an admin target only by an admin).
+/// Resetting one's own password is not access self-edit
+/// and the service allows it — the scope rule still
+/// applies, so the caller must be visible to themselves.
+/// Success is `200 {data: {...}}` with
+/// `must_change_password: true` and the ETag; neither
+/// password is ever returned or logged.
+pub async fn users_reset_password(
+    Params(id): Params<String>,
+    Authenticated(user): Authenticated<User>,
+    request: Request,
+) -> laravel::Result<Response> {
+    let Some(id) = parse_user_id(&id) else {
+        return Err(ApiError::not_found().into_error());
+    };
+    let body = match json_object_body(&request) {
+        Ok(body) => body,
+        Err(error) => return Err(error.into_error()),
+    };
+    let parsed = match parse_reset_password_body(&body) {
+        Ok(parsed) => parsed,
+        Err(error) => return Err(error.into_error()),
+    };
+
+    debug_assert!(user_role_management::requires_step_up(StepUpAction::ResetPassword));
+    if !step_up_ok(&user, parsed.current_password.as_deref()).await {
+        return Err(ApiError::step_up_required().into_error());
+    }
+    if scoped_user_target(&user, id, false).await?.is_none() {
+        return Err(ApiError::not_found().into_error());
+    }
+
+    let context = audit_context(&request);
+    let outcome = user_role_management::reset_user_password(&user, &context, id, &parsed.password).await;
+    if let Err(error) = outcome {
+        return Err(map_user_management_error(error));
+    }
+    user_dto_response(id).await
+}
+
+/// The structurally validated deactivate body. `reason` is
+/// accepted and validated but deliberately not persisted:
+/// the audit trail carries ids, names and booleans only
+/// (task 3), never free-text label content, so the
+/// contract's "recorded in the audit trail" is a recorded
+/// gap — the schema description now says so.
+struct DeactivateUserBody {
+    current_password: Option<String>,
+}
+
+/// Strict structural validation against
+/// `DeactivateUserRequest`: unknown fields named, `reason`
+/// a string of at most 500 chars when present;
+/// `current_password` is step-up, not validation.
+fn parse_deactivate_user_body(body: &serde_json::Value) -> Result<DeactivateUserBody, ApiError> {
+    let object = body.as_object().expect("caller checked the object shape");
+    let mut errors: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+    for field in object.keys() {
+        if !matches!(field.as_str(), "current_password" | "reason") {
+            push_invalid(&mut errors, field);
+        }
+    }
+    if let Some(reason) = object.get("reason")
+        && !matches!(reason.as_str(), Some(reason) if reason.chars().count() <= 500)
+    {
+        push_invalid(&mut errors, "reason");
+    }
+    let current_password = step_up_password(object);
+
+    if errors.is_empty() {
+        Ok(DeactivateUserBody { current_password })
+    } else {
+        Err(ApiError::validation(errors))
+    }
+}
+
+/// `POST /api/v1/users/{id}/deactivate` — soft-delete an
+/// account (task 6 of 12), behind `users:write` +
+/// `manage_users`. Step-up is always required and verified
+/// before any scope answer, like create; then scope is
+/// fail-closed with the identical 404 (an already
+/// deactivated target is that same 404, never a conflict
+/// that would leak its state). The mutation is the
+/// service's `deactivate_user`: login refused, every API
+/// token revoked in the same transaction, one
+/// `user.deactivated` audit row; self-deactivation, an
+/// admin target by a non-admin and the last active admin
+/// are refused 403 `AUTH_FORBIDDEN`. Success is
+/// `200 {data: {...}}` with `is_active: false` and the
+/// ETag.
+pub async fn users_deactivate(
+    Params(id): Params<String>,
+    Authenticated(user): Authenticated<User>,
+    request: Request,
+) -> laravel::Result<Response> {
+    let Some(id) = parse_user_id(&id) else {
+        return Err(ApiError::not_found().into_error());
+    };
+    let body = match json_object_body(&request) {
+        Ok(body) => body,
+        Err(error) => return Err(error.into_error()),
+    };
+    let parsed = match parse_deactivate_user_body(&body) {
+        Ok(parsed) => parsed,
+        Err(error) => return Err(error.into_error()),
+    };
+
+    debug_assert!(user_role_management::requires_step_up(StepUpAction::DeactivateUser));
+    if !step_up_ok(&user, parsed.current_password.as_deref()).await {
+        return Err(ApiError::step_up_required().into_error());
+    }
+    if scoped_user_target(&user, id, false).await?.is_none() {
+        return Err(ApiError::not_found().into_error());
+    }
+
+    let context = audit_context(&request);
+    let outcome = user_role_management::deactivate_user(&user, &context, id).await;
+    if let Err(error) = outcome {
+        return Err(map_user_management_error(error));
+    }
+    user_dto_response(id).await
+}
+
+/// `POST /api/v1/users/{id}/restore` — clear a soft delete
+/// (task 6 of 12), behind `users:write` + `manage_users`,
+/// no step-up. The contract declares no request body: an
+/// absent/empty body or `{}` is accepted, anything else is
+/// one 422 naming `body` (strict like every other write,
+/// never silently ignored). This is the one operation that
+/// finds soft-deleted accounts; out-of-scope, missing and
+/// non-numeric are still the identical 404. The mutation
+/// is the service's `restore_user`: old tokens stay
+/// revoked (stray rows are deleted, never revived), one
+/// `user.restored` audit row, an admin target only by an
+/// admin — and restoring an already active user is a no-op
+/// success with no audit row and no revocation. Success is
+/// `200 {data: {...}}` with `is_active: true` and the
+/// ETag.
+pub async fn users_restore(
+    Params(id): Params<String>,
+    Authenticated(user): Authenticated<User>,
+    request: Request,
+) -> laravel::Result<Response> {
+    let Some(id) = parse_user_id(&id) else {
+        return Err(ApiError::not_found().into_error());
+    };
+    let body_ok = match request.content() {
+        None => true,
+        Some(bytes) if bytes.iter().all(|byte| byte.is_ascii_whitespace()) => true,
+        Some(bytes) => matches!(
+            serde_json::from_slice::<serde_json::Value>(bytes),
+            Ok(serde_json::Value::Object(object)) if object.is_empty()
+        ),
+    };
+    if !body_ok {
+        return Err(
+            ApiError::validation(field_errors("body", "بدنه درخواست باید یک شیء JSON معتبر باشد.")).into_error(),
+        );
+    }
+
+    debug_assert!(!user_role_management::requires_step_up(StepUpAction::RestoreUser));
+    if scoped_user_target(&user, id, true).await?.is_none() {
+        return Err(ApiError::not_found().into_error());
+    }
+
+    let context = audit_context(&request);
+    let outcome = user_role_management::restore_user(&user, &context, id).await;
+    if let Err(error) = outcome {
+        return Err(map_user_management_error(error));
+    }
+    user_dto_response(id).await
 }
 
 /// `GET /api/v1/tickets/meta` — the ticket vocabulary a create

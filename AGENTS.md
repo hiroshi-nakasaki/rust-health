@@ -724,7 +724,7 @@ holders fail that gate). The Dart smoke constructs `TicketsApi`.
 No ticket read/create endpoint yet (tasks 3 and 4). Tests in
 `tests/api_tickets.rs`; 256 tests green.
 
-## User/role management section (tasks 1–5 of 12 done; tickets paused)
+## User/role management section (tasks 1–6 of 12 done; tickets paused)
 
 Hiroshi redirected on 2026-12-15: tickets pause after task 2 of
 14 and user/role management (backlog section 8) is the current
@@ -1007,3 +1007,113 @@ person scope/conflicts incl. soft-deleted, ceiling incl.
 admin role, step-up + validation, unknown role/permission
 rollback, unit scope, idempotency replay/conflict/expiry;
 287 total), clippy and fmt clean.
+
+Task 6 added the full-sync edit and the account lifecycle
+(`users_update` / `users_reset_password` /
+`users_deactivate` / `users_restore` in
+`src/http/handlers/api.rs`, routes in `src/routes/api.rs`):
+`PUT /api/v1/users/{id}` behind BOTH write gates stacked
+like create, and `POST /users/{id}/reset-password`,
+`.../deactivate`, `.../restore` behind `USERS_WRITE` +
+`["manage_users"]` alone (auth -> rate limit -> gates
+unchanged; ability-only, permission-only and `acting_as`
+all fail closed 403, no token 401). Scope is decision 4
+fail-closed with no admin shortcut on every operation:
+the target is visible only when `persons.u_id` OR a
+`user_units` membership is inside `accessible_unit_ids`,
+and out-of-scope, missing, non-numeric and soft-deleted
+targets are the identical 404 `RESOURCE_NOT_FOUND` —
+restore alone reads soft-deleted accounts (its
+out-of-scope/missing/non-numeric are still that 404, and
+deactivating or resetting an already deactivated account
+is the same 404, never a state-leaking conflict). Bodies
+are parsed by hand, strict like create
+(`additionalProperties: false`, unique positive ids,
+`role_ids` at least one, all three sets required on the
+edit, password 8–1024, `reason` at most 500 chars,
+unknown fields named in one 422); `current_password` is
+step-up, never validation. The edit is NOT three
+sequential syncs: the service gained `sync_user_access`
+(one transaction, dual gate, every guard of the three
+single-aspect syncs judged before any write, so a
+refusal on any aspect leaves all three untouched; each
+changed aspect writes its own `user.roles_changed` /
+`user.permissions_changed` / `user.units_changed` row
+with the single-aspect payloads, an unchanged aspect
+none; any effective change revokes the target's tokens
+once and bumps `users.updated_at` so the ETag validator
+moves, a fully neutral edit writes no audit, revokes
+nothing and keeps the ETag; the judged plan is boxed
+across the two transaction phases like the other
+mutations). Self-edit, admin target only by an admin,
+ceiling delta (addition above the ceiling refused,
+neutral/removing edits above it allowed) and last-admin
+survival are the service guards (a sequential last-admin
+refusal stays unreachable by design; self-deactivate and
+admin-target-by-non-admin are the tested refusals).
+Step-up on the edit is required exactly when the diff
+adds a role or a direct permission (an unknown id counts
+as added, so missing step-up answers 403
+`STEP_UP_REQUIRED` before `ROLE_NOT_FOUND` /
+`PERMISSION_NOT_FOUND` 404; removals, neutral edits and
+unit-only changes need none — unit addition is scope,
+not privilege). Unit memberships are pre-validated like
+create (duplicate/>1 primary/unknown/inactive 422
+`SCOPE_INVALID`, active outside the accessible set 403
+`SCOPE_OUT_OF_AUTHORITY`) and the recorded decision is
+strict: keeping an existing membership that has fallen
+outside the caller's scope is refused the same 403 —
+the edit never re-grants scope the caller no longer
+has; removing it, or a caller whose scope covers it, is
+the way through. `If-Match` is honoured when sent
+(exact compare against the show-form ETag from id +
+`updated_at`; stale is 412 `PRECONDITION_FAILED` with no
+change, absent proceeds; checked after scope, before
+step-up). Reset always needs step-up, verified before
+any scope answer like create (a stolen token cannot
+probe targets; the edit checks scope first because its
+step-up decision needs the diff): the service sets
+`must_change_password`, bcrypt cost 12, revokes tokens,
+one `user.password_reset` row; self-reset is allowed by
+the service (not access self-edit) but the scope rule
+still applies, so the caller must be visible to
+themselves. Deactivate likewise step-up-first, then
+scope; the service soft-deletes, revokes and audits
+`user.deactivated`, and the response is the reloaded DTO
+with `is_active: false` (column-only soft delete never
+filters the reload). Its `reason` is accepted and
+validated but deliberately NOT persisted — the audit
+trail carries ids/names/booleans only (task 3), never
+free-text content; that is a recorded gap against the
+contract's original "recorded in the audit trail"
+wording, and the `DeactivateUserRequest.reason`
+description now says so (the planned assignment/grant
+`reason` fields keep the original wording until their
+task decides). Restore needs no step-up and declares no
+request body: absent/empty/`{}` only, anything else one
+422 naming `body`; the service's `restore_user` now
+returns a no-op success for an already active account
+(contract; `changed: false`, no audit, no revocation,
+admin reservation still judged first) instead of the
+task-3 conflict, clears the soft delete otherwise, and
+deletes stray token rows instead of reviving any. All
+four answer `200 {data}` with the task-4 DTO and the
+show-form ETag; passwords never appear in a response,
+audit row or log. The four operations left
+`x-planned`/`x-implementation-task` and `PLANNED` (22 to
+18); the spec intro and the shared `IfMatch` parameter
+now say `If-Match` is honoured on `PUT /users/{id}` and
+planned with the role edits, and the contract test's
+412 rule now allows the one implemented 412 (the user
+edit) beside the one implemented 409 (create). Tests in
+`tests/api_users.rs` (8 new, real `.token(...)`
+requests: full-sync audit-per-aspect + revoke + neutral
+no-op, dual/single gates incl. acting_as, scope +
+identical 404s incl. non-numeric/soft-deleted/admin
+no-shortcut, self-edit/ceiling-delta/admin reservation/
+self-deactivate/self-reset, If-Match stale/fresh/absent
++ step-up diff, reset step-up/revoke/login, deactivate/
+restore incl. reason-not-persisted and already-active
+no-op, validation/unknown-id atomicity/unit scope incl.
+keeping an out-of-scope membership; 295 total),
+clippy and fmt clean.

@@ -41,7 +41,11 @@ pub fn routes(route: &mut Router) {
     // (`USERS_WRITE` + `manage_users` and `ROLES_WRITE` +
     // `manage_roles`): creating an account assigns roles and
     // direct permissions, which is privilege assignment, so
-    // either gate alone refusing is a 403.
+    // either gate alone refusing is a 403. Task 6 of 12
+    // adds the full-sync edit `PUT /users/{id}` behind the
+    // same dual gate, and the lifecycle trio
+    // (`reset-password` / `deactivate` / `restore`) behind
+    // `USERS_WRITE` + `manage_users` alone.
     // Errors under
     // `/api/v1` render the ADR-2 envelope via
     // `support::api_error::respond` (registered in `src/app.rs`),
@@ -82,6 +86,19 @@ pub fn routes(route: &mut Router) {
                 route
                     .get("/users/{id}", api::users_show)
                     .middleware(require_api_access(USERS_READ, &["manage_users"]));
+                route
+                    .put("/users/{id}", api::users_update)
+                    .middleware(require_api_access(USERS_WRITE, &["manage_users"]))
+                    .middleware(require_api_access(ROLES_WRITE, &["manage_roles"]));
+                route
+                    .post("/users/{id}/reset-password", api::users_reset_password)
+                    .middleware(require_api_access(USERS_WRITE, &["manage_users"]));
+                route
+                    .post("/users/{id}/deactivate", api::users_deactivate)
+                    .middleware(require_api_access(USERS_WRITE, &["manage_users"]));
+                route
+                    .post("/users/{id}/restore", api::users_restore)
+                    .middleware(require_api_access(USERS_WRITE, &["manage_users"]));
                 route
                     .get("/tickets/meta", api::tickets_meta)
                     .middleware(require_api_access(TICKETS_WRITE, &["create_ticket"]));
