@@ -10,13 +10,21 @@ use std::collections::BTreeSet;
 
 use app::models::{ActivityLog, ApiToken, Person, Unit, User};
 use app::support::user_role_management::{
-    self as service, ActorAccess, AuditContext, AuditEvent, CreateUser, GuardError, PermissionInput, RoleInput,
-    StepUpAction, UnitMembership, UnitMembershipRole,
+    self as service, ActorAccess, AuditContext, AuditEvent, BoxFuture, CreateUser, GuardError, PermissionInput,
+    RoleInput, StepUpAction, UnitMembership, UnitMembershipRole,
 };
 use laravel::db::{self, col};
 use laravel::model::create;
 use laravel::testing::prelude::*;
 use spatie_permission::PermissionRegistrar;
+
+/// Box a leaf future before awaiting it, and return boxed
+/// futures from the helpers below, for the same reason the
+/// service does (see its module docs): unboxed, these futures
+/// overflowed the CI test thread's stack in debug builds.
+fn boxed<F: IntoFuture>(future: F) -> std::pin::Pin<Box<F::IntoFuture>> {
+    Box::pin(future.into_future())
+}
 
 fn context() -> AuditContext {
     AuditContext {
@@ -25,63 +33,101 @@ fn context() -> AuditContext {
     }
 }
 
-async fn make_user() -> laravel::Result<User> {
-    let person = Person::factory().create().await?;
-    create!(User::factory() {
-        n_code: person.n_code,
-        password: "password",
+fn make_user() -> BoxFuture<'static, laravel::Result<User>> {
+    Box::pin(make_user_inner())
+}
+
+async fn make_user_inner() -> laravel::Result<User> {
+    // Two boxed phases, like the service mutations.
+    let person = Box::pin(async move { boxed(Person::factory().create()).await }).await?;
+    Box::pin(async move {
+        boxed(create!(User::factory() {
+            n_code: person.n_code,
+            password: "password",
+        }))
+        .await
     })
     .await
 }
 
-async fn registrar() -> laravel::Result<laravel::container::Inject<PermissionRegistrar>> {
-    laravel::resolve::<PermissionRegistrar>().await
+fn registrar() -> BoxFuture<'static, laravel::Result<laravel::container::Inject<PermissionRegistrar>>> {
+    Box::pin(registrar_inner())
 }
 
-async fn grant_role(user: &User, role_name: &str) -> laravel::Result<()> {
+async fn registrar_inner() -> laravel::Result<laravel::container::Inject<PermissionRegistrar>> {
+    boxed(laravel::resolve::<PermissionRegistrar>()).await
+}
+
+fn grant_role<'a>(user: &'a User, role_name: &'a str) -> BoxFuture<'a, laravel::Result<()>> {
+    Box::pin(grant_role_inner(user, role_name))
+}
+
+async fn grant_role_inner(user: &User, role_name: &str) -> laravel::Result<()> {
     let registrar = registrar().await?;
-    let role = registrar.find_role(role_name, "web", None).await?;
-    registrar.for_model(user)?.assign_role(&role).await
+    let role = boxed(registrar.find_role(role_name, "web", None)).await?;
+    boxed(registrar.for_model(user)?.assign_role(&role)).await
 }
 
-async fn grant_permissions(user: &User, names: &[&str]) -> laravel::Result<()> {
+fn grant_permissions<'a>(user: &'a User, names: &'a [&'a str]) -> BoxFuture<'a, laravel::Result<()>> {
+    Box::pin(grant_permissions_inner(user, names))
+}
+
+async fn grant_permissions_inner(user: &User, names: &[&str]) -> laravel::Result<()> {
     let registrar = registrar().await?;
     let subject = registrar.for_model(user)?;
     for name in names {
-        subject.give_permission_to(*name).await?;
+        boxed(subject.give_permission_to(*name)).await?;
     }
     Ok(())
 }
 
 /// A non-admin manager: both panel permissions plus
 /// `create_ticket`, all direct — the ceiling test actor.
-async fn make_manager() -> laravel::Result<User> {
+fn make_manager() -> BoxFuture<'static, laravel::Result<User>> {
+    Box::pin(make_manager_inner())
+}
+
+async fn make_manager_inner() -> laravel::Result<User> {
     let manager = make_user().await?;
     grant_permissions(&manager, &["manage_users", "manage_roles", "create_ticket"]).await?;
     Ok(manager)
 }
 
-async fn make_admin() -> laravel::Result<User> {
+fn make_admin() -> BoxFuture<'static, laravel::Result<User>> {
+    Box::pin(make_admin_inner())
+}
+
+async fn make_admin_inner() -> laravel::Result<User> {
     let admin = make_user().await?;
     grant_role(&admin, "admin").await?;
     Ok(admin)
 }
 
-async fn role_id(name: &str) -> laravel::Result<i64> {
-    Ok(registrar().await?.find_role(name, "web", None).await?.id)
+fn role_id<'a>(name: &'a str) -> BoxFuture<'a, laravel::Result<i64>> {
+    Box::pin(role_id_inner(name))
 }
 
-async fn permission_id(name: &str) -> laravel::Result<i64> {
-    Ok(registrar().await?.find_permission(name, "web").await?.id)
+async fn role_id_inner(name: &str) -> laravel::Result<i64> {
+    Ok(boxed(registrar().await?.find_role(name, "web", None)).await?.id)
 }
 
-async fn role_permission_ids(role_name: &str) -> laravel::Result<Vec<i64>> {
-    let role = registrar().await?.find_role(role_name, "web", None).await?;
-    let mut ids: Vec<i64> = registrar()
-        .await?
-        .role(&role)
-        .await?
-        .permissions()
+fn permission_id<'a>(name: &'a str) -> BoxFuture<'a, laravel::Result<i64>> {
+    Box::pin(permission_id_inner(name))
+}
+
+async fn permission_id_inner(name: &str) -> laravel::Result<i64> {
+    Ok(boxed(registrar().await?.find_permission(name, "web")).await?.id)
+}
+
+fn role_permission_ids<'a>(role_name: &'a str) -> BoxFuture<'a, laravel::Result<Vec<i64>>> {
+    Box::pin(role_permission_ids_inner(role_name))
+}
+
+async fn role_permission_ids_inner(role_name: &str) -> laravel::Result<Vec<i64>> {
+    let role = boxed(registrar().await?.find_role(role_name, "web", None)).await?;
+    let registrar = registrar().await?;
+    let subject = boxed(registrar.role(&role)).await?;
+    let mut ids: Vec<i64> = boxed(subject.permissions())
         .await?
         .into_iter()
         .map(|permission| permission.id)
@@ -90,24 +136,39 @@ async fn role_permission_ids(role_name: &str) -> laravel::Result<Vec<i64>> {
     Ok(ids)
 }
 
-async fn user_role_names(user: &User) -> laravel::Result<Vec<String>> {
-    let mut names = registrar().await?.for_model(user)?.get_role_names().await?;
+fn user_role_names<'a>(user: &'a User) -> BoxFuture<'a, laravel::Result<Vec<String>>> {
+    Box::pin(user_role_names_inner(user))
+}
+
+async fn user_role_names_inner(user: &User) -> laravel::Result<Vec<String>> {
+    let mut names = boxed(registrar().await?.for_model(user)?.get_role_names()).await?;
     names.sort();
     Ok(names)
 }
 
-async fn make_token(user: &User) -> laravel::Result<()> {
-    ApiToken::factory().for_(ApiToken::user, user).create().await?;
+fn make_token<'a>(user: &'a User) -> BoxFuture<'a, laravel::Result<()>> {
+    Box::pin(make_token_inner(user))
+}
+
+async fn make_token_inner(user: &User) -> laravel::Result<()> {
+    boxed(ApiToken::factory().for_(ApiToken::user, user).create()).await?;
     Ok(())
 }
 
-async fn token_count(user_id: i64) -> laravel::Result<u64> {
-    ApiToken::query().filter(ApiToken::user_id.eq(user_id)).count().await
+fn token_count(user_id: i64) -> BoxFuture<'static, laravel::Result<u64>> {
+    Box::pin(token_count_inner(user_id))
 }
 
-async fn audit_rows(event: AuditEvent) -> laravel::Result<Vec<ActivityLog>> {
-    Ok(ActivityLog::query()
-        .get()
+async fn token_count_inner(user_id: i64) -> laravel::Result<u64> {
+    boxed(ApiToken::query().filter(ApiToken::user_id.eq(user_id)).count()).await
+}
+
+fn audit_rows(event: AuditEvent) -> BoxFuture<'static, laravel::Result<Vec<ActivityLog>>> {
+    Box::pin(audit_rows_inner(event))
+}
+
+async fn audit_rows_inner(event: AuditEvent) -> laravel::Result<Vec<ActivityLog>> {
+    Ok(boxed(ActivityLog::query().get())
         .await?
         .into_iter()
         .filter(|row| row.activity_type == event.as_str())
@@ -198,8 +259,8 @@ async fn must_change_password_defaults_false_and_create_user_sets_it(_app: Appli
     let admin = make_admin().await?;
     assert!(!admin.must_change_password);
 
-    let person = Person::factory().create().await?;
-    let unit = Unit::factory().create().await?;
+    let person = boxed(Person::factory().create()).await?;
+    let unit = boxed(Unit::factory().create()).await?;
     let outcome = service::create_user(
         &admin,
         &context(),
@@ -221,7 +282,7 @@ async fn must_change_password_defaults_false_and_create_user_sets_it(_app: Appli
     assert!(outcome.changed);
     assert!(created.must_change_password);
     assert_eq!(user_role_names(&created).await?, ["expert"]);
-    assert_eq!(created.primary_unit().await?.map(|u| u.id), Some(unit.id));
+    assert_eq!(boxed(created.primary_unit()).await?.map(|u| u.id), Some(unit.id));
 
     // Exactly one audit row, with ids and names only: no
     // password, no national code anywhere in it.
@@ -254,92 +315,120 @@ async fn must_change_password_defaults_false_and_create_user_sets_it(_app: Appli
     Ok(())
 }
 
+// The long tests below are split into boxed phase helpers:
+// one test-body future/frame for the whole scenario
+// overflowed the CI test thread's stack in debug builds.
+
+fn ceiling_role_sync_phase<'a>(manager: &'a User, target: &'a User) -> BoxFuture<'a, laravel::Result<()>> {
+    Box::pin(async move {
+        // Neutral delta on a higher user: syncing the current set
+        // is a no-op, not a ceiling refusal, and writes no audit.
+        let outcome =
+            service::sync_user_roles(manager, &context(), target.id, vec![role_id("unit_manager").await?]).await?;
+        assert!(!outcome.changed);
+        assert_eq!(audit_rows(AuditEvent::UserRolesChanged).await?.len(), 0);
+
+        // Removing the higher role (and adding only a role whose
+        // permissions the manager holds) is allowed.
+        let outcome = service::sync_user_roles(manager, &context(), target.id, vec![role_id("user").await?]).await?;
+        assert!(outcome.changed);
+        assert_eq!(user_role_names(target).await?, ["user"]);
+
+        // Adding `expert` reaches `view_assigned_tickets`, which
+        // the manager does not hold: refused, nothing changes.
+        let refused = service::sync_user_roles(
+            manager,
+            &context(),
+            target.id,
+            vec![role_id("user").await?, role_id("expert").await?],
+        )
+        .await;
+        assert!(matches!(guard_error(refused), GuardError::CeilingExceeded { .. }));
+        assert_eq!(user_role_names(target).await?, ["user"]);
+
+        Ok(())
+    })
+}
+
+fn ceiling_direct_permissions_phase<'a>(manager: &'a User, target: &'a User) -> BoxFuture<'a, laravel::Result<()>> {
+    Box::pin(async move {
+        // Direct permissions: held addition passes, above-ceiling
+        // addition is refused.
+        service::sync_user_permissions(
+            manager,
+            &context(),
+            target.id,
+            vec![permission_id("create_ticket").await?],
+        )
+        .await?;
+        let refused = service::sync_user_permissions(
+            manager,
+            &context(),
+            target.id,
+            vec![
+                permission_id("create_ticket").await?,
+                permission_id("manage_personnel").await?,
+            ],
+        )
+        .await;
+        assert!(matches!(guard_error(refused), GuardError::CeilingExceeded { .. }));
+
+        Ok(())
+    })
+}
+
+fn ceiling_role_permissions_phase<'a>(manager: &'a User) -> BoxFuture<'a, laravel::Result<()>> {
+    Box::pin(async move {
+        // Permissions inside a role: adding above the ceiling is
+        // refused; removing from a higher role is allowed.
+        let expert_permissions = role_permission_ids("expert").await?;
+        let mut with_above = expert_permissions.clone();
+        with_above.push(permission_id("manage_personnel").await?);
+        let refused = service::update_role(
+            manager,
+            &context(),
+            role_id("expert").await?,
+            RoleInput {
+                name: "expert".to_string(),
+                label: Some("کارشناس واحد".to_string()),
+                permission_ids: with_above,
+            },
+        )
+        .await;
+        assert!(matches!(guard_error(refused), GuardError::CeilingExceeded { .. }));
+        let reduced = vec![permission_id("create_ticket").await?];
+        let outcome = service::update_role(
+            manager,
+            &context(),
+            role_id("expert").await?,
+            RoleInput {
+                name: "expert".to_string(),
+                label: Some("کارشناس واحد".to_string()),
+                permission_ids: reduced,
+            },
+        )
+        .await?;
+        assert!(outcome.changed);
+        assert_eq!(
+            role_permission_ids("expert").await?,
+            vec![permission_id("create_ticket").await?]
+        );
+
+        Ok(())
+    })
+}
+
 #[laravel::test]
 async fn ceiling_delta_rejects_additions_above_and_allows_removing(_app: Application) -> laravel::Result<()> {
     let manager = make_manager().await?;
     let target = make_user().await?;
     grant_role(&target, "unit_manager").await?;
 
-    // Neutral delta on a higher user: syncing the current set
-    // is a no-op, not a ceiling refusal, and writes no audit.
-    let outcome =
-        service::sync_user_roles(&manager, &context(), target.id, vec![role_id("unit_manager").await?]).await?;
-    assert!(!outcome.changed);
-    assert_eq!(audit_rows(AuditEvent::UserRolesChanged).await?.len(), 0);
+    ceiling_role_sync_phase(&manager, &target).await?;
 
-    // Removing the higher role (and adding only a role whose
-    // permissions the manager holds) is allowed.
-    let outcome = service::sync_user_roles(&manager, &context(), target.id, vec![role_id("user").await?]).await?;
-    assert!(outcome.changed);
-    assert_eq!(user_role_names(&target).await?, ["user"]);
+    ceiling_direct_permissions_phase(&manager, &target).await?;
 
-    // Adding `expert` reaches `view_assigned_tickets`, which
-    // the manager does not hold: refused, nothing changes.
-    let refused = service::sync_user_roles(
-        &manager,
-        &context(),
-        target.id,
-        vec![role_id("user").await?, role_id("expert").await?],
-    )
-    .await;
-    assert!(matches!(guard_error(refused), GuardError::CeilingExceeded { .. }));
-    assert_eq!(user_role_names(&target).await?, ["user"]);
-
-    // Direct permissions: held addition passes, above-ceiling
-    // addition is refused.
-    service::sync_user_permissions(
-        &manager,
-        &context(),
-        target.id,
-        vec![permission_id("create_ticket").await?],
-    )
-    .await?;
-    let refused = service::sync_user_permissions(
-        &manager,
-        &context(),
-        target.id,
-        vec![
-            permission_id("create_ticket").await?,
-            permission_id("manage_personnel").await?,
-        ],
-    )
-    .await;
-    assert!(matches!(guard_error(refused), GuardError::CeilingExceeded { .. }));
-
-    // Permissions inside a role: adding above the ceiling is
-    // refused; removing from a higher role is allowed.
-    let expert_permissions = role_permission_ids("expert").await?;
-    let mut with_above = expert_permissions.clone();
-    with_above.push(permission_id("manage_personnel").await?);
-    let refused = service::update_role(
-        &manager,
-        &context(),
-        role_id("expert").await?,
-        RoleInput {
-            name: "expert".to_string(),
-            label: Some("کارشناس واحد".to_string()),
-            permission_ids: with_above,
-        },
-    )
-    .await;
-    assert!(matches!(guard_error(refused), GuardError::CeilingExceeded { .. }));
-    let reduced = vec![permission_id("create_ticket").await?];
-    let outcome = service::update_role(
-        &manager,
-        &context(),
-        role_id("expert").await?,
-        RoleInput {
-            name: "expert".to_string(),
-            label: Some("کارشناس واحد".to_string()),
-            permission_ids: reduced,
-        },
-    )
-    .await?;
-    assert!(outcome.changed);
-    assert_eq!(
-        role_permission_ids("expert").await?,
-        vec![permission_id("create_ticket").await?]
-    );
+    ceiling_role_permissions_phase(&manager).await?;
 
     Ok(())
 }
@@ -545,7 +634,7 @@ async fn permission_crud_is_admin_only_except_label_edits(_app: Application) -> 
 async fn self_edit_of_own_access_is_refused_even_for_admin(_app: Application) -> laravel::Result<()> {
     let admin = make_admin().await?;
     let _other_admin = make_admin().await?;
-    let unit = Unit::factory().create().await?;
+    let unit = boxed(Unit::factory().create()).await?;
 
     let refused = service::sync_user_roles(
         &admin,
@@ -613,14 +702,96 @@ async fn concurrent_deactivation_leaves_one_active_admin(_app: Application) -> l
     assert_eq!(wins, 1);
     assert_eq!(refusals, 1);
 
-    let active_admins: Vec<i64> = db::table("users")
-        .filter(col("id").is_in([first.id, second.id]) & col("deleted_at").is_null())
-        .pluck("id")
-        .await?;
+    let active_admins: Vec<i64> = boxed(
+        db::table("users")
+            .filter(col("id").is_in([first.id, second.id]) & col("deleted_at").is_null())
+            .pluck("id"),
+    )
+    .await?;
     assert_eq!(active_admins.len(), 1);
     assert_eq!(audit_rows(AuditEvent::UserDeactivated).await?.len(), 1);
 
     Ok(())
+}
+
+fn neutral_edits_phase<'a>(
+    admin: &'a User,
+    target: &'a User,
+    expert: i64,
+    expert_permissions: &'a [i64],
+) -> BoxFuture<'a, laravel::Result<()>> {
+    Box::pin(async move {
+        // Neutral: role label edit and non-reserved role rename.
+        let outcome = service::update_role(
+            admin,
+            &context(),
+            expert,
+            RoleInput {
+                name: "expert".to_string(),
+                label: Some("کارشناس".to_string()),
+                permission_ids: expert_permissions.to_vec(),
+            },
+        )
+        .await?;
+        assert_eq!(outcome.tokens_revoked, 0);
+        let outcome = service::update_role(
+            admin,
+            &context(),
+            expert,
+            RoleInput {
+                name: "unit_expert".to_string(),
+                label: Some("کارشناس".to_string()),
+                permission_ids: expert_permissions.to_vec(),
+            },
+        )
+        .await?;
+        assert_eq!(outcome.tokens_revoked, 0);
+        assert_eq!(token_count(target.id).await?, 1);
+
+        Ok(())
+    })
+}
+
+fn effective_edits_phase<'a>(
+    admin: &'a User,
+    target: &'a User,
+    expert: i64,
+    expert_permissions: &'a [i64],
+) -> BoxFuture<'a, laravel::Result<()>> {
+    Box::pin(async move {
+        // Effective: changing the held role's permissions revokes
+        // every holder.
+        let mut widened = expert_permissions.to_vec();
+        widened.push(permission_id("calendar").await?);
+        let outcome = service::update_role(
+            admin,
+            &context(),
+            expert,
+            RoleInput {
+                name: "unit_expert".to_string(),
+                label: Some("کارشناس".to_string()),
+                permission_ids: widened,
+            },
+        )
+        .await?;
+        assert_eq!(outcome.tokens_revoked, 1);
+        assert_eq!(token_count(target.id).await?, 0);
+
+        // Effective: the user's own role sync.
+        make_token(target).await?;
+        let outcome = service::sync_user_roles(admin, &context(), target.id, vec![role_id("user").await?]).await?;
+        assert_eq!(outcome.tokens_revoked, 1);
+        assert_eq!(token_count(target.id).await?, 0);
+
+        // Effective: deleting a held role.
+        make_token(target).await?;
+        let outcome = service::delete_role(admin, &context(), role_id("user").await?).await?;
+        assert_eq!(outcome.tokens_revoked, 1);
+        assert_eq!(token_count(target.id).await?, 0);
+        assert_eq!(audit_rows(AuditEvent::RoleDeleted).await?.len(), 1);
+
+        Ok(())
+    })
 }
 
 #[laravel::test]
@@ -630,65 +801,12 @@ async fn effective_changes_revoke_tokens_and_neutral_edits_do_not(_app: Applicat
     grant_role(&target, "expert").await?;
     make_token(&target).await?;
 
-    // Neutral: role label edit and non-reserved role rename.
     let expert = role_id("expert").await?;
     let expert_permissions = role_permission_ids("expert").await?;
-    let outcome = service::update_role(
-        &admin,
-        &context(),
-        expert,
-        RoleInput {
-            name: "expert".to_string(),
-            label: Some("کارشناس".to_string()),
-            permission_ids: expert_permissions.clone(),
-        },
-    )
-    .await?;
-    assert_eq!(outcome.tokens_revoked, 0);
-    let outcome = service::update_role(
-        &admin,
-        &context(),
-        expert,
-        RoleInput {
-            name: "unit_expert".to_string(),
-            label: Some("کارشناس".to_string()),
-            permission_ids: expert_permissions.clone(),
-        },
-    )
-    .await?;
-    assert_eq!(outcome.tokens_revoked, 0);
-    assert_eq!(token_count(target.id).await?, 1);
 
-    // Effective: changing the held role's permissions revokes
-    // every holder.
-    let mut widened = expert_permissions.clone();
-    widened.push(permission_id("calendar").await?);
-    let outcome = service::update_role(
-        &admin,
-        &context(),
-        expert,
-        RoleInput {
-            name: "unit_expert".to_string(),
-            label: Some("کارشناس".to_string()),
-            permission_ids: widened,
-        },
-    )
-    .await?;
-    assert_eq!(outcome.tokens_revoked, 1);
-    assert_eq!(token_count(target.id).await?, 0);
+    neutral_edits_phase(&admin, &target, expert, &expert_permissions).await?;
 
-    // Effective: the user's own role sync.
-    make_token(&target).await?;
-    let outcome = service::sync_user_roles(&admin, &context(), target.id, vec![role_id("user").await?]).await?;
-    assert_eq!(outcome.tokens_revoked, 1);
-    assert_eq!(token_count(target.id).await?, 0);
-
-    // Effective: deleting a held role.
-    make_token(&target).await?;
-    let outcome = service::delete_role(&admin, &context(), role_id("user").await?).await?;
-    assert_eq!(outcome.tokens_revoked, 1);
-    assert_eq!(token_count(target.id).await?, 0);
-    assert_eq!(audit_rows(AuditEvent::RoleDeleted).await?.len(), 1);
+    effective_edits_phase(&admin, &target, expert, &expert_permissions).await?;
 
     Ok(())
 }
@@ -739,8 +857,8 @@ async fn password_reset_deactivate_and_restore_lifecycle(_app: Application) -> l
 async fn unit_membership_sync_resolves_primary_and_revokes(_app: Application) -> laravel::Result<()> {
     let manager = make_manager().await?;
     let target = make_user().await?;
-    let first = Unit::factory().create().await?;
-    let second = Unit::factory().create().await?;
+    let first = boxed(Unit::factory().create()).await?;
+    let second = boxed(Unit::factory().create()).await?;
     make_token(&target).await?;
 
     // No explicit primary: the first membership becomes it.
@@ -764,7 +882,7 @@ async fn unit_membership_sync_resolves_primary_and_revokes(_app: Application) ->
     .await?;
     assert!(outcome.changed);
     assert_eq!(outcome.tokens_revoked, 1);
-    assert_eq!(target.primary_unit().await?.map(|u| u.id), Some(first.id));
+    assert_eq!(boxed(target.primary_unit()).await?.map(|u| u.id), Some(first.id));
 
     // Same set again: no-op, no second audit row, no revoke.
     make_token(&target).await?;
@@ -811,7 +929,7 @@ async fn unit_membership_sync_resolves_primary_and_revokes(_app: Application) ->
     .await?;
     assert!(outcome.changed);
     assert_eq!(outcome.tokens_revoked, 1);
-    assert_eq!(target.primary_unit().await?.map(|u| u.id), Some(second.id));
+    assert_eq!(boxed(target.primary_unit()).await?.map(|u| u.id), Some(second.id));
 
     // Two primaries and unknown units are refused.
     let refused = service::sync_user_units(
@@ -849,61 +967,144 @@ async fn unit_membership_sync_resolves_primary_and_revokes(_app: Application) ->
     Ok(())
 }
 
+fn audit_rows_phase<'a>(admin: &'a User, target: &'a User) -> BoxFuture<'a, laravel::Result<()>> {
+    Box::pin(async move {
+        service::sync_user_roles(admin, &context(), target.id, vec![role_id("user").await?]).await?;
+        service::sync_user_permissions(admin, &context(), target.id, vec![permission_id("calendar").await?]).await?;
+        service::update_user(
+            admin,
+            &context(),
+            target.id,
+            Some(serde_json::json!({ "theme": "dark" })),
+        )
+        .await?;
+
+        for event in [
+            AuditEvent::UserRolesChanged,
+            AuditEvent::UserPermissionsChanged,
+            AuditEvent::UserUpdated,
+        ] {
+            let rows = audit_rows(event).await?;
+            assert_eq!(rows.len(), 1, "exactly one row for {}", event.as_str());
+            assert_eq!(rows[0].user_id, Some(admin.id));
+            assert_eq!(rows[0].subject_id, Some(target.id));
+            assert_eq!(rows[0].user_agent.as_deref(), Some("service-test"));
+        }
+        // The settings content itself is never audited.
+        let rows = audit_rows(AuditEvent::UserUpdated).await?;
+        let serialized = format!("{:?} {:?}", rows[0].old_values, rows[0].new_values);
+        assert!(!serialized.contains("dark"));
+
+        Ok(())
+    })
+}
+
+fn audit_refusal_and_rollback_phase<'a>(admin: &'a User, target: &'a User) -> BoxFuture<'a, laravel::Result<()>> {
+    Box::pin(async move {
+        // A refused mutation writes nothing.
+        let manager = make_manager().await?;
+        let refused =
+            service::sync_user_roles(&manager, &context(), target.id, vec![role_id("unit_manager").await?]).await;
+        assert!(refused.is_err());
+        assert_eq!(audit_rows(AuditEvent::UserRolesChanged).await?.len(), 1);
+        assert_eq!(user_role_names(target).await?, ["user"]);
+
+        // Rollback: a mutation inside an outer transaction that
+        // then fails leaves neither the change nor an orphan audit
+        // row — mutation, revocation and audit share one
+        // transaction.
+        make_token(target).await?;
+        let expert = role_id("expert").await?;
+        let rolled_back: laravel::Result<()> = boxed(db::transaction(async |_| {
+            service::sync_user_roles(admin, &context(), target.id, vec![expert]).await?;
+            Err(laravel::Error::msg("forced rollback"))
+        }))
+        .await;
+        assert!(rolled_back.is_err());
+        assert_eq!(user_role_names(target).await?, ["user"]);
+        assert_eq!(token_count(target.id).await?, 1);
+        assert_eq!(audit_rows(AuditEvent::UserRolesChanged).await?.len(), 1);
+
+        Ok(())
+    })
+}
+
 #[laravel::test]
 async fn audit_is_one_row_per_mutation_and_rolls_back_with_it(_app: Application) -> laravel::Result<()> {
     let admin = make_admin().await?;
     let target = make_user().await?;
 
-    service::sync_user_roles(&admin, &context(), target.id, vec![role_id("user").await?]).await?;
-    service::sync_user_permissions(&admin, &context(), target.id, vec![permission_id("calendar").await?]).await?;
-    service::update_user(
-        &admin,
-        &context(),
-        target.id,
-        Some(serde_json::json!({ "theme": "dark" })),
-    )
-    .await?;
+    audit_rows_phase(&admin, &target).await?;
 
-    for event in [
-        AuditEvent::UserRolesChanged,
-        AuditEvent::UserPermissionsChanged,
-        AuditEvent::UserUpdated,
-    ] {
-        let rows = audit_rows(event).await?;
-        assert_eq!(rows.len(), 1, "exactly one row for {}", event.as_str());
-        assert_eq!(rows[0].user_id, Some(admin.id));
-        assert_eq!(rows[0].subject_id, Some(target.id));
-        assert_eq!(rows[0].user_agent.as_deref(), Some("service-test"));
-    }
-    // The settings content itself is never audited.
-    let rows = audit_rows(AuditEvent::UserUpdated).await?;
-    let serialized = format!("{:?} {:?}", rows[0].old_values, rows[0].new_values);
-    assert!(!serialized.contains("dark"));
-
-    // A refused mutation writes nothing.
-    let manager = make_manager().await?;
-    let refused = service::sync_user_roles(&manager, &context(), target.id, vec![role_id("unit_manager").await?]).await;
-    assert!(refused.is_err());
-    assert_eq!(audit_rows(AuditEvent::UserRolesChanged).await?.len(), 1);
-    assert_eq!(user_role_names(&target).await?, ["user"]);
-
-    // Rollback: a mutation inside an outer transaction that
-    // then fails leaves neither the change nor an orphan audit
-    // row — mutation, revocation and audit share one
-    // transaction.
-    make_token(&target).await?;
-    let expert = role_id("expert").await?;
-    let rolled_back: laravel::Result<()> = db::transaction(async |_| {
-        service::sync_user_roles(&admin, &context(), target.id, vec![expert]).await?;
-        Err(laravel::Error::msg("forced rollback"))
-    })
-    .await;
-    assert!(rolled_back.is_err());
-    assert_eq!(user_role_names(&target).await?, ["user"]);
-    assert_eq!(token_count(target.id).await?, 1);
-    assert_eq!(audit_rows(AuditEvent::UserRolesChanged).await?.len(), 1);
+    audit_refusal_and_rollback_phase(&admin, &target).await?;
 
     Ok(())
+}
+
+fn actor_gates_phase<'a>(plain: &'a User, target: &'a User) -> BoxFuture<'a, laravel::Result<()>> {
+    Box::pin(async move {
+        // No panel permissions at all.
+        let refused = service::sync_user_roles(plain, &context(), target.id, vec![role_id("user").await?]).await;
+        assert!(matches!(guard_error(refused), GuardError::MissingPermission { .. }));
+        let refused = service::deactivate_user(plain, &context(), target.id).await;
+        assert!(matches!(guard_error(refused), GuardError::MissingPermission { .. }));
+
+        // `manage_users` without `manage_roles`: lifecycle yes,
+        // privilege assignment no (the dual gate).
+        let half_manager = make_user().await?;
+        grant_permissions(&half_manager, &["manage_users"]).await?;
+        let refused =
+            service::sync_user_roles(&half_manager, &context(), target.id, vec![role_id("user").await?]).await;
+        assert!(matches!(
+            guard_error(refused),
+            GuardError::MissingPermission {
+                permission: "manage_roles"
+            }
+        ));
+        let outcome = service::deactivate_user(&half_manager, &context(), target.id).await?;
+        assert!(outcome.changed);
+
+        Ok(())
+    })
+}
+
+fn actor_ceiling_and_unknown_phase<'a>(target: &'a User) -> BoxFuture<'a, laravel::Result<()>> {
+    Box::pin(async move {
+        // Role creation above the ceiling is refused even with
+        // `manage_roles`; within the ceiling it succeeds.
+        let manager = make_manager().await?;
+        let refused = service::create_role(
+            &manager,
+            &context(),
+            RoleInput {
+                name: "report_viewer".to_string(),
+                label: None,
+                permission_ids: vec![permission_id("view_all_tickets").await?],
+            },
+        )
+        .await;
+        assert!(matches!(guard_error(refused), GuardError::CeilingExceeded { .. }));
+        let created = service::create_role(
+            &manager,
+            &context(),
+            RoleInput {
+                name: "ticket_creator".to_string(),
+                label: Some("ثبت‌کننده تیکت".to_string()),
+                permission_ids: vec![permission_id("create_ticket").await?],
+            },
+        )
+        .await?;
+        assert!(created.changed);
+        assert_eq!(audit_rows(AuditEvent::RoleCreated).await?.len(), 1);
+
+        // Unknown references keep their typed not-found refusals.
+        let refused = service::sync_user_roles(&manager, &context(), target.id, vec![999_999]).await;
+        assert_eq!(guard_error(refused), GuardError::RoleNotFound);
+        let refused = service::sync_user_permissions(&manager, &context(), target.id, vec![999_999]).await;
+        assert_eq!(guard_error(refused), GuardError::PermissionNotFound);
+
+        Ok(())
+    })
 }
 
 #[laravel::test]
@@ -911,58 +1112,9 @@ async fn actor_permission_gates_are_enforced_by_the_service(_app: Application) -
     let plain = make_user().await?;
     let target = make_user().await?;
 
-    // No panel permissions at all.
-    let refused = service::sync_user_roles(&plain, &context(), target.id, vec![role_id("user").await?]).await;
-    assert!(matches!(guard_error(refused), GuardError::MissingPermission { .. }));
-    let refused = service::deactivate_user(&plain, &context(), target.id).await;
-    assert!(matches!(guard_error(refused), GuardError::MissingPermission { .. }));
+    actor_gates_phase(&plain, &target).await?;
 
-    // `manage_users` without `manage_roles`: lifecycle yes,
-    // privilege assignment no (the dual gate).
-    let half_manager = make_user().await?;
-    grant_permissions(&half_manager, &["manage_users"]).await?;
-    let refused = service::sync_user_roles(&half_manager, &context(), target.id, vec![role_id("user").await?]).await;
-    assert!(matches!(
-        guard_error(refused),
-        GuardError::MissingPermission {
-            permission: "manage_roles"
-        }
-    ));
-    let outcome = service::deactivate_user(&half_manager, &context(), target.id).await?;
-    assert!(outcome.changed);
-
-    // Role creation above the ceiling is refused even with
-    // `manage_roles`; within the ceiling it succeeds.
-    let manager = make_manager().await?;
-    let refused = service::create_role(
-        &manager,
-        &context(),
-        RoleInput {
-            name: "report_viewer".to_string(),
-            label: None,
-            permission_ids: vec![permission_id("view_all_tickets").await?],
-        },
-    )
-    .await;
-    assert!(matches!(guard_error(refused), GuardError::CeilingExceeded { .. }));
-    let created = service::create_role(
-        &manager,
-        &context(),
-        RoleInput {
-            name: "ticket_creator".to_string(),
-            label: Some("ثبت‌کننده تیکت".to_string()),
-            permission_ids: vec![permission_id("create_ticket").await?],
-        },
-    )
-    .await?;
-    assert!(created.changed);
-    assert_eq!(audit_rows(AuditEvent::RoleCreated).await?.len(), 1);
-
-    // Unknown references keep their typed not-found refusals.
-    let refused = service::sync_user_roles(&manager, &context(), target.id, vec![999_999]).await;
-    assert_eq!(guard_error(refused), GuardError::RoleNotFound);
-    let refused = service::sync_user_permissions(&manager, &context(), target.id, vec![999_999]).await;
-    assert_eq!(guard_error(refused), GuardError::PermissionNotFound);
+    actor_ceiling_and_unknown_phase(&target).await?;
 
     Ok(())
 }

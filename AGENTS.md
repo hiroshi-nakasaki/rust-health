@@ -855,8 +855,18 @@ stray token rows instead of reviving any. Migration
 false; `User` field `#[default]`, factory leaves it false);
 creation and admin reset set it, enforcement is task 9, so
 login behavior is unchanged. No handler/UI/endpoint in this
-task; PLANNED untouched. Tests in
+task; PLANNED untouched. Stack discipline in this module
+(CI overflowed the test thread unboxed): every mutation and
+helper returns a boxed future (`BoxFuture`, same names/args,
+awaited like an `async fn`), every leaf future (query,
+registrar call, model write) is boxed before awaiting, each
+mutation's transaction future is `Box::pin`ned, and each
+mutation body runs as two boxed phases inside its
+transaction (guards, then writes; a no-op sync is an
+`unchanged` flag carried to the write phase, which returns
+before any write/revoke/audit). The tests mirror this
+(boxed helper futures, boxed leaf awaits, long scenarios
+split into boxed phase helpers). Tests in
 `tests/user_role_management.rs` (13 new, 273 total; the
-database tests need Postgres and run in CI — this VM has
-none, so locally only compilation, clippy, fmt and the pure
-guard test run).
+database tests need Postgres, in CI and locally via the
+temporary pgserver instance).

@@ -68,9 +68,27 @@
 //! call this service. Step-up is likewise the handler's job;
 //! [`requires_step_up`] is the shared decision it consults before
 //! calling a mutation.
+//!
+//! Every mutation and every internal helper returns a boxed
+//! future ([`BoxFuture`]), every leaf future (a query, a
+//! registrar call, a model write) is boxed before it is
+//! awaited, each mutation's transaction future is
+//! `Box::pin`ned, and each mutation body runs as two boxed
+//! phases inside its transaction — guards first, then writes
+//! — so no single poll frame carries a whole mutation: these
+//! futures and their debug-build poll frames are large, and a
+//! caller that itself runs inside a transaction (or a handler
+//! future) must not carry one on its stack — unboxed, the
+//! nested-transaction rollback test overflowed the CI test
+//! thread's stack. The public functions keep their names and
+//! arguments and are awaited exactly like `async fn`s; only
+//! the return type is the boxed future instead of an opaque
+//! one.
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 
 use laravel::db::{self, col, values};
 use laravel::model::create;
@@ -81,6 +99,20 @@ use crate::models::{ActivityLog, Person, User};
 use crate::support::api_error::ApiErrorCode;
 use crate::support::api_tokens;
 use crate::support::authorization::{GUARD, USER_MORPH};
+
+/// The boxed future every mutation and helper in this module
+/// returns, so no caller carries a mutation future — or the
+/// helper futures nested inside it — on its own stack. See the
+/// module docs.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Box a leaf future (a query, a registrar call, a model
+/// write) before awaiting it, for the same reason: the
+/// containing mutation/helper future then holds a pointer at
+/// that await point instead of the leaf future itself.
+fn boxed<F: IntoFuture>(future: F) -> Pin<Box<F::IntoFuture>> {
+    Box::pin(future.into_future())
+}
 
 /// The reserved role name. Non-admins may not create, edit,
 /// delete or assign it; nobody may delete or rename it.
@@ -406,47 +438,75 @@ fn sorted_unique(ids: &[i64]) -> Vec<i64> {
     ids
 }
 
-async fn lock_rows(table: &str, ids: &[i64]) -> laravel::Result<Vec<i64>> {
+fn lock_rows<'a>(table: &'a str, ids: &'a [i64]) -> BoxFuture<'a, laravel::Result<Vec<i64>>> {
+    Box::pin(lock_rows_inner(table, ids))
+}
+
+async fn lock_rows_inner(table: &str, ids: &[i64]) -> laravel::Result<Vec<i64>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    db::table(table)
-        .filter(col("id").is_in(ids))
-        .order_by("id")
-        .lock_for_update()
-        .pluck("id")
-        .await
+    boxed(
+        db::table(table)
+            .filter(col("id").is_in(ids))
+            .order_by("id")
+            .lock_for_update()
+            .pluck("id"),
+    )
+    .await
 }
 
-async fn load_user(user_id: i64) -> laravel::Result<Option<User>> {
-    User::query().find(user_id).await
+fn load_user(user_id: i64) -> BoxFuture<'static, laravel::Result<Option<User>>> {
+    Box::pin(load_user_inner(user_id))
 }
 
-async fn role_ids_of_user(user_id: i64) -> laravel::Result<Vec<i64>> {
-    let mut ids: Vec<i64> = db::table("model_has_roles")
-        .filter(col("model_type").eq(USER_MORPH) & col("model_id").eq(user_id))
-        .pluck("role_id")
-        .await?;
+async fn load_user_inner(user_id: i64) -> laravel::Result<Option<User>> {
+    boxed(User::query().find(user_id)).await
+}
+
+fn role_ids_of_user(user_id: i64) -> BoxFuture<'static, laravel::Result<Vec<i64>>> {
+    Box::pin(role_ids_of_user_inner(user_id))
+}
+
+async fn role_ids_of_user_inner(user_id: i64) -> laravel::Result<Vec<i64>> {
+    let mut ids: Vec<i64> = boxed(
+        db::table("model_has_roles")
+            .filter(col("model_type").eq(USER_MORPH) & col("model_id").eq(user_id))
+            .pluck("role_id"),
+    )
+    .await?;
     ids.sort_unstable();
     ids.dedup();
     Ok(ids)
 }
 
-async fn direct_permission_ids_of_user(user_id: i64) -> laravel::Result<Vec<i64>> {
-    let mut ids: Vec<i64> = db::table("model_has_permissions")
-        .filter(col("model_type").eq(USER_MORPH) & col("model_id").eq(user_id))
-        .pluck("permission_id")
-        .await?;
+fn direct_permission_ids_of_user(user_id: i64) -> BoxFuture<'static, laravel::Result<Vec<i64>>> {
+    Box::pin(direct_permission_ids_of_user_inner(user_id))
+}
+
+async fn direct_permission_ids_of_user_inner(user_id: i64) -> laravel::Result<Vec<i64>> {
+    let mut ids: Vec<i64> = boxed(
+        db::table("model_has_permissions")
+            .filter(col("model_type").eq(USER_MORPH) & col("model_id").eq(user_id))
+            .pluck("permission_id"),
+    )
+    .await?;
     ids.sort_unstable();
     ids.dedup();
     Ok(ids)
 }
 
-async fn permission_ids_of_role(role_id: i64) -> laravel::Result<Vec<i64>> {
-    let mut ids: Vec<i64> = db::table("role_has_permissions")
-        .filter(col("role_id").eq(role_id))
-        .pluck("permission_id")
-        .await?;
+fn permission_ids_of_role(role_id: i64) -> BoxFuture<'static, laravel::Result<Vec<i64>>> {
+    Box::pin(permission_ids_of_role_inner(role_id))
+}
+
+async fn permission_ids_of_role_inner(role_id: i64) -> laravel::Result<Vec<i64>> {
+    let mut ids: Vec<i64> = boxed(
+        db::table("role_has_permissions")
+            .filter(col("role_id").eq(role_id))
+            .pluck("permission_id"),
+    )
+    .await?;
     ids.sort_unstable();
     ids.dedup();
     Ok(ids)
@@ -454,24 +514,36 @@ async fn permission_ids_of_role(role_id: i64) -> laravel::Result<Vec<i64>> {
 
 /// Names for ids in `table` (`roles`/`permissions`), guard
 /// `web` only. A missing id is the caller's typed not-found.
-async fn names_of(table: &str, ids: &[i64]) -> laravel::Result<Vec<(i64, String)>> {
+fn names_of<'a>(table: &'a str, ids: &'a [i64]) -> BoxFuture<'a, laravel::Result<Vec<(i64, String)>>> {
+    Box::pin(names_of_inner(table, ids))
+}
+
+async fn names_of_inner(table: &str, ids: &[i64]) -> laravel::Result<Vec<(i64, String)>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let found_ids: Vec<i64> = db::table(table)
-        .filter(col("id").is_in(ids) & col("guard_name").eq(GUARD))
-        .order_by("id")
-        .pluck("id")
-        .await?;
-    let names: Vec<String> = db::table(table)
-        .filter(col("id").is_in(ids) & col("guard_name").eq(GUARD))
-        .order_by("id")
-        .pluck("name")
-        .await?;
+    let found_ids: Vec<i64> = boxed(
+        db::table(table)
+            .filter(col("id").is_in(ids) & col("guard_name").eq(GUARD))
+            .order_by("id")
+            .pluck("id"),
+    )
+    .await?;
+    let names: Vec<String> = boxed(
+        db::table(table)
+            .filter(col("id").is_in(ids) & col("guard_name").eq(GUARD))
+            .order_by("id")
+            .pluck("name"),
+    )
+    .await?;
     Ok(found_ids.into_iter().zip(names).collect())
 }
 
-async fn role_permissions(role_id: i64) -> laravel::Result<BTreeSet<String>> {
+fn role_permissions(role_id: i64) -> BoxFuture<'static, laravel::Result<BTreeSet<String>>> {
+    Box::pin(role_permissions_inner(role_id))
+}
+
+async fn role_permissions_inner(role_id: i64) -> laravel::Result<BTreeSet<String>> {
     let ids = permission_ids_of_role(role_id).await?;
     Ok(names_of("permissions", &ids)
         .await?
@@ -480,10 +552,17 @@ async fn role_permissions(role_id: i64) -> laravel::Result<BTreeSet<String>> {
         .collect())
 }
 
+/// A resolved role: id, name and its permission names.
+type ResolvedRole = (i64, String, BTreeSet<String>);
+
 /// Resolve desired role ids to (id, name, permission names),
 /// locking the role rows first so a concurrent rename/delete
 /// cannot change what the ceiling check judged.
-async fn resolve_roles(ids: &[i64]) -> laravel::Result<Vec<(i64, String, BTreeSet<String>)>> {
+fn resolve_roles<'a>(ids: &'a [i64]) -> BoxFuture<'a, laravel::Result<Vec<ResolvedRole>>> {
+    Box::pin(resolve_roles_inner(ids))
+}
+
+async fn resolve_roles_inner(ids: &[i64]) -> laravel::Result<Vec<ResolvedRole>> {
     let ids = sorted_unique(ids);
     lock_rows("roles", &ids).await?;
     let named = names_of("roles", &ids).await?;
@@ -498,7 +577,11 @@ async fn resolve_roles(ids: &[i64]) -> laravel::Result<Vec<(i64, String, BTreeSe
     Ok(resolved)
 }
 
-async fn resolve_permissions(ids: &[i64]) -> laravel::Result<Vec<(i64, String)>> {
+fn resolve_permissions<'a>(ids: &'a [i64]) -> BoxFuture<'a, laravel::Result<Vec<(i64, String)>>> {
+    Box::pin(resolve_permissions_inner(ids))
+}
+
+async fn resolve_permissions_inner(ids: &[i64]) -> laravel::Result<Vec<(i64, String)>> {
     let ids = sorted_unique(ids);
     lock_rows("permissions", &ids).await?;
     let named = names_of("permissions", &ids).await?;
@@ -512,40 +595,56 @@ async fn resolve_permissions(ids: &[i64]) -> laravel::Result<Vec<(i64, String)>>
 /// be locked by the caller; a deactivated actor is refused
 /// before any other guard, so a just-deactivated admin loses
 /// the race in [`deactivate_user`] instead of acting stale.
-async fn actor_access(actor_id: i64) -> laravel::Result<(User, ActorAccess)> {
-    let Some(actor) = load_user(actor_id).await? else {
-        return refuse(GuardError::ActorInactive);
-    };
-    if actor.deleted_at.is_some() {
-        return refuse(GuardError::ActorInactive);
-    }
-    let role_ids = role_ids_of_user(actor_id).await?;
-    let roles: BTreeSet<String> = names_of("roles", &role_ids)
-        .await?
-        .into_iter()
-        .map(|(_, name)| name)
-        .collect();
-    let mut permission_ids = direct_permission_ids_of_user(actor_id).await?;
-    for role_id in &role_ids {
-        permission_ids.extend(permission_ids_of_role(*role_id).await?);
-    }
-    let permissions: BTreeSet<String> = names_of("permissions", &sorted_unique(&permission_ids))
-        .await?
-        .into_iter()
-        .map(|(_, name)| name)
-        .collect();
-    let is_admin = roles.contains(ADMIN_ROLE);
-    Ok((
-        actor,
-        ActorAccess {
-            is_admin,
-            roles,
-            permissions,
-        },
-    ))
+fn actor_access(actor_id: i64) -> BoxFuture<'static, laravel::Result<(User, ActorAccess)>> {
+    Box::pin(actor_access_inner(actor_id))
 }
 
-async fn user_holds_admin(user_id: i64) -> laravel::Result<bool> {
+async fn actor_access_inner(actor_id: i64) -> laravel::Result<(User, ActorAccess)> {
+    // Two boxed phases, like the mutations: see module docs.
+    let (actor, role_ids, roles) = Box::pin(async move {
+        let Some(actor) = load_user(actor_id).await? else {
+            return refuse(GuardError::ActorInactive);
+        };
+        if actor.deleted_at.is_some() {
+            return refuse(GuardError::ActorInactive);
+        }
+        let role_ids = role_ids_of_user(actor_id).await?;
+        let roles: BTreeSet<String> = names_of("roles", &role_ids)
+            .await?
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect();
+        Ok::<_, laravel::Error>((actor, role_ids, roles))
+    })
+    .await?;
+    Box::pin(async move {
+        let mut permission_ids = direct_permission_ids_of_user(actor_id).await?;
+        for role_id in &role_ids {
+            permission_ids.extend(permission_ids_of_role(*role_id).await?);
+        }
+        let permissions: BTreeSet<String> = names_of("permissions", &sorted_unique(&permission_ids))
+            .await?
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect();
+        let is_admin = roles.contains(ADMIN_ROLE);
+        Ok((
+            actor,
+            ActorAccess {
+                is_admin,
+                roles,
+                permissions,
+            },
+        ))
+    })
+    .await
+}
+
+fn user_holds_admin(user_id: i64) -> BoxFuture<'static, laravel::Result<bool>> {
+    Box::pin(user_holds_admin_inner(user_id))
+}
+
+async fn user_holds_admin_inner(user_id: i64) -> laravel::Result<bool> {
     let role_ids = role_ids_of_user(user_id).await?;
     Ok(names_of("roles", &role_ids)
         .await?
@@ -555,7 +654,11 @@ async fn user_holds_admin(user_id: i64) -> laravel::Result<bool> {
 
 /// Admin reservation on a target user: a non-admin may not edit
 /// (in any of this module's senses) a holder of `admin`.
-async fn guard_target_not_admin(access: &ActorAccess, target_id: i64) -> laravel::Result<()> {
+fn guard_target_not_admin<'a>(access: &'a ActorAccess, target_id: i64) -> BoxFuture<'a, laravel::Result<()>> {
+    Box::pin(guard_target_not_admin_inner(access, target_id))
+}
+
+async fn guard_target_not_admin_inner(access: &ActorAccess, target_id: i64) -> laravel::Result<()> {
     if !access.is_admin && user_holds_admin(target_id).await? {
         return refuse(GuardError::AdminReserved);
     }
@@ -568,31 +671,41 @@ async fn guard_target_not_admin(access: &ActorAccess, target_id: i64) -> laravel
 /// count, so a concurrent deactivation/role-removal of another
 /// admin serializes here and the loser re-reads the winner's
 /// committed state under READ COMMITTED.
-async fn ensure_last_admin_survives(target_id: i64) -> laravel::Result<()> {
-    let admin_role_id: Option<i64> = db::table("roles")
-        .filter(col("name").eq(ADMIN_ROLE) & col("guard_name").eq(GUARD))
-        .order_by("id")
-        .lock_for_update()
-        .value("id")
-        .await?;
+fn ensure_last_admin_survives(target_id: i64) -> BoxFuture<'static, laravel::Result<()>> {
+    Box::pin(ensure_last_admin_survives_inner(target_id))
+}
+
+async fn ensure_last_admin_survives_inner(target_id: i64) -> laravel::Result<()> {
+    let admin_role_id: Option<i64> = boxed(
+        db::table("roles")
+            .filter(col("name").eq(ADMIN_ROLE) & col("guard_name").eq(GUARD))
+            .order_by("id")
+            .lock_for_update()
+            .value("id"),
+    )
+    .await?;
     let Some(admin_role_id) = admin_role_id else {
         return Ok(());
     };
-    let holder_ids: Vec<i64> = db::table("model_has_roles")
-        .filter(col("role_id").eq(admin_role_id) & col("model_type").eq(USER_MORPH))
-        .order_by("model_id")
-        .lock_for_update()
-        .pluck("model_id")
-        .await?;
+    let holder_ids: Vec<i64> = boxed(
+        db::table("model_has_roles")
+            .filter(col("role_id").eq(admin_role_id) & col("model_type").eq(USER_MORPH))
+            .order_by("model_id")
+            .lock_for_update()
+            .pluck("model_id"),
+    )
+    .await?;
     let holder_ids = sorted_unique(&holder_ids);
     lock_rows("users", &holder_ids).await?;
     if holder_ids.is_empty() {
         return Ok(());
     }
-    let active_holders: Vec<i64> = db::table("users")
-        .filter(col("id").is_in(&holder_ids) & col("deleted_at").is_null())
-        .pluck("id")
-        .await?;
+    let active_holders: Vec<i64> = boxed(
+        db::table("users")
+            .filter(col("id").is_in(&holder_ids) & col("deleted_at").is_null())
+            .pluck("id"),
+    )
+    .await?;
     if active_holders == [target_id] {
         return refuse(GuardError::LastAdmin);
     }
@@ -603,7 +716,28 @@ async fn ensure_last_admin_survives(target_id: i64) -> laravel::Result<()> {
 /// `old_values`/`new_values` are built by callers from ids,
 /// role/permission names and booleans only.
 #[allow(clippy::too_many_arguments)]
-async fn record_audit(
+fn record_audit<'a>(
+    actor_id: i64,
+    event: AuditEvent,
+    subject_type: &'a str,
+    subject_id: i64,
+    old_values: Value,
+    new_values: Value,
+    context: &'a AuditContext,
+) -> BoxFuture<'a, laravel::Result<()>> {
+    Box::pin(record_audit_inner(
+        actor_id,
+        event,
+        subject_type,
+        subject_id,
+        old_values,
+        new_values,
+        context,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record_audit_inner(
     actor_id: i64,
     event: AuditEvent,
     subject_type: &str,
@@ -612,7 +746,7 @@ async fn record_audit(
     new_values: Value,
     context: &AuditContext,
 ) -> laravel::Result<()> {
-    create!(ActivityLog {
+    boxed(create!(ActivityLog {
         user_id: Some(actor_id),
         activity_type: event.as_str().to_string(),
         subject_type: Some(subject_type.to_string()),
@@ -622,46 +756,64 @@ async fn record_audit(
         new_values: Some(new_values),
         ip_address: context.ip_address.clone(),
         user_agent: context.user_agent.clone(),
-    })
+    }))
     .await?;
     Ok(())
 }
 
 /// Revoke every API token of each affected user, in the
 /// mutation's transaction, through the one existing helper.
-async fn revoke_tokens_of(user_ids: &[i64]) -> laravel::Result<u64> {
+fn revoke_tokens_of<'a>(user_ids: &'a [i64]) -> BoxFuture<'a, laravel::Result<u64>> {
+    Box::pin(revoke_tokens_of_inner(user_ids))
+}
+
+async fn revoke_tokens_of_inner(user_ids: &[i64]) -> laravel::Result<u64> {
     let user_ids = sorted_unique(user_ids);
     if user_ids.is_empty() {
         return Ok(0);
     }
-    let users = User::query().filter(User::id.is_in(user_ids)).get().await?;
+    let users = boxed(User::query().filter(User::id.is_in(user_ids)).get()).await?;
     let mut revoked = 0;
     for user in &users {
-        revoked += api_tokens::revoke_all_for_access_change(user).await?;
+        revoked += boxed(api_tokens::revoke_all_for_access_change(user)).await?;
     }
     Ok(revoked)
 }
 
 /// Holders of a role (any account state: a deactivated holder's
 /// stray tokens are revoked too).
-async fn role_holder_ids(role_id: i64) -> laravel::Result<Vec<i64>> {
-    let ids: Vec<i64> = db::table("model_has_roles")
-        .filter(col("role_id").eq(role_id) & col("model_type").eq(USER_MORPH))
-        .pluck("model_id")
-        .await?;
+fn role_holder_ids(role_id: i64) -> BoxFuture<'static, laravel::Result<Vec<i64>>> {
+    Box::pin(role_holder_ids_inner(role_id))
+}
+
+async fn role_holder_ids_inner(role_id: i64) -> laravel::Result<Vec<i64>> {
+    let ids: Vec<i64> = boxed(
+        db::table("model_has_roles")
+            .filter(col("role_id").eq(role_id) & col("model_type").eq(USER_MORPH))
+            .pluck("model_id"),
+    )
+    .await?;
     Ok(sorted_unique(&ids))
 }
 
 /// Everyone holding a permission, directly or through a role.
-async fn permission_holder_ids(permission_id: i64) -> laravel::Result<Vec<i64>> {
-    let mut ids: Vec<i64> = db::table("model_has_permissions")
-        .filter(col("permission_id").eq(permission_id) & col("model_type").eq(USER_MORPH))
-        .pluck("model_id")
-        .await?;
-    let role_ids: Vec<i64> = db::table("role_has_permissions")
-        .filter(col("permission_id").eq(permission_id))
-        .pluck("role_id")
-        .await?;
+fn permission_holder_ids(permission_id: i64) -> BoxFuture<'static, laravel::Result<Vec<i64>>> {
+    Box::pin(permission_holder_ids_inner(permission_id))
+}
+
+async fn permission_holder_ids_inner(permission_id: i64) -> laravel::Result<Vec<i64>> {
+    let mut ids: Vec<i64> = boxed(
+        db::table("model_has_permissions")
+            .filter(col("permission_id").eq(permission_id) & col("model_type").eq(USER_MORPH))
+            .pluck("model_id"),
+    )
+    .await?;
+    let role_ids: Vec<i64> = boxed(
+        db::table("role_has_permissions")
+            .filter(col("permission_id").eq(permission_id))
+            .pluck("role_id"),
+    )
+    .await?;
     for role_id in role_ids {
         ids.extend(role_holder_ids(role_id).await?);
     }
@@ -784,15 +936,16 @@ fn resolve_memberships(desired: &[UnitMembership], current_primary: Option<i64>)
         .collect())
 }
 
-async fn ensure_units_exist(memberships: &[UnitMembership]) -> laravel::Result<()> {
+fn ensure_units_exist<'a>(memberships: &'a [UnitMembership]) -> BoxFuture<'a, laravel::Result<()>> {
+    Box::pin(ensure_units_exist_inner(memberships))
+}
+
+async fn ensure_units_exist_inner(memberships: &[UnitMembership]) -> laravel::Result<()> {
     let unit_ids: Vec<i64> = memberships.iter().map(|m| m.unit_id).collect();
     if unit_ids.is_empty() {
         return Ok(());
     }
-    let found: Vec<i64> = db::table("units")
-        .filter(col("id").is_in(&unit_ids))
-        .pluck("id")
-        .await?;
+    let found: Vec<i64> = boxed(db::table("units").filter(col("id").is_in(&unit_ids)).pluck("id")).await?;
     if sorted_unique(&found).len() != unit_ids.len() {
         return refuse(GuardError::UnitNotFound);
     }
@@ -803,63 +956,88 @@ async fn ensure_units_exist(memberships: &[UnitMembership]) -> laravel::Result<(
 /// deleted, role changes updated, new rows inserted), then set
 /// the primary through `User::set_primary_unit`, its one
 /// sanctioned writer. Caller holds the user row lock.
-async fn write_memberships(user: &User, current: &[UnitMembership], desired: &[UnitMembership]) -> laravel::Result<()> {
+fn write_memberships<'a>(
+    user: &'a User,
+    current: &'a [UnitMembership],
+    desired: &'a [UnitMembership],
+) -> BoxFuture<'a, laravel::Result<()>> {
+    Box::pin(write_memberships_inner(user, current, desired))
+}
+
+async fn write_memberships_inner(
+    user: &User,
+    current: &[UnitMembership],
+    desired: &[UnitMembership],
+) -> laravel::Result<()> {
     for membership in current {
         if !desired.iter().any(|m| m.unit_id == membership.unit_id) {
-            db::table("user_units")
-                .filter(col("user_id").eq(user.id) & col("unit_id").eq(membership.unit_id))
-                .delete()
-                .await?;
+            boxed(
+                db::table("user_units")
+                    .filter(col("user_id").eq(user.id) & col("unit_id").eq(membership.unit_id))
+                    .delete(),
+            )
+            .await?;
         }
     }
     for membership in desired {
         match current.iter().find(|m| m.unit_id == membership.unit_id) {
             Some(existing) if existing.role != membership.role => {
-                db::table("user_units")
-                    .filter(col("user_id").eq(user.id) & col("unit_id").eq(membership.unit_id))
-                    .update(values! {
-                        role: membership.role.as_str(),
-                        updated_at: laravel::now(),
-                    })
-                    .await?;
+                boxed(
+                    db::table("user_units")
+                        .filter(col("user_id").eq(user.id) & col("unit_id").eq(membership.unit_id))
+                        .update(values! {
+                            role: membership.role.as_str(),
+                            updated_at: laravel::now(),
+                        }),
+                )
+                .await?;
             }
             Some(_) => {}
             None => {
-                db::table("user_units")
-                    .insert(values! {
-                        user_id: user.id,
-                        unit_id: membership.unit_id,
-                        role: membership.role.as_str(),
-                        is_primary: false,
-                        created_at: laravel::now(),
-                        updated_at: laravel::now(),
-                    })
-                    .await?;
+                boxed(db::table("user_units").insert(values! {
+                    user_id: user.id,
+                    unit_id: membership.unit_id,
+                    role: membership.role.as_str(),
+                    is_primary: false,
+                    created_at: laravel::now(),
+                    updated_at: laravel::now(),
+                }))
+                .await?;
             }
         }
     }
     if let Some(primary) = desired.iter().find(|m| m.is_primary) {
-        user.set_primary_unit(primary.unit_id).await?;
+        boxed(user.set_primary_unit(primary.unit_id)).await?;
     }
     Ok(())
 }
 
-async fn current_memberships(user_id: i64) -> laravel::Result<Vec<UnitMembership>> {
-    let unit_ids: Vec<i64> = db::table("user_units")
-        .filter(col("user_id").eq(user_id))
-        .order_by("unit_id")
-        .pluck("unit_id")
-        .await?;
-    let roles: Vec<String> = db::table("user_units")
-        .filter(col("user_id").eq(user_id))
-        .order_by("unit_id")
-        .pluck("role")
-        .await?;
-    let primaries: Vec<bool> = db::table("user_units")
-        .filter(col("user_id").eq(user_id))
-        .order_by("unit_id")
-        .pluck("is_primary")
-        .await?;
+fn current_memberships(user_id: i64) -> BoxFuture<'static, laravel::Result<Vec<UnitMembership>>> {
+    Box::pin(current_memberships_inner(user_id))
+}
+
+async fn current_memberships_inner(user_id: i64) -> laravel::Result<Vec<UnitMembership>> {
+    let unit_ids: Vec<i64> = boxed(
+        db::table("user_units")
+            .filter(col("user_id").eq(user_id))
+            .order_by("unit_id")
+            .pluck("unit_id"),
+    )
+    .await?;
+    let roles: Vec<String> = boxed(
+        db::table("user_units")
+            .filter(col("user_id").eq(user_id))
+            .order_by("unit_id")
+            .pluck("role"),
+    )
+    .await?;
+    let primaries: Vec<bool> = boxed(
+        db::table("user_units")
+            .filter(col("user_id").eq(user_id))
+            .order_by("unit_id")
+            .pluck("is_primary"),
+    )
+    .await?;
     Ok(unit_ids
         .into_iter()
         .zip(roles)
@@ -908,7 +1086,15 @@ pub struct CreateUser {
 /// role/permission against the actor. At least one role is
 /// required, and a person who already has an account — active
 /// or deactivated — is a conflict (restore, don't recreate).
-pub async fn create_user(
+pub fn create_user<'a>(
+    actor: &'a User,
+    context: &'a AuditContext,
+    input: CreateUser,
+) -> BoxFuture<'a, laravel::Result<MutationOutcome<User>>> {
+    Box::pin(create_user_inner(actor, context, input))
+}
+
+async fn create_user_inner(
     actor: &User,
     context: &AuditContext,
     input: CreateUser,
@@ -923,106 +1109,117 @@ pub async fn create_user(
     }
     // Hash before the transaction: bcrypt must not run under
     // the row locks.
-    let password_hash = laravel::hash::make(&input.password).await?;
+    let password_hash = boxed(laravel::hash::make(&input.password)).await?;
     let actor_id = actor.id;
     let context = context.clone();
 
-    let user = db::transaction(async move |_| {
-        lock_rows("users", &[actor_id]).await?;
-        let (_actor, access) = actor_access(actor_id).await?;
-        if let Err(error) = access
-            .require("manage_users")
-            .and_then(|()| access.require("manage_roles"))
-        {
-            return refuse(error);
-        }
-
-        // Lock the person row so two concurrent creations for
-        // the same person serialize; the unique `users.n_code`
-        // is the backstop.
-        let locked_person: Vec<i64> = db::table("persons")
-            .filter(col("id").eq(input.person_id))
-            .lock_for_update()
-            .pluck("id")
-            .await?;
-        if locked_person.is_empty() {
-            return refuse(GuardError::PersonNotFound);
-        }
-        let person = Person::query().find_or_fail(input.person_id).await?;
-        let existing: Option<i64> = db::table("users")
-            .filter(col("n_code").eq(person.n_code.clone()))
-            .value("id")
-            .await?;
-        if existing.is_some() {
-            return refuse(GuardError::Conflict {
-                message: "برای این شخص از قبل حساب کاربری وجود دارد.",
-            });
-        }
-
-        let roles = resolve_roles(&input.role_ids).await?;
-        for (_, name, permissions) in &roles {
-            if let Err(error) = check_role_ceiling(&access, name, permissions) {
+    let user = Box::pin(db::transaction(async move |_| {
+        // Two boxed phases (guards, then writes) so neither
+        // phase's frame carries the whole mutation body;
+        // see the module docs. Early `return`s in either
+        // phase return from this transaction closure.
+        let (person, roles, permissions, memberships) = Box::pin(async move {
+            lock_rows("users", &[actor_id]).await?;
+            let (_actor, access) = actor_access(actor_id).await?;
+            if let Err(error) = access
+                .require("manage_users")
+                .and_then(|()| access.require("manage_roles"))
+            {
                 return refuse(error);
             }
-        }
-        let permissions = resolve_permissions(&input.permission_ids).await?;
-        let added: BTreeSet<String> = permissions.iter().map(|(_, name)| name.clone()).collect();
-        if let Err(error) = check_permission_ceiling(&access, &added) {
-            return refuse(error);
-        }
-        let memberships = match resolve_memberships(&input.unit_memberships, None) {
-            Ok(memberships) => memberships,
-            Err(error) => return refuse(error),
-        };
-        ensure_units_exist(&memberships).await?;
 
-        let user = create!(User {
-            n_code: person.n_code,
-            password: password_hash,
-            must_change_password: true,
+            // Lock the person row so two concurrent creations for
+            // the same person serialize; the unique `users.n_code`
+            // is the backstop.
+            let locked_person: Vec<i64> = boxed(
+                db::table("persons")
+                    .filter(col("id").eq(input.person_id))
+                    .lock_for_update()
+                    .pluck("id"),
+            )
+            .await?;
+            if locked_person.is_empty() {
+                return refuse(GuardError::PersonNotFound);
+            }
+            let person = boxed(Person::query().find_or_fail(input.person_id)).await?;
+            let existing: Option<i64> = boxed(
+                db::table("users")
+                    .filter(col("n_code").eq(person.n_code.clone()))
+                    .value("id"),
+            )
+            .await?;
+            if existing.is_some() {
+                return refuse(GuardError::Conflict {
+                    message: "برای این شخص از قبل حساب کاربری وجود دارد.",
+                });
+            }
+
+            let roles = resolve_roles(&input.role_ids).await?;
+            for (_, name, permissions) in &roles {
+                if let Err(error) = check_role_ceiling(&access, name, permissions) {
+                    return refuse(error);
+                }
+            }
+            let permissions = resolve_permissions(&input.permission_ids).await?;
+            let added: BTreeSet<String> = permissions.iter().map(|(_, name)| name.clone()).collect();
+            if let Err(error) = check_permission_ceiling(&access, &added) {
+                return refuse(error);
+            }
+            let memberships = match resolve_memberships(&input.unit_memberships, None) {
+                Ok(memberships) => memberships,
+                Err(error) => return refuse(error),
+            };
+            ensure_units_exist(&memberships).await?;
+
+            Ok::<_, laravel::Error>((person, roles, permissions, memberships))
         })
         .await?;
-
-        let registrar = laravel::resolve::<PermissionRegistrar>().await?;
-        let subject = registrar.for_model(&user)?;
-        subject
-            .sync_roles(roles.iter().map(|(id, _, _)| *id).collect::<Vec<_>>())
+        Box::pin(async move {
+            let user = boxed(create!(User {
+                n_code: person.n_code,
+                password: password_hash,
+                must_change_password: true,
+            }))
             .await?;
-        if !permissions.is_empty() {
-            subject
-                .sync_permissions(permissions.iter().map(|(id, _)| *id).collect::<Vec<_>>())
-                .await?;
-        }
-        write_memberships(&user, &[], &memberships).await?;
 
-        let (role_ids, role_names) = ids_and_names(
-            &roles
-                .iter()
-                .map(|(id, name, _)| (*id, name.clone()))
-                .collect::<Vec<_>>(),
-        );
-        let (permission_ids, permission_names) = ids_and_names(&permissions);
-        record_audit(
-            actor_id,
-            AuditEvent::UserCreated,
-            "User",
-            user.id,
-            json!({}),
-            json!({
-                "user_id": user.id,
-                "role_ids": role_ids,
-                "roles": role_names,
-                "permission_ids": permission_ids,
-                "permissions": permission_names,
-                "unit_memberships": memberships_json(&memberships),
-                "must_change_password": true,
-            }),
-            &context,
-        )
-        .await?;
+            let registrar = boxed(laravel::resolve::<PermissionRegistrar>()).await?;
+            let subject = registrar.for_model(&user)?;
+            boxed(subject.sync_roles(roles.iter().map(|(id, _, _)| *id).collect::<Vec<_>>())).await?;
+            if !permissions.is_empty() {
+                boxed(subject.sync_permissions(permissions.iter().map(|(id, _)| *id).collect::<Vec<_>>())).await?;
+            }
+            write_memberships(&user, &[], &memberships).await?;
 
-        Ok(user)
-    })
+            let (role_ids, role_names) = ids_and_names(
+                &roles
+                    .iter()
+                    .map(|(id, name, _)| (*id, name.clone()))
+                    .collect::<Vec<_>>(),
+            );
+            let (permission_ids, permission_names) = ids_and_names(&permissions);
+            record_audit(
+                actor_id,
+                AuditEvent::UserCreated,
+                "User",
+                user.id,
+                json!({}),
+                json!({
+                    "user_id": user.id,
+                    "role_ids": role_ids,
+                    "roles": role_names,
+                    "permission_ids": permission_ids,
+                    "permissions": permission_names,
+                    "unit_memberships": memberships_json(&memberships),
+                    "must_change_password": true,
+                }),
+                &context,
+            )
+            .await?;
+
+            Ok(user)
+        })
+        .await
+    }))
     .await?;
 
     Ok(MutationOutcome {
@@ -1038,7 +1235,16 @@ pub async fn create_user(
 /// settings content. Self-edit is allowed here — settings are
 /// not access — but a non-admin still may not edit an admin
 /// holder.
-pub async fn update_user(
+pub fn update_user<'a>(
+    actor: &'a User,
+    context: &'a AuditContext,
+    user_id: i64,
+    settings: Option<Value>,
+) -> BoxFuture<'a, laravel::Result<MutationOutcome<User>>> {
+    Box::pin(update_user_inner(actor, context, user_id, settings))
+}
+
+async fn update_user_inner(
     actor: &User,
     context: &AuditContext,
     user_id: i64,
@@ -1046,39 +1252,51 @@ pub async fn update_user(
 ) -> laravel::Result<MutationOutcome<User>> {
     let actor_id = actor.id;
     let context = context.clone();
-    db::transaction(async move |_| {
-        lock_rows("users", &sorted_unique(&[actor_id, user_id])).await?;
-        let (_actor, access) = actor_access(actor_id).await?;
-        if let Err(error) = access.require("manage_users") {
-            return refuse(error);
-        }
-        guard_target_not_admin(&access, user_id).await?;
-        let Some(mut target) = load_user(user_id).await? else {
-            return refuse(GuardError::UserNotFound);
-        };
-        if target.settings == settings {
-            return Ok(MutationOutcome::unchanged(target));
-        }
-        let had_settings = target.settings.is_some();
-        laravel::model::update!(target { settings }).await?;
-        let has_settings = target.settings.is_some();
-        record_audit(
-            actor_id,
-            AuditEvent::UserUpdated,
-            "User",
-            user_id,
-            json!({ "user_id": user_id, "settings_present": had_settings }),
-            json!({ "user_id": user_id, "settings_present": has_settings }),
-            &context,
-        )
-        .await?;
-        Ok(MutationOutcome {
-            value: target,
-            changed: true,
-            tokens_revoked: 0,
-            audit_event: Some(AuditEvent::UserUpdated),
+    Box::pin(db::transaction(async move |_| {
+        // Two boxed phases (guards, then writes) so neither
+        // phase's frame carries the whole mutation body;
+        // see the module docs. Early `return`s in either
+        // phase return from this transaction closure.
+        let (mut target, settings, unchanged) = Box::pin(async move {
+            lock_rows("users", &sorted_unique(&[actor_id, user_id])).await?;
+            let (_actor, access) = actor_access(actor_id).await?;
+            if let Err(error) = access.require("manage_users") {
+                return refuse(error);
+            }
+            guard_target_not_admin(&access, user_id).await?;
+            let Some(target) = load_user(user_id).await? else {
+                return refuse(GuardError::UserNotFound);
+            };
+            let unchanged = target.settings == settings;
+            Ok::<_, laravel::Error>((target, settings, unchanged))
         })
-    })
+        .await?;
+        Box::pin(async move {
+            if unchanged {
+                return Ok(MutationOutcome::unchanged(target));
+            }
+            let had_settings = target.settings.is_some();
+            boxed(laravel::model::update!(target { settings })).await?;
+            let has_settings = target.settings.is_some();
+            record_audit(
+                actor_id,
+                AuditEvent::UserUpdated,
+                "User",
+                user_id,
+                json!({ "user_id": user_id, "settings_present": had_settings }),
+                json!({ "user_id": user_id, "settings_present": has_settings }),
+                &context,
+            )
+            .await?;
+            Ok(MutationOutcome {
+                value: target,
+                changed: true,
+                tokens_revoked: 0,
+                audit_event: Some(AuditEvent::UserUpdated),
+            })
+        })
+        .await
+    }))
     .await
 }
 
@@ -1086,33 +1304,58 @@ pub async fn update_user(
 /// and target in id order, re-read the actor's authority, apply
 /// the permission gate, the self-edit ban and the admin
 /// reservation, and load the target.
-async fn access_mutation_prologue(
+fn access_mutation_prologue<'a>(
+    actor_id: i64,
+    user_id: i64,
+    required: &'a [&'static str],
+) -> BoxFuture<'a, laravel::Result<(ActorAccess, User)>> {
+    Box::pin(access_mutation_prologue_inner(actor_id, user_id, required))
+}
+
+async fn access_mutation_prologue_inner(
     actor_id: i64,
     user_id: i64,
     required: &[&'static str],
 ) -> laravel::Result<(ActorAccess, User)> {
-    lock_rows("users", &sorted_unique(&[actor_id, user_id])).await?;
-    let (_actor, access) = actor_access(actor_id).await?;
-    for permission in required {
-        if let Err(error) = access.require(permission) {
-            return refuse(error);
+    // Two boxed phases, like the mutations: see module docs.
+    let access = Box::pin(async move {
+        lock_rows("users", &sorted_unique(&[actor_id, user_id])).await?;
+        let (_actor, access) = actor_access(actor_id).await?;
+        for permission in required {
+            if let Err(error) = access.require(permission) {
+                return refuse(error);
+            }
         }
-    }
-    if actor_id == user_id {
-        return refuse(GuardError::SelfEdit);
-    }
-    guard_target_not_admin(&access, user_id).await?;
-    let Some(target) = load_user(user_id).await? else {
-        return refuse(GuardError::UserNotFound);
-    };
-    Ok((access, target))
+        if actor_id == user_id {
+            return refuse(GuardError::SelfEdit);
+        }
+        Ok::<_, laravel::Error>(access)
+    })
+    .await?;
+    Box::pin(async move {
+        guard_target_not_admin(&access, user_id).await?;
+        let Some(target) = load_user(user_id).await? else {
+            return refuse(GuardError::UserNotFound);
+        };
+        Ok((access, target))
+    })
+    .await
 }
 
 /// Replace a user's roles (full-sync). Added roles pass the
 /// ceiling delta; removing `admin` from the last active admin
 /// is refused. An effective change revokes the target's tokens
 /// and writes one `user.roles_changed` row.
-pub async fn sync_user_roles(
+pub fn sync_user_roles<'a>(
+    actor: &'a User,
+    context: &'a AuditContext,
+    user_id: i64,
+    role_ids: Vec<i64>,
+) -> BoxFuture<'a, laravel::Result<MutationOutcome<User>>> {
+    Box::pin(sync_user_roles_inner(actor, context, user_id, role_ids))
+}
+
+async fn sync_user_roles_inner(
     actor: &User,
     context: &AuditContext,
     user_id: i64,
@@ -1120,55 +1363,68 @@ pub async fn sync_user_roles(
 ) -> laravel::Result<MutationOutcome<User>> {
     let actor_id = actor.id;
     let context = context.clone();
-    db::transaction(async move |_| {
-        let (access, target) = access_mutation_prologue(actor_id, user_id, &["manage_users", "manage_roles"]).await?;
-        let desired = resolve_roles(&role_ids).await?;
-        let current_ids = role_ids_of_user(user_id).await?;
-        let current = names_of("roles", &current_ids).await?;
-        let desired_ids: Vec<i64> = desired.iter().map(|(id, _, _)| *id).collect();
-        if desired_ids == current_ids {
-            return Ok(MutationOutcome::unchanged(target));
-        }
-        for (id, name, permissions) in &desired {
-            if !current_ids.contains(id)
-                && let Err(error) = check_role_ceiling(&access, name, permissions)
-            {
-                return refuse(error);
+    Box::pin(db::transaction(async move |_| {
+        // Two boxed phases (guards, then writes) so neither
+        // phase's frame carries the whole mutation body;
+        // see the module docs. Early `return`s in either
+        // phase return from this transaction closure.
+        let (target, desired, current, desired_ids, unchanged) = Box::pin(async move {
+            let (access, target) =
+                access_mutation_prologue(actor_id, user_id, &["manage_users", "manage_roles"]).await?;
+            let desired = resolve_roles(&role_ids).await?;
+            let current_ids = role_ids_of_user(user_id).await?;
+            let current = names_of("roles", &current_ids).await?;
+            let desired_ids: Vec<i64> = desired.iter().map(|(id, _, _)| *id).collect();
+            let unchanged = desired_ids == current_ids;
+            for (id, name, permissions) in &desired {
+                if !current_ids.contains(id)
+                    && let Err(error) = check_role_ceiling(&access, name, permissions)
+                {
+                    return refuse(error);
+                }
             }
-        }
-        let removes_admin = current.iter().any(|(_, name)| name == ADMIN_ROLE)
-            && !desired.iter().any(|(_, name, _)| name == ADMIN_ROLE);
-        if removes_admin && target.deleted_at.is_none() {
-            ensure_last_admin_survives(user_id).await?;
-        }
+            let removes_admin = current.iter().any(|(_, name)| name == ADMIN_ROLE)
+                && !desired.iter().any(|(_, name, _)| name == ADMIN_ROLE);
+            if removes_admin && target.deleted_at.is_none() {
+                ensure_last_admin_survives(user_id).await?;
+            }
 
-        let registrar = laravel::resolve::<PermissionRegistrar>().await?;
-        registrar.for_model(&target)?.sync_roles(desired_ids.clone()).await?;
-        let tokens_revoked = revoke_tokens_of(&[user_id]).await?;
-        let (old_ids, old_names) = ids_and_names(&current);
-        let (new_ids, new_names) = ids_and_names(
-            &desired
-                .iter()
-                .map(|(id, name, _)| (*id, name.clone()))
-                .collect::<Vec<_>>(),
-        );
-        record_audit(
-            actor_id,
-            AuditEvent::UserRolesChanged,
-            "User",
-            user_id,
-            json!({ "role_ids": old_ids, "roles": old_names }),
-            json!({ "role_ids": new_ids, "roles": new_names }),
-            &context,
-        )
-        .await?;
-        Ok(MutationOutcome {
-            value: target,
-            changed: true,
-            tokens_revoked,
-            audit_event: Some(AuditEvent::UserRolesChanged),
+            Ok::<_, laravel::Error>((target, desired, current, desired_ids, unchanged))
         })
-    })
+        .await?;
+        Box::pin(async move {
+            if unchanged {
+                return Ok(MutationOutcome::unchanged(target));
+            }
+            let registrar = boxed(laravel::resolve::<PermissionRegistrar>()).await?;
+            boxed(registrar.for_model(&target)?.sync_roles(desired_ids.clone())).await?;
+            let tokens_revoked = revoke_tokens_of(&[user_id]).await?;
+            let (old_ids, old_names) = ids_and_names(&current);
+            let (new_ids, new_names) = ids_and_names(
+                &desired
+                    .iter()
+                    .map(|(id, name, _)| (*id, name.clone()))
+                    .collect::<Vec<_>>(),
+            );
+            record_audit(
+                actor_id,
+                AuditEvent::UserRolesChanged,
+                "User",
+                user_id,
+                json!({ "role_ids": old_ids, "roles": old_names }),
+                json!({ "role_ids": new_ids, "roles": new_names }),
+                &context,
+            )
+            .await?;
+            Ok(MutationOutcome {
+                value: target,
+                changed: true,
+                tokens_revoked,
+                audit_event: Some(AuditEvent::UserRolesChanged),
+            })
+        })
+        .await
+    }))
     .await
 }
 
@@ -1176,7 +1432,16 @@ pub async fn sync_user_roles(
 /// inheritance is untouched). Added permissions pass the
 /// ceiling delta. An effective change revokes the target's
 /// tokens and writes one `user.permissions_changed` row.
-pub async fn sync_user_permissions(
+pub fn sync_user_permissions<'a>(
+    actor: &'a User,
+    context: &'a AuditContext,
+    user_id: i64,
+    permission_ids: Vec<i64>,
+) -> BoxFuture<'a, laravel::Result<MutationOutcome<User>>> {
+    Box::pin(sync_user_permissions_inner(actor, context, user_id, permission_ids))
+}
+
+async fn sync_user_permissions_inner(
     actor: &User,
     context: &AuditContext,
     user_id: i64,
@@ -1184,49 +1449,59 @@ pub async fn sync_user_permissions(
 ) -> laravel::Result<MutationOutcome<User>> {
     let actor_id = actor.id;
     let context = context.clone();
-    db::transaction(async move |_| {
-        let (access, target) = access_mutation_prologue(actor_id, user_id, &["manage_users", "manage_roles"]).await?;
-        let desired = resolve_permissions(&permission_ids).await?;
-        let current_ids = direct_permission_ids_of_user(user_id).await?;
-        let current = names_of("permissions", &current_ids).await?;
-        let desired_ids: Vec<i64> = desired.iter().map(|(id, _)| *id).collect();
-        if desired_ids == current_ids {
-            return Ok(MutationOutcome::unchanged(target));
-        }
-        let added: BTreeSet<String> = desired
-            .iter()
-            .filter(|(id, _)| !current_ids.contains(id))
-            .map(|(_, name)| name.clone())
-            .collect();
-        if let Err(error) = check_permission_ceiling(&access, &added) {
-            return refuse(error);
-        }
+    Box::pin(db::transaction(async move |_| {
+        // Two boxed phases (guards, then writes) so neither
+        // phase's frame carries the whole mutation body;
+        // see the module docs. Early `return`s in either
+        // phase return from this transaction closure.
+        let (target, desired, current, desired_ids, unchanged) = Box::pin(async move {
+            let (access, target) =
+                access_mutation_prologue(actor_id, user_id, &["manage_users", "manage_roles"]).await?;
+            let desired = resolve_permissions(&permission_ids).await?;
+            let current_ids = direct_permission_ids_of_user(user_id).await?;
+            let current = names_of("permissions", &current_ids).await?;
+            let desired_ids: Vec<i64> = desired.iter().map(|(id, _)| *id).collect();
+            let unchanged = desired_ids == current_ids;
+            let added: BTreeSet<String> = desired
+                .iter()
+                .filter(|(id, _)| !current_ids.contains(id))
+                .map(|(_, name)| name.clone())
+                .collect();
+            if let Err(error) = check_permission_ceiling(&access, &added) {
+                return refuse(error);
+            }
 
-        let registrar = laravel::resolve::<PermissionRegistrar>().await?;
-        registrar
-            .for_model(&target)?
-            .sync_permissions(desired_ids.clone())
-            .await?;
-        let tokens_revoked = revoke_tokens_of(&[user_id]).await?;
-        let (old_ids, old_names) = ids_and_names(&current);
-        let (new_ids, new_names) = ids_and_names(&desired);
-        record_audit(
-            actor_id,
-            AuditEvent::UserPermissionsChanged,
-            "User",
-            user_id,
-            json!({ "permission_ids": old_ids, "permissions": old_names }),
-            json!({ "permission_ids": new_ids, "permissions": new_names }),
-            &context,
-        )
-        .await?;
-        Ok(MutationOutcome {
-            value: target,
-            changed: true,
-            tokens_revoked,
-            audit_event: Some(AuditEvent::UserPermissionsChanged),
+            Ok::<_, laravel::Error>((target, desired, current, desired_ids, unchanged))
         })
-    })
+        .await?;
+        Box::pin(async move {
+            if unchanged {
+                return Ok(MutationOutcome::unchanged(target));
+            }
+            let registrar = boxed(laravel::resolve::<PermissionRegistrar>()).await?;
+            boxed(registrar.for_model(&target)?.sync_permissions(desired_ids.clone())).await?;
+            let tokens_revoked = revoke_tokens_of(&[user_id]).await?;
+            let (old_ids, old_names) = ids_and_names(&current);
+            let (new_ids, new_names) = ids_and_names(&desired);
+            record_audit(
+                actor_id,
+                AuditEvent::UserPermissionsChanged,
+                "User",
+                user_id,
+                json!({ "permission_ids": old_ids, "permissions": old_names }),
+                json!({ "permission_ids": new_ids, "permissions": new_names }),
+                &context,
+            )
+            .await?;
+            Ok(MutationOutcome {
+                value: target,
+                changed: true,
+                tokens_revoked,
+                audit_event: Some(AuditEvent::UserPermissionsChanged),
+            })
+        })
+        .await
+    }))
     .await
 }
 
@@ -1234,7 +1509,16 @@ pub async fn sync_user_permissions(
 /// `responsible | staff` and primary). Membership is scope, so
 /// an effective change revokes the target's tokens and writes
 /// one `user.units_changed` row.
-pub async fn sync_user_units(
+pub fn sync_user_units<'a>(
+    actor: &'a User,
+    context: &'a AuditContext,
+    user_id: i64,
+    memberships: Vec<UnitMembership>,
+) -> BoxFuture<'a, laravel::Result<MutationOutcome<User>>> {
+    Box::pin(sync_user_units_inner(actor, context, user_id, memberships))
+}
+
+async fn sync_user_units_inner(
     actor: &User,
     context: &AuditContext,
     user_id: i64,
@@ -1242,42 +1526,53 @@ pub async fn sync_user_units(
 ) -> laravel::Result<MutationOutcome<User>> {
     let actor_id = actor.id;
     let context = context.clone();
-    db::transaction(async move |_| {
-        let (_access, target) = access_mutation_prologue(actor_id, user_id, &["manage_users"]).await?;
-        let current = current_memberships(user_id).await?;
-        let current_primary = current.iter().find(|m| m.is_primary).map(|m| m.unit_id);
-        let desired = match resolve_memberships(&memberships, current_primary) {
-            Ok(desired) => desired,
-            Err(error) => return refuse(error),
-        };
-        ensure_units_exist(&desired).await?;
-        let mut current_sorted = current.clone();
-        let mut desired_sorted = desired.clone();
-        current_sorted.sort_by_key(|m| m.unit_id);
-        desired_sorted.sort_by_key(|m| m.unit_id);
-        if current_sorted == desired_sorted {
-            return Ok(MutationOutcome::unchanged(target));
-        }
-
-        write_memberships(&target, &current, &desired).await?;
-        let tokens_revoked = revoke_tokens_of(&[user_id]).await?;
-        record_audit(
-            actor_id,
-            AuditEvent::UserUnitsChanged,
-            "User",
-            user_id,
-            json!({ "unit_memberships": memberships_json(&current_sorted) }),
-            json!({ "unit_memberships": memberships_json(&desired_sorted) }),
-            &context,
-        )
-        .await?;
-        Ok(MutationOutcome {
-            value: target,
-            changed: true,
-            tokens_revoked,
-            audit_event: Some(AuditEvent::UserUnitsChanged),
+    Box::pin(db::transaction(async move |_| {
+        // Two boxed phases (guards, then writes) so neither
+        // phase's frame carries the whole mutation body;
+        // see the module docs. Early `return`s in either
+        // phase return from this transaction closure.
+        let (target, current, desired, current_sorted, desired_sorted, unchanged) = Box::pin(async move {
+            let (_access, target) = access_mutation_prologue(actor_id, user_id, &["manage_users"]).await?;
+            let current = current_memberships(user_id).await?;
+            let current_primary = current.iter().find(|m| m.is_primary).map(|m| m.unit_id);
+            let desired = match resolve_memberships(&memberships, current_primary) {
+                Ok(desired) => desired,
+                Err(error) => return refuse(error),
+            };
+            ensure_units_exist(&desired).await?;
+            let mut current_sorted = current.clone();
+            let mut desired_sorted = desired.clone();
+            current_sorted.sort_by_key(|m| m.unit_id);
+            desired_sorted.sort_by_key(|m| m.unit_id);
+            let unchanged = current_sorted == desired_sorted;
+            Ok::<_, laravel::Error>((target, current, desired, current_sorted, desired_sorted, unchanged))
         })
-    })
+        .await?;
+        Box::pin(async move {
+            if unchanged {
+                return Ok(MutationOutcome::unchanged(target));
+            }
+            write_memberships(&target, &current, &desired).await?;
+            let tokens_revoked = revoke_tokens_of(&[user_id]).await?;
+            record_audit(
+                actor_id,
+                AuditEvent::UserUnitsChanged,
+                "User",
+                user_id,
+                json!({ "unit_memberships": memberships_json(&current_sorted) }),
+                json!({ "unit_memberships": memberships_json(&desired_sorted) }),
+                &context,
+            )
+            .await?;
+            Ok(MutationOutcome {
+                value: target,
+                changed: true,
+                tokens_revoked,
+                audit_event: Some(AuditEvent::UserUnitsChanged),
+            })
+        })
+        .await
+    }))
     .await
 }
 
@@ -1287,7 +1582,16 @@ pub async fn sync_user_units(
 /// of one's own password is not access self-edit and stays
 /// possible for an admin; the self-service change flow is
 /// separate.
-pub async fn reset_user_password(
+pub fn reset_user_password<'a>(
+    actor: &'a User,
+    context: &'a AuditContext,
+    user_id: i64,
+    new_password: &'a str,
+) -> BoxFuture<'a, laravel::Result<MutationOutcome<User>>> {
+    Box::pin(reset_user_password_inner(actor, context, user_id, new_password))
+}
+
+async fn reset_user_password_inner(
     actor: &User,
     context: &AuditContext,
     user_id: i64,
@@ -1296,47 +1600,56 @@ pub async fn reset_user_password(
     if let Err(error) = validate_password(new_password) {
         return refuse(error);
     }
-    let password_hash = laravel::hash::make(new_password).await?;
+    let password_hash = boxed(laravel::hash::make(new_password)).await?;
     let actor_id = actor.id;
     let context = context.clone();
-    db::transaction(async move |_| {
-        lock_rows("users", &sorted_unique(&[actor_id, user_id])).await?;
-        let (_actor, access) = actor_access(actor_id).await?;
-        if let Err(error) = access.require("manage_users") {
-            return refuse(error);
-        }
-        guard_target_not_admin(&access, user_id).await?;
-        let Some(target) = load_user(user_id).await? else {
-            return refuse(GuardError::UserNotFound);
-        };
-        let had_flag = target.must_change_password;
-        db::table("users")
-            .filter(col("id").eq(user_id))
-            .update(values! {
+    Box::pin(db::transaction(async move |_| {
+        // Two boxed phases (guards, then writes) so neither
+        // phase's frame carries the whole mutation body;
+        // see the module docs. Early `return`s in either
+        // phase return from this transaction closure.
+        let target = Box::pin(async move {
+            lock_rows("users", &sorted_unique(&[actor_id, user_id])).await?;
+            let (_actor, access) = actor_access(actor_id).await?;
+            if let Err(error) = access.require("manage_users") {
+                return refuse(error);
+            }
+            guard_target_not_admin(&access, user_id).await?;
+            let Some(target) = load_user(user_id).await? else {
+                return refuse(GuardError::UserNotFound);
+            };
+            Ok::<_, laravel::Error>(target)
+        })
+        .await?;
+        Box::pin(async move {
+            let had_flag = target.must_change_password;
+            boxed(db::table("users").filter(col("id").eq(user_id)).update(values! {
                 password: String::from(password_hash),
                 must_change_password: true,
                 updated_at: laravel::now(),
-            })
+            }))
             .await?;
-        let tokens_revoked = revoke_tokens_of(&[user_id]).await?;
-        record_audit(
-            actor_id,
-            AuditEvent::UserPasswordReset,
-            "User",
-            user_id,
-            json!({ "user_id": user_id, "must_change_password": had_flag }),
-            json!({ "user_id": user_id, "must_change_password": true }),
-            &context,
-        )
-        .await?;
-        let target = load_user(user_id).await?.unwrap_or(target);
-        Ok(MutationOutcome {
-            value: target,
-            changed: true,
-            tokens_revoked,
-            audit_event: Some(AuditEvent::UserPasswordReset),
+            let tokens_revoked = revoke_tokens_of(&[user_id]).await?;
+            record_audit(
+                actor_id,
+                AuditEvent::UserPasswordReset,
+                "User",
+                user_id,
+                json!({ "user_id": user_id, "must_change_password": had_flag }),
+                json!({ "user_id": user_id, "must_change_password": true }),
+                &context,
+            )
+            .await?;
+            let target = load_user(user_id).await?.unwrap_or(target);
+            Ok(MutationOutcome {
+                value: target,
+                changed: true,
+                tokens_revoked,
+                audit_event: Some(AuditEvent::UserPasswordReset),
+            })
         })
-    })
+        .await
+    }))
     .await
 }
 
@@ -1345,49 +1658,66 @@ pub async fn reset_user_password(
 /// deleted here too, in the same transaction, with one
 /// `user.deactivated` row. Self-deactivation and deactivating
 /// the last active admin are refused.
-pub async fn deactivate_user(
+pub fn deactivate_user<'a>(
+    actor: &'a User,
+    context: &'a AuditContext,
+    user_id: i64,
+) -> BoxFuture<'a, laravel::Result<MutationOutcome<User>>> {
+    Box::pin(deactivate_user_inner(actor, context, user_id))
+}
+
+async fn deactivate_user_inner(
     actor: &User,
     context: &AuditContext,
     user_id: i64,
 ) -> laravel::Result<MutationOutcome<User>> {
     let actor_id = actor.id;
     let context = context.clone();
-    db::transaction(async move |_| {
-        let (_access, target) = access_mutation_prologue(actor_id, user_id, &["manage_users"]).await?;
-        if target.deleted_at.is_some() {
-            return refuse(GuardError::Conflict {
-                message: "این حساب از قبل غیرفعال است.",
-            });
-        }
-        if user_holds_admin(user_id).await? {
-            ensure_last_admin_survives(user_id).await?;
-        }
-        db::table("users")
-            .filter(col("id").eq(user_id))
-            .update(values! {
+    Box::pin(db::transaction(async move |_| {
+        // Two boxed phases (guards, then writes) so neither
+        // phase's frame carries the whole mutation body;
+        // see the module docs. Early `return`s in either
+        // phase return from this transaction closure.
+        let target = Box::pin(async move {
+            let (_access, target) = access_mutation_prologue(actor_id, user_id, &["manage_users"]).await?;
+            if target.deleted_at.is_some() {
+                return refuse(GuardError::Conflict {
+                    message: "این حساب از قبل غیرفعال است.",
+                });
+            }
+            if user_holds_admin(user_id).await? {
+                ensure_last_admin_survives(user_id).await?;
+            }
+            Ok::<_, laravel::Error>(target)
+        })
+        .await?;
+        Box::pin(async move {
+            boxed(db::table("users").filter(col("id").eq(user_id)).update(values! {
                 deleted_at: laravel::now(),
                 updated_at: laravel::now(),
-            })
+            }))
             .await?;
-        let tokens_revoked = revoke_tokens_of(&[user_id]).await?;
-        record_audit(
-            actor_id,
-            AuditEvent::UserDeactivated,
-            "User",
-            user_id,
-            json!({ "user_id": user_id, "active": true }),
-            json!({ "user_id": user_id, "active": false }),
-            &context,
-        )
-        .await?;
-        let target = load_user(user_id).await?.unwrap_or(target);
-        Ok(MutationOutcome {
-            value: target,
-            changed: true,
-            tokens_revoked,
-            audit_event: Some(AuditEvent::UserDeactivated),
+            let tokens_revoked = revoke_tokens_of(&[user_id]).await?;
+            record_audit(
+                actor_id,
+                AuditEvent::UserDeactivated,
+                "User",
+                user_id,
+                json!({ "user_id": user_id, "active": true }),
+                json!({ "user_id": user_id, "active": false }),
+                &context,
+            )
+            .await?;
+            let target = load_user(user_id).await?.unwrap_or(target);
+            Ok(MutationOutcome {
+                value: target,
+                changed: true,
+                tokens_revoked,
+                audit_event: Some(AuditEvent::UserDeactivated),
+            })
         })
-    })
+        .await
+    }))
     .await
 }
 
@@ -1395,54 +1725,71 @@ pub async fn deactivate_user(
 /// deactivation deleted them, and any stray token rows are
 /// deleted here instead of becoming usable again. One
 /// `user.restored` row.
-pub async fn restore_user(
+pub fn restore_user<'a>(
+    actor: &'a User,
+    context: &'a AuditContext,
+    user_id: i64,
+) -> BoxFuture<'a, laravel::Result<MutationOutcome<User>>> {
+    Box::pin(restore_user_inner(actor, context, user_id))
+}
+
+async fn restore_user_inner(
     actor: &User,
     context: &AuditContext,
     user_id: i64,
 ) -> laravel::Result<MutationOutcome<User>> {
     let actor_id = actor.id;
     let context = context.clone();
-    db::transaction(async move |_| {
-        lock_rows("users", &sorted_unique(&[actor_id, user_id])).await?;
-        let (_actor, access) = actor_access(actor_id).await?;
-        if let Err(error) = access.require("manage_users") {
-            return refuse(error);
-        }
-        guard_target_not_admin(&access, user_id).await?;
-        let Some(target) = load_user(user_id).await? else {
-            return refuse(GuardError::UserNotFound);
-        };
-        if target.deleted_at.is_none() {
-            return refuse(GuardError::Conflict {
-                message: "این حساب فعال است و نیازی به بازیابی ندارد.",
-            });
-        }
-        db::table("users")
-            .filter(col("id").eq(user_id))
-            .update(values! {
+    Box::pin(db::transaction(async move |_| {
+        // Two boxed phases (guards, then writes) so neither
+        // phase's frame carries the whole mutation body;
+        // see the module docs. Early `return`s in either
+        // phase return from this transaction closure.
+        let target = Box::pin(async move {
+            lock_rows("users", &sorted_unique(&[actor_id, user_id])).await?;
+            let (_actor, access) = actor_access(actor_id).await?;
+            if let Err(error) = access.require("manage_users") {
+                return refuse(error);
+            }
+            guard_target_not_admin(&access, user_id).await?;
+            let Some(target) = load_user(user_id).await? else {
+                return refuse(GuardError::UserNotFound);
+            };
+            if target.deleted_at.is_none() {
+                return refuse(GuardError::Conflict {
+                    message: "این حساب فعال است و نیازی به بازیابی ندارد.",
+                });
+            }
+            Ok::<_, laravel::Error>(target)
+        })
+        .await?;
+        Box::pin(async move {
+            boxed(db::table("users").filter(col("id").eq(user_id)).update(values! {
                 deleted_at: Option::<laravel::time::Timestamp>::None,
                 updated_at: laravel::now(),
-            })
+            }))
             .await?;
-        let tokens_revoked = revoke_tokens_of(&[user_id]).await?;
-        record_audit(
-            actor_id,
-            AuditEvent::UserRestored,
-            "User",
-            user_id,
-            json!({ "user_id": user_id, "active": false }),
-            json!({ "user_id": user_id, "active": true }),
-            &context,
-        )
-        .await?;
-        let target = load_user(user_id).await?.unwrap_or(target);
-        Ok(MutationOutcome {
-            value: target,
-            changed: true,
-            tokens_revoked,
-            audit_event: Some(AuditEvent::UserRestored),
+            let tokens_revoked = revoke_tokens_of(&[user_id]).await?;
+            record_audit(
+                actor_id,
+                AuditEvent::UserRestored,
+                "User",
+                user_id,
+                json!({ "user_id": user_id, "active": false }),
+                json!({ "user_id": user_id, "active": true }),
+                &context,
+            )
+            .await?;
+            let target = load_user(user_id).await?.unwrap_or(target);
+            Ok(MutationOutcome {
+                value: target,
+                changed: true,
+                tokens_revoked,
+                audit_event: Some(AuditEvent::UserRestored),
+            })
         })
-    })
+        .await
+    }))
     .await
 }
 
@@ -1466,21 +1813,35 @@ pub struct PermissionInput {
     pub label: Option<String>,
 }
 
-async fn named_row_state(table: &str, id: i64) -> laravel::Result<Option<(String, Option<String>)>> {
-    let guard: Option<String> = db::table(table).filter(col("id").eq(id)).value("guard_name").await?;
+/// A role/permission row's name and label, `None` when the
+/// row is missing or under another guard.
+type NamedRowState = Option<(String, Option<String>)>;
+
+fn named_row_state<'a>(table: &'a str, id: i64) -> BoxFuture<'a, laravel::Result<NamedRowState>> {
+    Box::pin(named_row_state_inner(table, id))
+}
+
+async fn named_row_state_inner(table: &str, id: i64) -> laravel::Result<NamedRowState> {
+    let guard: Option<String> = boxed(db::table(table).filter(col("id").eq(id)).value("guard_name")).await?;
     if guard.as_deref() != Some(GUARD) {
         return Ok(None);
     }
-    let name: Option<String> = db::table(table).filter(col("id").eq(id)).value("name").await?;
-    let label: Option<String> = db::table(table).filter(col("id").eq(id)).value("label").await?;
+    let name: Option<String> = boxed(db::table(table).filter(col("id").eq(id)).value("name")).await?;
+    let label: Option<String> = boxed(db::table(table).filter(col("id").eq(id)).value("label")).await?;
     Ok(name.map(|name| (name, label)))
 }
 
-async fn name_taken(table: &str, name: &str, except_id: Option<i64>) -> laravel::Result<bool> {
-    let ids: Vec<i64> = db::table(table)
-        .filter(col("name").eq(name.to_string()) & col("guard_name").eq(GUARD))
-        .pluck("id")
-        .await?;
+fn name_taken<'a>(table: &'a str, name: &'a str, except_id: Option<i64>) -> BoxFuture<'a, laravel::Result<bool>> {
+    Box::pin(name_taken_inner(table, name, except_id))
+}
+
+async fn name_taken_inner(table: &str, name: &str, except_id: Option<i64>) -> laravel::Result<bool> {
+    let ids: Vec<i64> = boxed(
+        db::table(table)
+            .filter(col("name").eq(name.to_string()) & col("guard_name").eq(GUARD))
+            .pluck("id"),
+    )
+    .await?;
     Ok(ids.iter().any(|id| Some(*id) != except_id))
 }
 
@@ -1489,75 +1850,97 @@ async fn name_taken(table: &str, name: &str, except_id: Option<i64>) -> laravel:
 /// permission must pass the ceiling (all of them are additions
 /// against an empty current set). One `role.created` row; no
 /// holders exist yet, so nothing is revoked.
-pub async fn create_role(
+pub fn create_role<'a>(
+    actor: &'a User,
+    context: &'a AuditContext,
+    input: RoleInput,
+) -> BoxFuture<'a, laravel::Result<MutationOutcome<Role>>> {
+    Box::pin(create_role_inner(actor, context, input))
+}
+
+async fn create_role_inner(
     actor: &User,
     context: &AuditContext,
     input: RoleInput,
 ) -> laravel::Result<MutationOutcome<Role>> {
     let actor_id = actor.id;
     let context = context.clone();
-    db::transaction(async move |_| {
-        lock_rows("users", &[actor_id]).await?;
-        let (_actor, access) = actor_access(actor_id).await?;
-        if let Err(error) = access.require("manage_roles") {
-            return refuse(error);
-        }
-        let name = match validate_name(&input.name) {
-            Ok(name) => name,
-            Err(error) => return refuse(error),
-        };
-        if name == ADMIN_ROLE && !access.is_admin {
-            return refuse(GuardError::AdminReserved);
-        }
-        if name_taken("roles", &name, None).await? {
-            return refuse(GuardError::Conflict {
-                message: "نقشی با این نام از قبل وجود دارد.",
-            });
-        }
-        let permissions = resolve_permissions(&input.permission_ids).await?;
-        let added: BTreeSet<String> = permissions.iter().map(|(_, name)| name.clone()).collect();
-        if let Err(error) = check_permission_ceiling(&access, &added) {
-            return refuse(error);
-        }
-        let label = normalize_label(input.label);
+    Box::pin(db::transaction(async move |_| {
+        // Two boxed phases (guards, then writes) so neither
+        // phase's frame carries the whole mutation body;
+        // see the module docs. Early `return`s in either
+        // phase return from this transaction closure.
+        let (name, label, permissions) = Box::pin(async move {
+            lock_rows("users", &[actor_id]).await?;
+            let (_actor, access) = actor_access(actor_id).await?;
+            if let Err(error) = access.require("manage_roles") {
+                return refuse(error);
+            }
+            let name = match validate_name(&input.name) {
+                Ok(name) => name,
+                Err(error) => return refuse(error),
+            };
+            if name == ADMIN_ROLE && !access.is_admin {
+                return refuse(GuardError::AdminReserved);
+            }
+            if name_taken("roles", &name, None).await? {
+                return refuse(GuardError::Conflict {
+                    message: "نقشی با این نام از قبل وجود دارد.",
+                });
+            }
+            let permissions = resolve_permissions(&input.permission_ids).await?;
+            let added: BTreeSet<String> = permissions.iter().map(|(_, name)| name.clone()).collect();
+            if let Err(error) = check_permission_ceiling(&access, &added) {
+                return refuse(error);
+            }
+            let label = normalize_label(input.label);
 
-        let registrar = laravel::resolve::<PermissionRegistrar>().await?;
-        let role = registrar.create_role(&name, GUARD, None).await?;
-        db::table("roles")
-            .filter(col("id").eq(role.id))
-            .update(values! { label: label.clone() })
-            .await?;
-        if !permissions.is_empty() {
-            registrar
-                .role(&role)
-                .await?
-                .sync_permissions(permissions.iter().map(|(id, _)| *id).collect::<Vec<_>>())
-                .await?;
-        }
-        let (permission_ids, permission_names) = ids_and_names(&permissions);
-        record_audit(
-            actor_id,
-            AuditEvent::RoleCreated,
-            "Role",
-            role.id,
-            json!({}),
-            json!({
-                "role_id": role.id,
-                "name": name,
-                "label_present": label.is_some(),
-                "permission_ids": permission_ids,
-                "permissions": permission_names,
-            }),
-            &context,
-        )
-        .await?;
-        Ok(MutationOutcome {
-            value: role,
-            changed: true,
-            tokens_revoked: 0,
-            audit_event: Some(AuditEvent::RoleCreated),
+            Ok::<_, laravel::Error>((name, label, permissions))
         })
-    })
+        .await?;
+        Box::pin(async move {
+            let registrar = boxed(laravel::resolve::<PermissionRegistrar>()).await?;
+            let role = boxed(registrar.create_role(&name, GUARD, None)).await?;
+            boxed(
+                db::table("roles")
+                    .filter(col("id").eq(role.id))
+                    .update(values! { label: label.clone() }),
+            )
+            .await?;
+            if !permissions.is_empty() {
+                boxed(
+                    boxed(registrar.role(&role))
+                        .await?
+                        .sync_permissions(permissions.iter().map(|(id, _)| *id).collect::<Vec<_>>()),
+                )
+                .await?;
+            }
+            let (permission_ids, permission_names) = ids_and_names(&permissions);
+            record_audit(
+                actor_id,
+                AuditEvent::RoleCreated,
+                "Role",
+                role.id,
+                json!({}),
+                json!({
+                    "role_id": role.id,
+                    "name": name,
+                    "label_present": label.is_some(),
+                    "permission_ids": permission_ids,
+                    "permissions": permission_names,
+                }),
+                &context,
+            )
+            .await?;
+            Ok(MutationOutcome {
+                value: role,
+                changed: true,
+                tokens_revoked: 0,
+                audit_event: Some(AuditEvent::RoleCreated),
+            })
+        })
+        .await
+    }))
     .await
 }
 
@@ -1568,7 +1951,16 @@ pub async fn create_role(
 /// keeping permissions above the actor's ceiling is allowed.
 /// Only a permission-set change revokes holders' tokens; a
 /// rename/label edit is neutral. One `role.updated` row.
-pub async fn update_role(
+pub fn update_role<'a>(
+    actor: &'a User,
+    context: &'a AuditContext,
+    role_id: i64,
+    input: RoleInput,
+) -> BoxFuture<'a, laravel::Result<MutationOutcome<Role>>> {
+    Box::pin(update_role_inner(actor, context, role_id, input))
+}
+
+async fn update_role_inner(
     actor: &User,
     context: &AuditContext,
     role_id: i64,
@@ -1576,122 +1968,150 @@ pub async fn update_role(
 ) -> laravel::Result<MutationOutcome<Role>> {
     let actor_id = actor.id;
     let context = context.clone();
-    db::transaction(async move |_| {
-        lock_rows("users", &[actor_id]).await?;
-        lock_rows("roles", &[role_id]).await?;
-        let (_actor, access) = actor_access(actor_id).await?;
-        if let Err(error) = access.require("manage_roles") {
-            return refuse(error);
-        }
-        let Some((current_name, current_label)) = named_row_state("roles", role_id).await? else {
-            return refuse(GuardError::RoleNotFound);
-        };
-        if current_name == ADMIN_ROLE && !access.is_admin {
-            return refuse(GuardError::AdminReserved);
-        }
-        let name = match validate_name(&input.name) {
-            Ok(name) => name,
-            Err(error) => return refuse(error),
-        };
-        if current_name == ADMIN_ROLE && name != ADMIN_ROLE {
-            return refuse(GuardError::ReservedName { name: current_name });
-        }
-        if name == ADMIN_ROLE && current_name != ADMIN_ROLE {
-            return refuse(if access.is_admin {
-                GuardError::ReservedName { name }
-            } else {
-                GuardError::AdminReserved
-            });
-        }
-        if name_taken("roles", &name, Some(role_id)).await? {
-            return refuse(GuardError::Conflict {
-                message: "نقشی با این نام از قبل وجود دارد.",
-            });
-        }
-        let label = normalize_label(input.label);
-        let desired_permissions = resolve_permissions(&input.permission_ids).await?;
-        let current_permission_ids = permission_ids_of_role(role_id).await?;
-        let current_permissions = names_of("permissions", &current_permission_ids).await?;
-        let desired_permission_ids: Vec<i64> = desired_permissions.iter().map(|(id, _)| *id).collect();
-        let permissions_changed = desired_permission_ids != current_permission_ids;
-        if permissions_changed {
-            let added: BTreeSet<String> = desired_permissions
-                .iter()
-                .filter(|(id, _)| !current_permission_ids.contains(id))
-                .map(|(_, name)| name.clone())
-                .collect();
-            if let Err(error) = check_permission_ceiling(&access, &added) {
+    Box::pin(db::transaction(async move |_| {
+        // Two boxed phases (guards, then writes) so neither
+        // phase's frame carries the whole mutation body;
+        // see the module docs. Early `return`s in either
+        // phase return from this transaction closure.
+        let (
+            current_name,
+            current_label,
+            name,
+            label,
+            desired_permissions,
+            current_permissions,
+            desired_permission_ids,
+            permissions_changed,
+        ) = Box::pin(async move {
+            lock_rows("users", &[actor_id]).await?;
+            lock_rows("roles", &[role_id]).await?;
+            let (_actor, access) = actor_access(actor_id).await?;
+            if let Err(error) = access.require("manage_roles") {
                 return refuse(error);
             }
-            if current_name == ADMIN_ROLE {
-                for reserved in RESERVED_PERMISSIONS {
-                    if !desired_permissions.iter().any(|(_, name)| name == reserved) {
-                        return refuse(GuardError::ReservedName {
-                            name: reserved.to_string(),
-                        });
+            let Some((current_name, current_label)) = named_row_state("roles", role_id).await? else {
+                return refuse(GuardError::RoleNotFound);
+            };
+            if current_name == ADMIN_ROLE && !access.is_admin {
+                return refuse(GuardError::AdminReserved);
+            }
+            let name = match validate_name(&input.name) {
+                Ok(name) => name,
+                Err(error) => return refuse(error),
+            };
+            if current_name == ADMIN_ROLE && name != ADMIN_ROLE {
+                return refuse(GuardError::ReservedName { name: current_name });
+            }
+            if name == ADMIN_ROLE && current_name != ADMIN_ROLE {
+                return refuse(if access.is_admin {
+                    GuardError::ReservedName { name }
+                } else {
+                    GuardError::AdminReserved
+                });
+            }
+            if name_taken("roles", &name, Some(role_id)).await? {
+                return refuse(GuardError::Conflict {
+                    message: "نقشی با این نام از قبل وجود دارد.",
+                });
+            }
+            let label = normalize_label(input.label);
+            let desired_permissions = resolve_permissions(&input.permission_ids).await?;
+            let current_permission_ids = permission_ids_of_role(role_id).await?;
+            let current_permissions = names_of("permissions", &current_permission_ids).await?;
+            let desired_permission_ids: Vec<i64> = desired_permissions.iter().map(|(id, _)| *id).collect();
+            let permissions_changed = desired_permission_ids != current_permission_ids;
+            if permissions_changed {
+                let added: BTreeSet<String> = desired_permissions
+                    .iter()
+                    .filter(|(id, _)| !current_permission_ids.contains(id))
+                    .map(|(_, name)| name.clone())
+                    .collect();
+                if let Err(error) = check_permission_ceiling(&access, &added) {
+                    return refuse(error);
+                }
+                if current_name == ADMIN_ROLE {
+                    for reserved in RESERVED_PERMISSIONS {
+                        if !desired_permissions.iter().any(|(_, name)| name == reserved) {
+                            return refuse(GuardError::ReservedName {
+                                name: reserved.to_string(),
+                            });
+                        }
                     }
                 }
             }
-        }
 
-        let registrar = laravel::resolve::<PermissionRegistrar>().await?;
-        let role = registrar.find_role(role_id, GUARD, None).await?;
-        if name == current_name && label == current_label && !permissions_changed {
-            return Ok(MutationOutcome::unchanged(role));
-        }
+            Ok::<_, laravel::Error>((
+                current_name,
+                current_label,
+                name,
+                label,
+                desired_permissions,
+                current_permissions,
+                desired_permission_ids,
+                permissions_changed,
+            ))
+        })
+        .await?;
+        Box::pin(async move {
+            let registrar = boxed(laravel::resolve::<PermissionRegistrar>()).await?;
+            let role = boxed(registrar.find_role(role_id, GUARD, None)).await?;
+            if name == current_name && label == current_label && !permissions_changed {
+                return Ok(MutationOutcome::unchanged(role));
+            }
 
-        if name != current_name || label != current_label {
-            db::table("roles")
-                .filter(col("id").eq(role_id))
-                .update(values! {
+            if name != current_name || label != current_label {
+                boxed(db::table("roles").filter(col("id").eq(role_id)).update(values! {
                     name: name.clone(),
                     label: label.clone(),
                     updated_at: laravel::now(),
-                })
+                }))
                 .await?;
-        }
-        let mut tokens_revoked = 0;
-        if permissions_changed {
-            let holders = role_holder_ids(role_id).await?;
-            registrar
-                .role(&role)
-                .await?
-                .sync_permissions(desired_permission_ids.clone())
+            }
+            let mut tokens_revoked = 0;
+            if permissions_changed {
+                let holders = role_holder_ids(role_id).await?;
+                boxed(
+                    boxed(registrar.role(&role))
+                        .await?
+                        .sync_permissions(desired_permission_ids.clone()),
+                )
                 .await?;
-            tokens_revoked = revoke_tokens_of(&holders).await?;
-        }
-        let (old_ids, old_names) = ids_and_names(&current_permissions);
-        let (new_ids, new_names) = ids_and_names(&desired_permissions);
-        record_audit(
-            actor_id,
-            AuditEvent::RoleUpdated,
-            "Role",
-            role_id,
-            json!({
-                "role_id": role_id,
-                "name": current_name,
-                "label_present": current_label.is_some(),
-                "permission_ids": old_ids,
-                "permissions": old_names,
-            }),
-            json!({
-                "role_id": role_id,
-                "name": name,
-                "label_present": label.is_some(),
-                "permission_ids": new_ids,
-                "permissions": new_names,
-            }),
-            &context,
-        )
-        .await?;
-        let role = registrar.find_role(role_id, GUARD, None).await?;
-        Ok(MutationOutcome {
-            value: role,
-            changed: true,
-            tokens_revoked,
-            audit_event: Some(AuditEvent::RoleUpdated),
+                tokens_revoked = revoke_tokens_of(&holders).await?;
+            }
+            let (old_ids, old_names) = ids_and_names(&current_permissions);
+            let (new_ids, new_names) = ids_and_names(&desired_permissions);
+            record_audit(
+                actor_id,
+                AuditEvent::RoleUpdated,
+                "Role",
+                role_id,
+                json!({
+                    "role_id": role_id,
+                    "name": current_name,
+                    "label_present": current_label.is_some(),
+                    "permission_ids": old_ids,
+                    "permissions": old_names,
+                }),
+                json!({
+                    "role_id": role_id,
+                    "name": name,
+                    "label_present": label.is_some(),
+                    "permission_ids": new_ids,
+                    "permissions": new_names,
+                }),
+                &context,
+            )
+            .await?;
+            let role = boxed(registrar.find_role(role_id, GUARD, None)).await?;
+            Ok(MutationOutcome {
+                value: role,
+                changed: true,
+                tokens_revoked,
+                audit_event: Some(AuditEvent::RoleUpdated),
+            })
         })
-    })
+        .await
+    }))
     .await
 }
 
@@ -1699,116 +2119,156 @@ pub async fn update_role(
 /// (a non-admin is refused by the reservation first). Holders
 /// lose the role's permissions, so their tokens are revoked in
 /// the same transaction. One `role.deleted` row.
-pub async fn delete_role(actor: &User, context: &AuditContext, role_id: i64) -> laravel::Result<MutationOutcome<()>> {
+pub fn delete_role<'a>(
+    actor: &'a User,
+    context: &'a AuditContext,
+    role_id: i64,
+) -> BoxFuture<'a, laravel::Result<MutationOutcome<()>>> {
+    Box::pin(delete_role_inner(actor, context, role_id))
+}
+
+async fn delete_role_inner(actor: &User, context: &AuditContext, role_id: i64) -> laravel::Result<MutationOutcome<()>> {
     let actor_id = actor.id;
     let context = context.clone();
-    db::transaction(async move |_| {
-        lock_rows("users", &[actor_id]).await?;
-        lock_rows("roles", &[role_id]).await?;
-        let (_actor, access) = actor_access(actor_id).await?;
-        if let Err(error) = access.require("manage_roles") {
-            return refuse(error);
-        }
-        let Some((name, label)) = named_row_state("roles", role_id).await? else {
-            return refuse(GuardError::RoleNotFound);
-        };
-        if name == ADMIN_ROLE {
-            return refuse(if access.is_admin {
-                GuardError::ReservedName { name }
-            } else {
-                GuardError::AdminReserved
-            });
-        }
-        let permission_ids = permission_ids_of_role(role_id).await?;
-        let permissions = names_of("permissions", &permission_ids).await?;
-        let holders = role_holder_ids(role_id).await?;
+    Box::pin(db::transaction(async move |_| {
+        // Two boxed phases (guards, then writes) so neither
+        // phase's frame carries the whole mutation body;
+        // see the module docs. Early `return`s in either
+        // phase return from this transaction closure.
+        let (name, label, permissions, holders) = Box::pin(async move {
+            lock_rows("users", &[actor_id]).await?;
+            lock_rows("roles", &[role_id]).await?;
+            let (_actor, access) = actor_access(actor_id).await?;
+            if let Err(error) = access.require("manage_roles") {
+                return refuse(error);
+            }
+            let Some((name, label)) = named_row_state("roles", role_id).await? else {
+                return refuse(GuardError::RoleNotFound);
+            };
+            if name == ADMIN_ROLE {
+                return refuse(if access.is_admin {
+                    GuardError::ReservedName { name }
+                } else {
+                    GuardError::AdminReserved
+                });
+            }
+            let permission_ids = permission_ids_of_role(role_id).await?;
+            let permissions = names_of("permissions", &permission_ids).await?;
+            let holders = role_holder_ids(role_id).await?;
 
-        let registrar = laravel::resolve::<PermissionRegistrar>().await?;
-        let role = registrar.find_role(role_id, GUARD, None).await?;
-        registrar.delete_role(&role).await?;
-        let tokens_revoked = revoke_tokens_of(&holders).await?;
-        let (permission_ids, permission_names) = ids_and_names(&permissions);
-        record_audit(
-            actor_id,
-            AuditEvent::RoleDeleted,
-            "Role",
-            role_id,
-            json!({
-                "role_id": role_id,
-                "name": name,
-                "label_present": label.is_some(),
-                "permission_ids": permission_ids,
-                "permissions": permission_names,
-                "holder_user_ids": holders,
-            }),
-            json!({}),
-            &context,
-        )
-        .await?;
-        Ok(MutationOutcome {
-            value: (),
-            changed: true,
-            tokens_revoked,
-            audit_event: Some(AuditEvent::RoleDeleted),
+            Ok::<_, laravel::Error>((name, label, permissions, holders))
         })
-    })
+        .await?;
+        Box::pin(async move {
+            let registrar = boxed(laravel::resolve::<PermissionRegistrar>()).await?;
+            let role = boxed(registrar.find_role(role_id, GUARD, None)).await?;
+            boxed(registrar.delete_role(&role)).await?;
+            let tokens_revoked = revoke_tokens_of(&holders).await?;
+            let (permission_ids, permission_names) = ids_and_names(&permissions);
+            record_audit(
+                actor_id,
+                AuditEvent::RoleDeleted,
+                "Role",
+                role_id,
+                json!({
+                    "role_id": role_id,
+                    "name": name,
+                    "label_present": label.is_some(),
+                    "permission_ids": permission_ids,
+                    "permissions": permission_names,
+                    "holder_user_ids": holders,
+                }),
+                json!({}),
+                &context,
+            )
+            .await?;
+            Ok(MutationOutcome {
+                value: (),
+                changed: true,
+                tokens_revoked,
+                audit_event: Some(AuditEvent::RoleDeleted),
+            })
+        })
+        .await
+    }))
     .await
 }
 
 /// Create a permission. Admin-role only: a new permission is a
 /// new privilege definition, so `manage_roles` alone is not
 /// enough. One `permission.created` row; nobody holds it yet.
-pub async fn create_permission(
+pub fn create_permission<'a>(
+    actor: &'a User,
+    context: &'a AuditContext,
+    input: PermissionInput,
+) -> BoxFuture<'a, laravel::Result<MutationOutcome<Permission>>> {
+    Box::pin(create_permission_inner(actor, context, input))
+}
+
+async fn create_permission_inner(
     actor: &User,
     context: &AuditContext,
     input: PermissionInput,
 ) -> laravel::Result<MutationOutcome<Permission>> {
     let actor_id = actor.id;
     let context = context.clone();
-    db::transaction(async move |_| {
-        lock_rows("users", &[actor_id]).await?;
-        let (_actor, access) = actor_access(actor_id).await?;
-        if !access.is_admin {
-            return refuse(GuardError::PermissionAdminOnly);
-        }
-        let name = match validate_name(&input.name) {
-            Ok(name) => name,
-            Err(error) => return refuse(error),
-        };
-        if name_taken("permissions", &name, None).await? {
-            return refuse(GuardError::Conflict {
-                message: "مجوزی با این نام از قبل وجود دارد.",
-            });
-        }
-        let label = normalize_label(input.label);
+    Box::pin(db::transaction(async move |_| {
+        // Two boxed phases (guards, then writes) so neither
+        // phase's frame carries the whole mutation body;
+        // see the module docs. Early `return`s in either
+        // phase return from this transaction closure.
+        let (name, label) = Box::pin(async move {
+            lock_rows("users", &[actor_id]).await?;
+            let (_actor, access) = actor_access(actor_id).await?;
+            if !access.is_admin {
+                return refuse(GuardError::PermissionAdminOnly);
+            }
+            let name = match validate_name(&input.name) {
+                Ok(name) => name,
+                Err(error) => return refuse(error),
+            };
+            if name_taken("permissions", &name, None).await? {
+                return refuse(GuardError::Conflict {
+                    message: "مجوزی با این نام از قبل وجود دارد.",
+                });
+            }
+            let label = normalize_label(input.label);
 
-        let registrar = laravel::resolve::<PermissionRegistrar>().await?;
-        let permission = registrar.create_permission(&name, GUARD).await?;
-        db::table("permissions")
-            .filter(col("id").eq(permission.id))
-            .update(values! { label: label.clone() })
-            .await?;
-        record_audit(
-            actor_id,
-            AuditEvent::PermissionCreated,
-            "Permission",
-            permission.id,
-            json!({}),
-            json!({
-                "permission_id": permission.id,
-                "name": name,
-                "label_present": label.is_some(),
-            }),
-            &context,
-        )
-        .await?;
-        Ok(MutationOutcome {
-            value: permission,
-            changed: true,
-            tokens_revoked: 0,
-            audit_event: Some(AuditEvent::PermissionCreated),
+            Ok::<_, laravel::Error>((name, label))
         })
-    })
+        .await?;
+        Box::pin(async move {
+            let registrar = boxed(laravel::resolve::<PermissionRegistrar>()).await?;
+            let permission = boxed(registrar.create_permission(&name, GUARD)).await?;
+            boxed(
+                db::table("permissions")
+                    .filter(col("id").eq(permission.id))
+                    .update(values! { label: label.clone() }),
+            )
+            .await?;
+            record_audit(
+                actor_id,
+                AuditEvent::PermissionCreated,
+                "Permission",
+                permission.id,
+                json!({}),
+                json!({
+                    "permission_id": permission.id,
+                    "name": name,
+                    "label_present": label.is_some(),
+                }),
+                &context,
+            )
+            .await?;
+            Ok(MutationOutcome {
+                value: permission,
+                changed: true,
+                tokens_revoked: 0,
+                audit_event: Some(AuditEvent::PermissionCreated),
+            })
+        })
+        .await
+    }))
     .await
 }
 
@@ -1818,7 +2278,16 @@ pub async fn create_permission(
 /// needs `manage_roles` and revokes nothing. Reserved
 /// permissions are unrenamable by anyone. One
 /// `permission.updated` row.
-pub async fn update_permission(
+pub fn update_permission<'a>(
+    actor: &'a User,
+    context: &'a AuditContext,
+    permission_id: i64,
+    input: PermissionInput,
+) -> BoxFuture<'a, laravel::Result<MutationOutcome<Permission>>> {
+    Box::pin(update_permission_inner(actor, context, permission_id, input))
+}
+
+async fn update_permission_inner(
     actor: &User,
     context: &AuditContext,
     permission_id: i64,
@@ -1826,81 +2295,96 @@ pub async fn update_permission(
 ) -> laravel::Result<MutationOutcome<Permission>> {
     let actor_id = actor.id;
     let context = context.clone();
-    db::transaction(async move |_| {
-        lock_rows("users", &[actor_id]).await?;
-        lock_rows("permissions", &[permission_id]).await?;
-        let (_actor, access) = actor_access(actor_id).await?;
-        let Some((current_name, current_label)) = named_row_state("permissions", permission_id).await? else {
-            return refuse(GuardError::PermissionNotFound);
-        };
-        let name = match validate_name(&input.name) {
-            Ok(name) => name,
-            Err(error) => return refuse(error),
-        };
-        let label = normalize_label(input.label);
-        let renamed = name != current_name;
-        if renamed {
-            if RESERVED_PERMISSIONS.contains(&current_name.as_str()) || RESERVED_PERMISSIONS.contains(&name.as_str()) {
-                return refuse(GuardError::ReservedName { name: current_name });
+    Box::pin(db::transaction(async move |_| {
+        // Two boxed phases (guards, then writes) so neither
+        // phase's frame carries the whole mutation body;
+        // see the module docs. Early `return`s in either
+        // phase return from this transaction closure.
+        let (current_name, current_label, name, label, renamed) = Box::pin(async move {
+            lock_rows("users", &[actor_id]).await?;
+            lock_rows("permissions", &[permission_id]).await?;
+            let (_actor, access) = actor_access(actor_id).await?;
+            let Some((current_name, current_label)) = named_row_state("permissions", permission_id).await? else {
+                return refuse(GuardError::PermissionNotFound);
+            };
+            let name = match validate_name(&input.name) {
+                Ok(name) => name,
+                Err(error) => return refuse(error),
+            };
+            let label = normalize_label(input.label);
+            let renamed = name != current_name;
+            if renamed {
+                if RESERVED_PERMISSIONS.contains(&current_name.as_str())
+                    || RESERVED_PERMISSIONS.contains(&name.as_str())
+                {
+                    return refuse(GuardError::ReservedName { name: current_name });
+                }
+                if !access.is_admin {
+                    return refuse(GuardError::PermissionAdminOnly);
+                }
+                if name_taken("permissions", &name, Some(permission_id)).await? {
+                    return refuse(GuardError::Conflict {
+                        message: "مجوزی با این نام از قبل وجود دارد.",
+                    });
+                }
+            } else if let Err(error) = access.require("manage_roles") {
+                return refuse(error);
             }
-            if !access.is_admin {
-                return refuse(GuardError::PermissionAdminOnly);
-            }
-            if name_taken("permissions", &name, Some(permission_id)).await? {
-                return refuse(GuardError::Conflict {
-                    message: "مجوزی با این نام از قبل وجود دارد.",
-                });
-            }
-        } else if let Err(error) = access.require("manage_roles") {
-            return refuse(error);
-        }
 
-        let registrar = laravel::resolve::<PermissionRegistrar>().await?;
-        let permission = registrar.find_permission(permission_id, GUARD).await?;
-        if !renamed && label == current_label {
-            return Ok(MutationOutcome::unchanged(permission));
-        }
-
-        let holders = if renamed {
-            permission_holder_ids(permission_id).await?
-        } else {
-            Vec::new()
-        };
-        db::table("permissions")
-            .filter(col("id").eq(permission_id))
-            .update(values! {
-                name: name.clone(),
-                label: label.clone(),
-                updated_at: laravel::now(),
-            })
-            .await?;
-        let tokens_revoked = revoke_tokens_of(&holders).await?;
-        record_audit(
-            actor_id,
-            AuditEvent::PermissionUpdated,
-            "Permission",
-            permission_id,
-            json!({
-                "permission_id": permission_id,
-                "name": current_name,
-                "label_present": current_label.is_some(),
-            }),
-            json!({
-                "permission_id": permission_id,
-                "name": name,
-                "label_present": label.is_some(),
-            }),
-            &context,
-        )
-        .await?;
-        let permission = registrar.find_permission(permission_id, GUARD).await?;
-        Ok(MutationOutcome {
-            value: permission,
-            changed: true,
-            tokens_revoked,
-            audit_event: Some(AuditEvent::PermissionUpdated),
+            Ok::<_, laravel::Error>((current_name, current_label, name, label, renamed))
         })
-    })
+        .await?;
+        Box::pin(async move {
+            let registrar = boxed(laravel::resolve::<PermissionRegistrar>()).await?;
+            let permission = boxed(registrar.find_permission(permission_id, GUARD)).await?;
+            if !renamed && label == current_label {
+                return Ok(MutationOutcome::unchanged(permission));
+            }
+
+            let holders = if renamed {
+                permission_holder_ids(permission_id).await?
+            } else {
+                Vec::new()
+            };
+            boxed(
+                db::table("permissions")
+                    .filter(col("id").eq(permission_id))
+                    .update(values! {
+                        name: name.clone(),
+                        label: label.clone(),
+                        updated_at: laravel::now(),
+                    }),
+            )
+            .await?;
+            let tokens_revoked = revoke_tokens_of(&holders).await?;
+            record_audit(
+                actor_id,
+                AuditEvent::PermissionUpdated,
+                "Permission",
+                permission_id,
+                json!({
+                    "permission_id": permission_id,
+                    "name": current_name,
+                    "label_present": current_label.is_some(),
+                }),
+                json!({
+                    "permission_id": permission_id,
+                    "name": name,
+                    "label_present": label.is_some(),
+                }),
+                &context,
+            )
+            .await?;
+            let permission = boxed(registrar.find_permission(permission_id, GUARD)).await?;
+            Ok(MutationOutcome {
+                value: permission,
+                changed: true,
+                tokens_revoked,
+                audit_event: Some(AuditEvent::PermissionUpdated),
+            })
+        })
+        .await
+    }))
     .await
 }
 
@@ -1908,53 +2392,72 @@ pub async fn update_permission(
 /// permissions are undeletable by anyone. Every holder —
 /// direct or through a role — has their tokens revoked in the
 /// same transaction. One `permission.deleted` row.
-pub async fn delete_permission(
+pub fn delete_permission<'a>(
+    actor: &'a User,
+    context: &'a AuditContext,
+    permission_id: i64,
+) -> BoxFuture<'a, laravel::Result<MutationOutcome<()>>> {
+    Box::pin(delete_permission_inner(actor, context, permission_id))
+}
+
+async fn delete_permission_inner(
     actor: &User,
     context: &AuditContext,
     permission_id: i64,
 ) -> laravel::Result<MutationOutcome<()>> {
     let actor_id = actor.id;
     let context = context.clone();
-    db::transaction(async move |_| {
-        lock_rows("users", &[actor_id]).await?;
-        lock_rows("permissions", &[permission_id]).await?;
-        let (_actor, access) = actor_access(actor_id).await?;
-        let Some((name, label)) = named_row_state("permissions", permission_id).await? else {
-            return refuse(GuardError::PermissionNotFound);
-        };
-        if RESERVED_PERMISSIONS.contains(&name.as_str()) {
-            return refuse(GuardError::ReservedName { name });
-        }
-        if !access.is_admin {
-            return refuse(GuardError::PermissionAdminOnly);
-        }
-        let holders = permission_holder_ids(permission_id).await?;
+    Box::pin(db::transaction(async move |_| {
+        // Two boxed phases (guards, then writes) so neither
+        // phase's frame carries the whole mutation body;
+        // see the module docs. Early `return`s in either
+        // phase return from this transaction closure.
+        let (name, label, holders) = Box::pin(async move {
+            lock_rows("users", &[actor_id]).await?;
+            lock_rows("permissions", &[permission_id]).await?;
+            let (_actor, access) = actor_access(actor_id).await?;
+            let Some((name, label)) = named_row_state("permissions", permission_id).await? else {
+                return refuse(GuardError::PermissionNotFound);
+            };
+            if RESERVED_PERMISSIONS.contains(&name.as_str()) {
+                return refuse(GuardError::ReservedName { name });
+            }
+            if !access.is_admin {
+                return refuse(GuardError::PermissionAdminOnly);
+            }
+            let holders = permission_holder_ids(permission_id).await?;
 
-        let registrar = laravel::resolve::<PermissionRegistrar>().await?;
-        let permission = registrar.find_permission(permission_id, GUARD).await?;
-        registrar.delete_permission(&permission).await?;
-        let tokens_revoked = revoke_tokens_of(&holders).await?;
-        record_audit(
-            actor_id,
-            AuditEvent::PermissionDeleted,
-            "Permission",
-            permission_id,
-            json!({
-                "permission_id": permission_id,
-                "name": name,
-                "label_present": label.is_some(),
-                "holder_user_ids": holders,
-            }),
-            json!({}),
-            &context,
-        )
-        .await?;
-        Ok(MutationOutcome {
-            value: (),
-            changed: true,
-            tokens_revoked,
-            audit_event: Some(AuditEvent::PermissionDeleted),
+            Ok::<_, laravel::Error>((name, label, holders))
         })
-    })
+        .await?;
+        Box::pin(async move {
+            let registrar = boxed(laravel::resolve::<PermissionRegistrar>()).await?;
+            let permission = boxed(registrar.find_permission(permission_id, GUARD)).await?;
+            boxed(registrar.delete_permission(&permission)).await?;
+            let tokens_revoked = revoke_tokens_of(&holders).await?;
+            record_audit(
+                actor_id,
+                AuditEvent::PermissionDeleted,
+                "Permission",
+                permission_id,
+                json!({
+                    "permission_id": permission_id,
+                    "name": name,
+                    "label_present": label.is_some(),
+                    "holder_user_ids": holders,
+                }),
+                json!({}),
+                &context,
+            )
+            .await?;
+            Ok(MutationOutcome {
+                value: (),
+                changed: true,
+                tokens_revoked,
+                audit_event: Some(AuditEvent::PermissionDeleted),
+            })
+        })
+        .await
+    }))
     .await
 }
