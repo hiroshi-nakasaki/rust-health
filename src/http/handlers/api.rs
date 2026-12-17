@@ -31,7 +31,9 @@
 //! (`PUT /users/{id}` behind the same dual gate;
 //! `POST /users/{id}/reset-password`, `.../deactivate` and
 //! `.../restore` behind `users:write` + `manage_users`),
-//! delegating to the same service layer.
+//! delegating to the same service layer. Task 8 of 12 adds
+//! the unit-membership full-sync (`PUT /users/{id}/units`
+//! behind `users:write` + `manage_users` alone).
 //!
 //! Every error here is raised as `ApiError` (or mapped by
 //! `support::api_error::respond`) so it renders the ADR-2
@@ -2686,6 +2688,96 @@ pub async fn users_restore(
 
     let context = audit_context(&request);
     let outcome = user_role_management::restore_user(&user, &context, id).await;
+    if let Err(error) = outcome {
+        return Err(map_user_management_error(error));
+    }
+    user_dto_response(id).await
+}
+
+/// Strict structural validation against
+/// `ReplaceUserUnitsRequest`: `units` is the one required
+/// field and every item is exact; unknown fields are named
+/// in one 422. There is no `current_password`: the contract
+/// requires no step-up here (unit membership is scope, not
+/// privilege addition — the task-6 unit-only edit needs
+/// none either), so sending one is an unknown field.
+fn parse_replace_user_units_body(body: &serde_json::Value) -> Result<Vec<UnitMembership>, ApiError> {
+    let object = body.as_object().expect("caller checked the object shape");
+    let mut errors: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+    for field in object.keys() {
+        if field != "units" {
+            push_invalid(&mut errors, field);
+        }
+    }
+    let memberships = parse_unit_memberships(object.get("units"), true, &mut errors);
+
+    if errors.is_empty() {
+        Ok(memberships)
+    } else {
+        Err(ApiError::validation(errors))
+    }
+}
+
+/// `PUT /api/v1/users/{id}/units` — full-sync replace of a
+/// user's unit memberships (user/role management task 8 of
+/// 12), behind `users:write` + `manage_users` alone (no
+/// roles half: membership grants no privilege by itself).
+/// The desired set is complete — an empty list removes
+/// every membership — each item carries an explicit
+/// `responsible`|`staff` role and at most one `is_primary`;
+/// with none primary the previous primary stays when it is
+/// still in the set, otherwise the first unit becomes
+/// primary (the service's `resolve_memberships`, writing
+/// `is_primary` only through `User::set_primary_unit`).
+///
+/// The handler owns scope (decision 4, fail-closed, no
+/// admin shortcut: the target is visible only when
+/// `persons.u_id` OR a `user_units` membership is inside
+/// `accessible_unit_ids`; out-of-scope, missing,
+/// soft-deleted and non-numeric are the identical 404) and
+/// unit-membership scope (see [`validate_unit_memberships`]:
+/// duplicate, more than one primary, unknown or inactive
+/// unit 422 `SCOPE_INVALID`; an active unit beyond the
+/// caller's authority 403 `SCOPE_OUT_OF_AUTHORITY`,
+/// including keeping a membership that has fallen outside
+/// it). No step-up: the contract declares no
+/// `current_password` for this operation. The mutation is
+/// the service's `sync_user_units` in one transaction —
+/// `manage_users` re-checked fresh, self-edit refused even
+/// for an admin, an admin target only by an admin, an
+/// effective change revoking every API token of the target
+/// and writing one `user.units_changed` audit row (unit
+/// ids, roles and primary flags only), a no-op (the
+/// resolved set identical, roles and primary included)
+/// revoking nothing and writing no audit row. Success is
+/// `200 {data: {...}}` with the task-4 DTO and its ETag
+/// (fresh after an effective change, unchanged on a no-op).
+pub async fn users_replace_units(
+    Params(id): Params<String>,
+    Authenticated(user): Authenticated<User>,
+    request: Request,
+) -> laravel::Result<Response> {
+    let Some(id) = parse_user_id(&id) else {
+        return Err(ApiError::not_found().into_error());
+    };
+    let body = match json_object_body(&request) {
+        Ok(body) => body,
+        Err(error) => return Err(error.into_error()),
+    };
+    let memberships = match parse_replace_user_units_body(&body) {
+        Ok(memberships) => memberships,
+        Err(error) => return Err(error.into_error()),
+    };
+
+    let Some((_target, accessible_ids)) = scoped_user_target(&user, id, false).await? else {
+        return Err(ApiError::not_found().into_error());
+    };
+
+    validate_unit_memberships(&memberships, &accessible_ids).await?;
+
+    let context = audit_context(&request);
+    let outcome = user_role_management::sync_user_units(&user, &context, id, memberships).await;
     if let Err(error) = outcome {
         return Err(map_user_management_error(error));
     }

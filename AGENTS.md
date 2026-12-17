@@ -724,7 +724,7 @@ holders fail that gate). The Dart smoke constructs `TicketsApi`.
 No ticket read/create endpoint yet (tasks 3 and 4). Tests in
 `tests/api_tickets.rs`; 256 tests green.
 
-## User/role management section (tasks 1–7 of 12 done; tickets paused)
+## User/role management section (tasks 1–8 of 12 done; tickets paused)
 
 Hiroshi redirected on 2026-12-15: tickets pause after task 2 of
 14 and user/role management (backlog section 8) is the current
@@ -1191,3 +1191,57 @@ step-up, last-admin/admin-assignment reservation, self-edit,
 identical 404 out-of-scope, conflicts/duplicate names, token
 revocation on effective change + none on neutral edit,
 idempotency + If-Match; 303 total), clippy and fmt clean.
+
+Task 8 added the unit-membership full-sync
+(`users_replace_units` in `src/http/handlers/api.rs`, route
+in `src/routes/api.rs`): `PUT /api/v1/users/{id}/units`
+behind `USERS_WRITE` + `["manage_users"]` alone — membership
+is scope, not privilege assignment, so no roles half and no
+step-up (the contract declares no `current_password`; sending
+one is an unknown-field 422). The handler reuses the task-6
+helpers exactly: `scoped_user_target` (decision 4
+fail-closed, no admin shortcut; out-of-scope, missing,
+soft-deleted and non-numeric the identical 404),
+`validate_unit_memberships` (duplicate / more than one
+primary / unknown / inactive 422 `SCOPE_INVALID` — an
+inactive out-of-authority unit indistinguishable from a
+missing one — and an active unit beyond the caller's
+authority 403 `SCOPE_OUT_OF_AUTHORITY`, including keeping a
+membership that has fallen outside it) and the strict
+hand-parsed body (`units` required, items exact, unknown
+fields named). The mutation is only the service's
+`sync_user_units` in one transaction: `manage_users`
+re-checked fresh, self-edit refused even for an admin
+(scope is judged first, so a caller not visible to
+themselves gets the identical 404 instead), an admin target
+only by an admin, primary resolved by `resolve_memberships`
+(explicit, else previous primary when still in the set,
+else first unit; empty list removes every membership) and
+written only through `User::set_primary_unit`. An effective
+change revokes every API token of the target and writes one
+`user.units_changed` audit row (unit ids, roles and primary
+flags only, ip/user-agent) in the same transaction — an
+audit failure rolls memberships and revocation back with it
+— and now also bumps `users.updated_at` so the ETag moves
+(the single-aspect sync previously left the row alone,
+unlike `sync_user_access`); a no-op (the resolved set
+identical, roles and primary included, primary omitted but
+kept included) revokes nothing, writes no audit row and
+keeps the ETag. Success is `200 {data}` with the task-4 DTO
+(masked `n_code`) and the ETag. The operation left
+`x-planned`/`x-implementation-task` and `PLANNED` (2 to 1;
+only the activity log task 11 remains). Recorded gap,
+unchanged since task 2/3: the shared contracts model
+membership as a time-bounded event with preserved history
+and separate `/memberships` endpoints, while the executable
+local contract is this full-sync on the `user_units` pivot
+(removed rows deleted, history only in the audit row).
+Tests in `tests/api_users.rs` (7 new, real `.token(...)`
+requests: full-sync + primary rules keep-previous/first/
+empty/explicit + exact DTO + audit payload + revocation,
+no-op incl. omitted-primary, gate both halves + stale
+permission + `acting_as`, identical 404s + admin no
+shortcut + membership-only visibility, scope codes +
+validation + keeping an out-of-scope membership, self-edit
+incl. admin + admin reservation, audit-failure rollback via
+a Postgres trigger; 310 total), clippy and fmt clean.

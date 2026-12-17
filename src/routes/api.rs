@@ -51,6 +51,10 @@ pub fn routes(route: &mut Router) {
     // assignment/grant create/end operations behind BOTH write
     // gates stacked like create, and the assignment list /
     // effective access behind `USERS_READ` + `manage_users`.
+    // Task 8 of 12 adds the unit-membership full-sync
+    // `PUT /users/{id}/units` behind `USERS_WRITE` +
+    // `manage_users` alone (membership is scope, not
+    // privilege assignment, so no roles half).
     // Errors under
     // `/api/v1` render the ADR-2 envelope via
     // `support::api_error::respond` (registered in `src/app.rs`),
@@ -103,6 +107,9 @@ pub fn routes(route: &mut Router) {
                     .middleware(require_api_access(USERS_WRITE, &["manage_users"]));
                 route
                     .post("/users/{id}/restore", api::users_restore)
+                    .middleware(require_api_access(USERS_WRITE, &["manage_users"]));
+                route
+                    .put("/users/{id}/units", api::users_replace_units)
                     .middleware(require_api_access(USERS_WRITE, &["manage_users"]));
                 route
                     .get("/users/{user_id}/role-assignments", api_roles::users_role_assignments)

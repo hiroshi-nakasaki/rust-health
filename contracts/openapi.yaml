@@ -4,7 +4,7 @@ info:
     version: 1.1.0
     description:
         "The versioned `/api/v1` contract of rust-health (API-first phase, task 9 of 12, persons added in task 11,
-        ticket meta/target-units in tickets task 2, user/role management operations planned in that section's task 2 of 12 and implemented through task 7 of 12).
+        ticket meta/target-units in tickets task 2, user/role management operations planned in that section's task 2 of 12 and implemented through task 8 of 12).
         `info.version` tracks the v1 surface: every production `/api/v1` route is in this document, and so is every PLANNED
         user/role management operation, marked `x-planned: true` with its implementation task in `x-implementation-task`.
         The contract test (`tests/api_contract.rs`) accounts exactly: documented operations = implemented routes + the explicit
@@ -1634,13 +1634,14 @@ paths:
             description:
                 "Full-sync of unit memberships, each with an explicit `responsible`|`staff` role and at most one
                 `is_primary`. If no item is primary and the user had a primary inside the new set it stays primary; if the
-                user had none, the first unit becomes primary. An empty list removes every membership. Units beyond the caller's
-                authority are 403 `SCOPE_OUT_OF_AUTHORITY`; an unknown or inactive unit, a duplicate, or more than one primary
-                is 422 `SCOPE_INVALID`. A membership change revokes the user's API tokens, because API scope derives from
-                memberships. PLANNED (user/role management task 2 of 12): documented contract only, no handler yet; the route
-                answers the identical 404 `RESOURCE_NOT_FOUND` envelope until its implementation task lands."
-            x-planned: true
-            x-implementation-task: 8/12
+                user had none, or the previous primary is not in the new set, the first unit becomes primary. An empty list
+                removes every membership. Units beyond the caller's authority are 403 `SCOPE_OUT_OF_AUTHORITY` (including
+                keeping a membership that has fallen outside it); an unknown or inactive unit, a duplicate, or more than one
+                primary is 422 `SCOPE_INVALID`. The target is visible only inside the caller's organizational scope, with no
+                admin shortcut; editing one's own memberships is refused even for an admin, and an admin target only by an
+                admin. No step-up: membership is scope, not privilege addition, so the request carries no `current_password`.
+                An effective membership change revokes the user's API tokens, because API scope derives from memberships, and
+                writes one audit row; a no-op (the resolved set identical, roles and primary included) revokes nothing."
             x-required-abilities:
                 - users:write
             x-required-permissions:

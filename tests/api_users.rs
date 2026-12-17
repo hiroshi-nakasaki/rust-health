@@ -30,7 +30,10 @@ use spatie_permission::PermissionRegistrar;
 // task-3 service layer. Task 6 of 12 adds the full-sync edit
 // (`PUT /api/v1/users/{id}`, dual gate, `If-Match`, step-up
 // on privilege addition only) and the lifecycle trio
-// (reset-password / deactivate / restore).
+// (reset-password / deactivate / restore). Task 8 of 12
+// adds the unit-membership full-sync
+// (`PUT /api/v1/users/{id}/units`, `users:write` +
+// `manage_users` alone, no step-up).
 
 const USER_KEYS: [&str; 11] = [
     "created_at",
@@ -2245,6 +2248,676 @@ async fn update_validation_unknown_ids_and_unit_scope(app: Application) -> larav
         .await
         .assert_ok();
     assert_eq!(audit_types_for(target.id).await?, ["user.units_changed"]);
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------
+// Task 8 of 12: PUT /api/v1/users/{id}/units (replaceUserUnits) —
+// the unit-membership full-sync behind `users:write` +
+// `manage_users` alone (no roles half, no step-up), scoped
+// fail-closed like the edit, delegating to the service's
+// `sync_user_units`. Real tokens throughout; `acting_as` only
+// to pin fail-closed.
+// ---------------------------------------------------------------------
+
+/// A replace-units body: the complete desired membership set.
+fn units_body(units: serde_json::Value) -> serde_json::Value {
+    json!({ "units": units })
+}
+
+/// The stored memberships of a user as `(unit_id, role,
+/// is_primary)` in unit-id order.
+async fn membership_rows(user_id: i64) -> laravel::Result<Vec<(i64, String, bool)>> {
+    let unit_ids: Vec<i64> = db::table("user_units")
+        .filter(col("user_id").eq(user_id))
+        .order_by("unit_id")
+        .pluck("unit_id")
+        .await?;
+    let roles: Vec<String> = db::table("user_units")
+        .filter(col("user_id").eq(user_id))
+        .order_by("unit_id")
+        .pluck("role")
+        .await?;
+    let primaries: Vec<bool> = db::table("user_units")
+        .filter(col("user_id").eq(user_id))
+        .order_by("unit_id")
+        .pluck("is_primary")
+        .await?;
+    Ok(unit_ids
+        .into_iter()
+        .zip(roles)
+        .zip(primaries)
+        .map(|((unit_id, role), is_primary)| (unit_id, role, is_primary))
+        .collect())
+}
+
+#[laravel::test]
+async fn replace_units_full_sync_primary_rules_audit_and_revocation(app: Application) -> laravel::Result<()> {
+    let (caller, token) = lifecycle_caller().await?;
+    let root = make_unit("root-unit").await?;
+    let child = make_unit_under("child-unit", root.id).await?;
+    let sibling = make_unit_under("sibling-unit", root.id).await?;
+    attach_to(&caller, root.id, "staff").await?;
+
+    // The target's person sits in `child`; the memberships
+    // start as root (primary) + child.
+    let (person, target) = target_in(child.id, "user").await?;
+    attach_to(&target, root.id, "staff").await?;
+    attach_to(&target, child.id, "staff").await?;
+    target.set_primary_unit(root.id).await?;
+    let target_token = give_token(&target, &[USERS_READ]).await?;
+    // Backdated so the fresh ETag after the change is
+    // distinguishable from the pre-change validator.
+    db::table("users")
+        .filter(col("id").eq(target.id))
+        .update(values! { updated_at: laravel::now() - laravel::time::ToSpan::hours(1) })
+        .await?;
+    let backdated = User::query().find_or_fail(target.id).await?;
+    let stale_etag = format!("\"user-{}-{}\"", target.id, backdated.updated_at.as_second());
+    let url = format!("/api/v1/users/{}/units", target.id);
+
+    // No explicit primary and the previous primary (root)
+    // stays in the set: root stays primary, child's role
+    // flips to responsible, sibling joins.
+    let response = app
+        .put(&url)
+        .token(&token)
+        .header("user-agent", "rust-health-test")
+        .json(units_body(json!([
+            { "unit_id": child.id, "role": "responsible" },
+            { "unit_id": root.id, "role": "staff" },
+            { "unit_id": sibling.id, "role": "staff" },
+        ])))
+        .await;
+    response.assert_ok();
+    let etag = response.header("etag").expect("replace carries an ETag").to_string();
+    assert!(etag.starts_with('"') && etag.ends_with('"'), "ETag is quoted: {etag}");
+    assert_ne!(etag, stale_etag, "an effective change moves the ETag");
+    let data = &response.json()["data"];
+    assert_keys(data, &USER_KEYS);
+    assert_eq!(data["id"], target.id);
+    assert_eq!(data["n_code"], national_code::mask_national_code(&person.n_code));
+    assert_eq!(
+        data["units"],
+        json!([
+            { "id": root.id, "name": "root-unit", "role": "staff", "is_primary": true },
+            { "id": child.id, "name": "child-unit", "role": "responsible", "is_primary": false },
+            { "id": sibling.id, "name": "sibling-unit", "role": "staff", "is_primary": false },
+        ])
+    );
+    assert!(!response.text().contains(&person.n_code), "full n_code leaked");
+    assert!(!response.text().contains("\"password\":"), "password key leaked");
+
+    // Exactly one audit row: caller, subject, unit ids +
+    // roles + primary flags only, ip/user-agent recorded,
+    // never the full national code.
+    let audits = audit_rows_for(target.id).await?;
+    assert_eq!(audits.len(), 1);
+    assert_eq!(audits[0].activity_type, "user.units_changed");
+    assert_eq!(audits[0].user_id, Some(caller.id));
+    assert_eq!(audits[0].subject_id, Some(target.id));
+    assert_eq!(
+        audits[0].old_values,
+        Some(json!({ "unit_memberships": [
+            { "unit_id": root.id, "role": "staff", "is_primary": true },
+            { "unit_id": child.id, "role": "staff", "is_primary": false },
+        ] }))
+    );
+    assert_eq!(
+        audits[0].new_values,
+        Some(json!({ "unit_memberships": [
+            { "unit_id": root.id, "role": "staff", "is_primary": true },
+            { "unit_id": child.id, "role": "responsible", "is_primary": false },
+            { "unit_id": sibling.id, "role": "staff", "is_primary": false },
+        ] }))
+    );
+    assert!(audits[0].ip_address.is_some(), "audit ip recorded");
+    assert_eq!(audits[0].user_agent.as_deref(), Some("rust-health-test"));
+    let serialized = format!("{:?} {:?}", audits[0].old_values, audits[0].new_values);
+    assert!(!serialized.contains(&person.n_code), "audit carries the full n_code");
+
+    // The effective change revoked every target token.
+    assert_eq!(api_token_count(target.id).await?, 0);
+    assert_envelope(
+        &app.get("/api/v1/me").token(&target_token).await,
+        401,
+        "AUTH_UNAUTHENTICATED",
+    );
+
+    // Previous primary not in the new set and none explicit:
+    // the first unit in the list becomes primary.
+    let target_token = give_token(&target, &[USERS_READ]).await?;
+    let response = app
+        .put(&url)
+        .token(&token)
+        .json(units_body(json!([
+            { "unit_id": sibling.id, "role": "staff" },
+            { "unit_id": child.id, "role": "responsible" },
+        ])))
+        .await;
+    response.assert_ok();
+    assert_eq!(
+        membership_rows(target.id).await?,
+        [
+            (child.id, "responsible".to_string(), false),
+            (sibling.id, "staff".to_string(), true),
+        ]
+    );
+    assert_eq!(api_token_count(target.id).await?, 0);
+    assert_envelope(
+        &app.get("/api/v1/me").token(&target_token).await,
+        401,
+        "AUTH_UNAUTHENTICATED",
+    );
+
+    // An empty list removes every membership (still an
+    // effective change: audit + revocation).
+    let _target_token = give_token(&target, &[USERS_READ]).await?;
+    let response = app.put(&url).token(&token).json(units_body(json!([]))).await;
+    response.assert_ok();
+    assert_eq!(response.json()["data"]["units"], json!([]));
+    assert_eq!(membership_rows(target.id).await?, []);
+    assert_eq!(api_token_count(target.id).await?, 0);
+    assert_eq!(
+        audit_types_for(target.id).await?,
+        ["user.units_changed", "user.units_changed", "user.units_changed"]
+    );
+
+    // No previous primary at all and none explicit: the
+    // first unit in the list becomes primary; an explicit
+    // primary wins over list order.
+    let response = app
+        .put(&url)
+        .token(&token)
+        .json(units_body(json!([
+            { "unit_id": child.id, "role": "staff" },
+            { "unit_id": root.id, "role": "staff" },
+        ])))
+        .await;
+    response.assert_ok();
+    assert_eq!(
+        membership_rows(target.id).await?,
+        [
+            (root.id, "staff".to_string(), false),
+            (child.id, "staff".to_string(), true)
+        ]
+    );
+    let response = app
+        .put(&url)
+        .token(&token)
+        .json(units_body(json!([
+            { "unit_id": child.id, "role": "staff" },
+            { "unit_id": root.id, "role": "responsible", "is_primary": true },
+        ])))
+        .await;
+    response.assert_ok();
+    assert_eq!(
+        membership_rows(target.id).await?,
+        [
+            (root.id, "responsible".to_string(), true),
+            (child.id, "staff".to_string(), false)
+        ]
+    );
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn replace_units_no_op_revokes_nothing_and_writes_no_audit(app: Application) -> laravel::Result<()> {
+    let (caller, token) = lifecycle_caller().await?;
+    let root = make_unit("root-unit").await?;
+    let child = make_unit_under("child-unit", root.id).await?;
+    attach_to(&caller, root.id, "staff").await?;
+    let (_person, target) = target_in(child.id, "user").await?;
+    attach_to(&target, root.id, "staff").await?;
+    attach_to(&target, child.id, "responsible").await?;
+    target.set_primary_unit(child.id).await?;
+    let target_token = give_token(&target, &[USERS_READ]).await?;
+    let url = format!("/api/v1/users/{}/units", target.id);
+
+    // The identical set, explicit primary included.
+    let response = app
+        .put(&url)
+        .token(&token)
+        .json(units_body(json!([
+            { "unit_id": root.id, "role": "staff" },
+            { "unit_id": child.id, "role": "responsible", "is_primary": true },
+        ])))
+        .await;
+    response.assert_ok();
+    let etag = response.header("etag").expect("ETag").to_string();
+    assert_eq!(audit_types_for(target.id).await?.len(), 0, "no-op writes no audit row");
+    assert_eq!(api_token_count(target.id).await?, 1, "no-op revokes nothing");
+    app.get("/api/v1/me").token(&target_token).await.assert_ok();
+
+    // The identical set with the primary omitted: the
+    // previous primary is in the set, so the resolved set
+    // is identical — still a no-op, same ETag.
+    let response = app
+        .put(&url)
+        .token(&token)
+        .json(units_body(json!([
+            { "unit_id": child.id, "role": "responsible" },
+            { "unit_id": root.id, "role": "staff" },
+        ])))
+        .await;
+    response.assert_ok();
+    assert_eq!(response.header("etag").expect("ETag"), etag, "no-op keeps the ETag");
+    assert_eq!(audit_types_for(target.id).await?.len(), 0);
+    assert_eq!(api_token_count(target.id).await?, 1);
+    app.get("/api/v1/me").token(&target_token).await.assert_ok();
+
+    // An empty set on a user with no memberships is a no-op
+    // too.
+    let (_person, bare) = target_in(root.id, "user").await?;
+    let bare_token = give_token(&bare, &[USERS_READ]).await?;
+    app.put(format!("/api/v1/users/{}/units", bare.id))
+        .token(&token)
+        .json(units_body(json!([])))
+        .await
+        .assert_ok();
+    assert_eq!(audit_types_for(bare.id).await?.len(), 0);
+    assert_eq!(api_token_count(bare.id).await?, 1);
+    app.get("/api/v1/me").token(&bare_token).await.assert_ok();
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn replace_units_needs_users_write_and_manage_users(app: Application) -> laravel::Result<()> {
+    let root = make_unit("root-unit").await?;
+    let (_person, target) = target_in(root.id, "user").await?;
+    let url = format!("/api/v1/users/{}/units", target.id);
+    let body = units_body(json!([{ "unit_id": root.id, "role": "staff", "is_primary": true }]));
+
+    // Each half missing in turn; the roles half never
+    // substitutes for the users half.
+    for (permissions, abilities) in [
+        (&[][..], &[USERS_WRITE][..]),
+        (&["manage_users"][..], &[][..]),
+        (&["manage_users"][..], &[USERS_READ][..]),
+        (&["manage_roles"][..], &[USERS_WRITE][..]),
+        (&["manage_roles"][..], &[ROLES_WRITE][..]),
+        (&["manage_users", "manage_roles"][..], &[ROLES_WRITE][..]),
+    ] {
+        let (caller, token) = user_with_token(permissions, abilities).await?;
+        attach_to(&caller, root.id, "staff").await?;
+        assert_envelope(
+            &app.put(&url).token(&token).json(body.clone()).await,
+            403,
+            "AUTH_FORBIDDEN",
+        );
+    }
+    assert_envelope(&app.put(&url).json(body.clone()).await, 401, "AUTH_UNAUTHENTICATED");
+
+    // No current token (`acting_as`) fails closed even with
+    // the permission.
+    let (caller, _token) = lifecycle_caller().await?;
+    attach_to(&caller, root.id, "staff").await?;
+    assert_envelope(
+        &app.put(&url).acting_as(&caller).json(body.clone()).await,
+        403,
+        "AUTH_FORBIDDEN",
+    );
+
+    // A stale permission closes the gate at once: the token
+    // still carries the ability, but `manage_users` is gone.
+    let (stale, stale_token) = lifecycle_caller().await?;
+    attach_to(&stale, root.id, "staff").await?;
+    db::table("model_has_permissions")
+        .filter(col("model_id").eq(stale.id) & col("permission_id").eq(permission_id("manage_users").await?))
+        .delete()
+        .await?;
+    assert_envelope(
+        &app.put(&url).token(&stale_token).json(body).await,
+        403,
+        "AUTH_FORBIDDEN",
+    );
+
+    // Nothing was touched.
+    assert_eq!(membership_rows(target.id).await?, []);
+    assert_eq!(audit_types_for(target.id).await?.len(), 0);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn replace_units_scope_is_fail_closed_with_identical_404s(app: Application) -> laravel::Result<()> {
+    let (caller, token) = lifecycle_caller().await?;
+    let root = make_unit("root-unit").await?;
+    let outside_unit = make_unit("outside-unit").await?;
+    attach_to(&caller, root.id, "staff").await?;
+    let body = units_body(json!([{ "unit_id": root.id, "role": "staff", "is_primary": true }]));
+
+    let (_p, inside) = target_in(root.id, "user").await?;
+    let (_p, outside) = target_in(outside_unit.id, "user").await?;
+    let (_p, deleted) = target_in(root.id, "user").await?;
+    soft_delete(&deleted).await?;
+
+    // Out of scope, missing, soft-deleted and non-numeric
+    // are byte-identical.
+    let expected = assert_envelope(
+        &app.put(format!("/api/v1/users/{}/units", outside.id))
+            .token(&token)
+            .json(body.clone())
+            .await,
+        404,
+        "RESOURCE_NOT_FOUND",
+    );
+    for id in [
+        deleted.id.to_string(),
+        "999999999".to_string(),
+        "abc".to_string(),
+        "0".to_string(),
+    ] {
+        assert_eq!(
+            assert_envelope(
+                &app.put(format!("/api/v1/users/{id}/units"))
+                    .token(&token)
+                    .json(body.clone())
+                    .await,
+                404,
+                "RESOURCE_NOT_FOUND",
+            ),
+            expected,
+            "identical 404 for {id}"
+        );
+    }
+
+    // No admin shortcut: an admin whose scope does not cover
+    // the target sees the same 404.
+    let admin = make_user().await?;
+    assign_role(&admin, "admin").await?;
+    let admin_token = give_token(&admin, &[USERS_WRITE]).await?;
+    assert_envelope(
+        &app.put(format!("/api/v1/users/{}/units", inside.id))
+            .token(&admin_token)
+            .json(body.clone())
+            .await,
+        404,
+        "RESOURCE_NOT_FOUND",
+    );
+
+    // Visible through a membership alone (person outside),
+    // and through the person's unit alone (no membership).
+    let (_p, member_only) = target_in(outside_unit.id, "user").await?;
+    attach_to(&member_only, root.id, "staff").await?;
+    app.put(format!("/api/v1/users/{}/units", member_only.id))
+        .token(&token)
+        .json(body.clone())
+        .await
+        .assert_ok();
+    app.put(format!("/api/v1/users/{}/units", inside.id))
+        .token(&token)
+        .json(body)
+        .await
+        .assert_ok();
+
+    // The refused targets were not touched.
+    assert_eq!(membership_rows(outside.id).await?, []);
+    assert_eq!(audit_types_for(outside.id).await?.len(), 0);
+    assert_eq!(audit_types_for(deleted.id).await?.len(), 0);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn replace_units_scope_codes_and_validation(app: Application) -> laravel::Result<()> {
+    let (caller, token) = lifecycle_caller().await?;
+    let root = make_unit("root-unit").await?;
+    let child = make_unit_under("child-unit", root.id).await?;
+    let outside_unit = make_unit("outside-unit").await?;
+    let inactive_unit = make_unit_under("inactive-unit", root.id).await?;
+    db::table("units")
+        .filter(col("id").eq(inactive_unit.id))
+        .update(values! { is_active: false })
+        .await?;
+    let inactive_outside = make_unit("inactive-outside-unit").await?;
+    db::table("units")
+        .filter(col("id").eq(inactive_outside.id))
+        .update(values! { is_active: false })
+        .await?;
+    attach_to(&caller, root.id, "staff").await?;
+    let (_person, target) = target_in(root.id, "user").await?;
+    attach_to(&target, root.id, "staff").await?;
+    target.set_primary_unit(root.id).await?;
+    let target_token = give_token(&target, &[USERS_READ]).await?;
+    let url = format!("/api/v1/users/{}/units", target.id);
+
+    // Duplicate, two primaries, unknown and inactive (in
+    // scope or not — an inactive out-of-authority unit is
+    // indistinguishable from a missing one) are one
+    // identical 422 SCOPE_INVALID.
+    for units in [
+        json!([
+            { "unit_id": root.id, "role": "staff" },
+            { "unit_id": root.id, "role": "responsible" },
+        ]),
+        json!([
+            { "unit_id": root.id, "role": "staff", "is_primary": true },
+            { "unit_id": child.id, "role": "staff", "is_primary": true },
+        ]),
+        json!([{ "unit_id": 999_999, "role": "staff" }]),
+        json!([{ "unit_id": inactive_unit.id, "role": "staff" }]),
+        json!([{ "unit_id": inactive_outside.id, "role": "staff" }]),
+    ] {
+        assert_scope_invalid(&app.put(&url).token(&token).json(units_body(units)).await);
+    }
+
+    // An existing active unit beyond the caller's authority
+    // is 403 SCOPE_OUT_OF_AUTHORITY.
+    assert_envelope(
+        &app.put(&url)
+            .token(&token)
+            .json(units_body(json!([{ "unit_id": outside_unit.id, "role": "staff" }])))
+            .await,
+        403,
+        "SCOPE_OUT_OF_AUTHORITY",
+    );
+
+    // Structural problems are 422 VALIDATION_FAILED naming
+    // the field — never a silent clamp or default. No
+    // step-up exists here, so `current_password` is an
+    // unknown field.
+    let cases: Vec<(serde_json::Value, &str)> = vec![
+        (json!({}), "units"),
+        (json!({ "units": "root" }), "units"),
+        (units_body(json!([{ "unit_id": root.id }])), "units"),
+        (units_body(json!([{ "role": "staff" }])), "units"),
+        (units_body(json!([{ "unit_id": 0, "role": "staff" }])), "units"),
+        (units_body(json!([{ "unit_id": root.id, "role": "boss" }])), "units"),
+        (
+            units_body(json!([{ "unit_id": root.id, "role": "staff", "is_primary": "yes" }])),
+            "units",
+        ),
+        (
+            units_body(json!([{ "unit_id": root.id, "role": "staff", "extra": true }])),
+            "units",
+        ),
+        (
+            json!({ "units": [], "current_password": "password" }),
+            "current_password",
+        ),
+        (json!({ "units": [], "role_ids": [] }), "role_ids"),
+    ];
+    for (body, field) in cases {
+        assert_validation(&app.put(&url).token(&token).json(body).await, field);
+    }
+    assert_validation(&app.put(&url).token(&token).json(json!([])).await, "body");
+
+    // Every refusal left memberships, tokens and audit
+    // untouched.
+    assert_eq!(
+        membership_rows(target.id).await?,
+        [(root.id, "staff".to_string(), true)]
+    );
+    assert_eq!(audit_types_for(target.id).await?.len(), 0);
+    assert_eq!(api_token_count(target.id).await?, 1);
+    app.get("/api/v1/me").token(&target_token).await.assert_ok();
+
+    // Keeping an existing membership that sits outside the
+    // caller's scope is refused the same 403 (the replace
+    // never re-grants scope the caller no longer has);
+    // removing it is fine.
+    attach_to(&target, outside_unit.id, "staff").await?;
+    assert_envelope(
+        &app.put(&url)
+            .token(&token)
+            .json(units_body(json!([
+                { "unit_id": root.id, "role": "staff", "is_primary": true },
+                { "unit_id": outside_unit.id, "role": "staff" },
+            ])))
+            .await,
+        403,
+        "SCOPE_OUT_OF_AUTHORITY",
+    );
+    app.put(&url)
+        .token(&token)
+        .json(units_body(
+            json!([{ "unit_id": root.id, "role": "staff", "is_primary": true }]),
+        ))
+        .await
+        .assert_ok();
+    assert_eq!(
+        membership_rows(target.id).await?,
+        [(root.id, "staff".to_string(), true)]
+    );
+    assert_eq!(audit_types_for(target.id).await?, ["user.units_changed"]);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn replace_units_self_edit_and_admin_reservation(app: Application) -> laravel::Result<()> {
+    let (caller, token) = lifecycle_caller().await?;
+    let root = make_unit("root-unit").await?;
+    let child = make_unit_under("child-unit", root.id).await?;
+    attach_to(&caller, root.id, "staff").await?;
+    let body = units_body(json!([{ "unit_id": child.id, "role": "staff", "is_primary": true }]));
+
+    // Nobody edits their own memberships — the caller is
+    // visible to themselves through their root membership,
+    // so this is the service's self-edit refusal, not a 404.
+    assert_envelope(
+        &app.put(format!("/api/v1/users/{}/units", caller.id))
+            .token(&token)
+            .json(body.clone())
+            .await,
+        403,
+        "AUTH_FORBIDDEN",
+    );
+    assert_eq!(
+        membership_rows(caller.id).await?,
+        [(root.id, "staff".to_string(), false)]
+    );
+
+    // Not even an admin edits their own memberships.
+    let admin = make_user().await?;
+    assign_role(&admin, "admin").await?;
+    attach_to(&admin, root.id, "staff").await?;
+    let admin_token = give_token(&admin, &[USERS_WRITE]).await?;
+    assert_envelope(
+        &app.put(format!("/api/v1/users/{}/units", admin.id))
+            .token(&admin_token)
+            .json(body.clone())
+            .await,
+        403,
+        "AUTH_FORBIDDEN",
+    );
+
+    // An admin holder is reserved: a non-admin cannot
+    // replace their memberships; an admin can.
+    assert_envelope(
+        &app.put(format!("/api/v1/users/{}/units", admin.id))
+            .token(&token)
+            .json(body.clone())
+            .await,
+        403,
+        "AUTH_FORBIDDEN",
+    );
+    assert_eq!(
+        membership_rows(admin.id).await?,
+        [(root.id, "staff".to_string(), false)]
+    );
+    let other_admin = make_user().await?;
+    assign_role(&other_admin, "admin").await?;
+    attach_to(&other_admin, root.id, "staff").await?;
+    let other_admin_token = give_token(&other_admin, &[USERS_WRITE]).await?;
+    app.put(format!("/api/v1/users/{}/units", admin.id))
+        .token(&other_admin_token)
+        .json(body)
+        .await
+        .assert_ok();
+    assert_eq!(
+        membership_rows(admin.id).await?,
+        [(child.id, "staff".to_string(), true)]
+    );
+
+    Ok(())
+}
+
+/// Raw SQL for the rollback test's audit-failure trigger
+/// (the test database is Postgres, like CI).
+async fn raw_sql(sql: &'static str) -> laravel::Result<()> {
+    db::transaction(async move |tx| {
+        tx.query(sql).statement().await?;
+        Ok::<(), laravel::Error>(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn replace_units_audit_failure_rolls_back_everything(app: Application) -> laravel::Result<()> {
+    let (caller, token) = lifecycle_caller().await?;
+    let root = make_unit("root-unit").await?;
+    let child = make_unit_under("child-unit", root.id).await?;
+    attach_to(&caller, root.id, "staff").await?;
+    let (_person, target) = target_in(root.id, "user").await?;
+    attach_to(&target, root.id, "staff").await?;
+    target.set_primary_unit(root.id).await?;
+    let target_token = give_token(&target, &[USERS_READ]).await?;
+    let url = format!("/api/v1/users/{}/units", target.id);
+    let body = units_body(json!([{ "unit_id": child.id, "role": "responsible", "is_primary": true }]));
+
+    // The audit insert fails inside the mutation
+    // transaction: memberships, token revocation and the
+    // audit row all roll back together.
+    raw_sql(
+        "CREATE FUNCTION fail_units_audit() RETURNS trigger AS $$ \
+         BEGIN RAISE EXCEPTION 'audit unavailable'; END; $$ LANGUAGE plpgsql",
+    )
+    .await?;
+    raw_sql(
+        "CREATE TRIGGER fail_units_audit BEFORE INSERT ON activity_logs \
+         FOR EACH ROW WHEN (NEW.type = 'user.units_changed') \
+         EXECUTE FUNCTION fail_units_audit()",
+    )
+    .await?;
+    assert_envelope(
+        &app.put(&url).token(&token).json(body.clone()).await,
+        500,
+        "SERVER_ERROR",
+    );
+    assert_eq!(
+        membership_rows(target.id).await?,
+        [(root.id, "staff".to_string(), true)],
+        "the membership write rolled back"
+    );
+    assert_eq!(audit_types_for(target.id).await?.len(), 0);
+    assert_eq!(api_token_count(target.id).await?, 1, "the revocation rolled back");
+    app.get("/api/v1/me").token(&target_token).await.assert_ok();
+
+    // With the failure gone the same request applies whole.
+    raw_sql("DROP TRIGGER fail_units_audit ON activity_logs").await?;
+    raw_sql("DROP FUNCTION fail_units_audit()").await?;
+    app.put(&url).token(&token).json(body).await.assert_ok();
+    assert_eq!(
+        membership_rows(target.id).await?,
+        [(child.id, "responsible".to_string(), true)]
+    );
+    assert_eq!(audit_types_for(target.id).await?, ["user.units_changed"]);
+    assert_eq!(api_token_count(target.id).await?, 0);
 
     Ok(())
 }

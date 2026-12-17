@@ -1851,6 +1851,14 @@ async fn sync_user_units_inner(
                 return Ok(MutationOutcome::unchanged(target));
             }
             write_memberships(&target, &current, &desired).await?;
+            // The change is effective: the ETag validator
+            // (`updated_at`) moves with it, like
+            // `sync_user_access`; a no-op above returns
+            // before this and keeps the ETag.
+            boxed(db::table("users").filter(col("id").eq(user_id)).update(values! {
+                updated_at: laravel::now(),
+            }))
+            .await?;
             let tokens_revoked = revoke_tokens_of(&[user_id]).await?;
             record_audit(
                 actor_id,
@@ -1862,6 +1870,7 @@ async fn sync_user_units_inner(
                 &context,
             )
             .await?;
+            let target = load_user(user_id).await?.unwrap_or(target);
             Ok(MutationOutcome {
                 value: target,
                 changed: true,
