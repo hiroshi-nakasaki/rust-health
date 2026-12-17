@@ -1,6 +1,8 @@
 //! Roles and permissions (spatie/laravel-permission-rust), mapped from
 //! h-dashboard's PHP seeders: the 18 permissions, the 4 roles, fail-closed
-//! checks, and the `/admin` route guarded by `manage_users`.
+//! checks, and the `/admin` route guarded by `manage_users` (it redirects
+//! to the user list since user/role management task 10 of 12; the pages
+//! themselves are covered in `tests/admin_users.rs`).
 
 use app::models::{Person, User, UserPolicy};
 use app::seeders;
@@ -228,7 +230,10 @@ async fn admins_reach_admin(app: Application) -> laravel::Result<()> {
     let response = login(&app).await?;
     response.assert_redirect_to("/");
 
-    app.get("/admin").with_cookies_from(&response).await.assert_ok();
+    app.get("/admin")
+        .with_cookies_from(&response)
+        .await
+        .assert_redirect_to("/admin/users");
 
     Ok(())
 }

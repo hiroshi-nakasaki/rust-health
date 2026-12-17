@@ -39,17 +39,42 @@ pub fn routes(route: &mut Router) {
         route.middleware(redirect_if_password_change_required).group(|route| {
             route.get("/", welcome::show);
 
-            // Admin area: the first section is user management, so it
-            // requires `manage_users` — the same grant h-dashboard checks
-            // in PHP. Guests are redirected to /login by `Authenticate`;
+            // Admin user pages (user/role management task 10 of
+            // 12): `/admin` redirects to the user list, replacing
+            // the placeholder. List, reset-password, deactivate
+            // and restore need `manage_users`; create and the
+            // full edit additionally need `manage_roles` — the
+            // API dual gate, expressed as nested groups because
+            // names in one predicate are ORed. The handlers
+            // re-check both grants fresh from the database.
+            // Guests are redirected to /login by `Authenticate`;
             // signed-in users without the grant get 403.
             route
-                .get("/admin", admin::index)
                 .middleware(PermissionMiddleware::<User>::new(
                     PermissionRegistrar::default(),
                     MiddlewareKind::Permission,
                     ["manage_users"],
-                ));
+                ))
+                .group(|route| {
+                    route.get("/admin", admin::index);
+                    route.get("/admin/users", admin::users_index);
+                    route.post("/admin/users/{id}/reset-password", admin::users_reset_password);
+                    route.post("/admin/users/{id}/deactivate", admin::users_deactivate);
+                    route.post("/admin/users/{id}/restore", admin::users_restore);
+
+                    route
+                        .middleware(PermissionMiddleware::<User>::new(
+                            PermissionRegistrar::default(),
+                            MiddlewareKind::Permission,
+                            ["manage_roles"],
+                        ))
+                        .group(|route| {
+                            route.get("/admin/users/create", admin::users_create);
+                            route.post("/admin/users", admin::users_store);
+                            route.get("/admin/users/{id}/edit", admin::users_edit);
+                            route.put("/admin/users/{id}", admin::users_update);
+                        });
+                });
 
             // Personnel section (step 4 of 10): reading (list, create form,
             // edit form) needs `kargozini` or `manage_personnel` — the same

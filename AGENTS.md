@@ -724,7 +724,7 @@ holders fail that gate). The Dart smoke constructs `TicketsApi`.
 No ticket read/create endpoint yet (tasks 3 and 4). Tests in
 `tests/api_tickets.rs`; 256 tests green.
 
-## User/role management section (tasks 1–9 of 12 done; tickets paused)
+## User/role management section (tasks 1–10 of 12 done; tickets paused)
 
 Hiroshi redirected on 2026-12-15: tickets pause after task 2 of
 14 and user/role management (backlog section 8) is the current
@@ -1346,4 +1346,71 @@ clear-on-change, web logout while flagged; exact-shape
 assertions in `tests/api_auth.rs` and
 `tests/api_contract.rs` updated for the new fields and
 codes; 319 total), clippy, fmt and `npm run check` clean.
-Next is task 10 (web user/role panel).
+
+Task 10 added the web user pages (`src/http/handlers/admin.rs`,
+routes in `src/routes/web.rs`, pages
+`resources/js/pages/admin/users/{Index,Create,Edit}.tsx` +
+`resources/js/components/UserAccessForm.tsx`): `/admin` now
+redirects to `/admin/users` (the placeholder is gone; the
+route keeps its `manage_users` middleware, so guests still go
+to `/login` and grant-less users get 403 before the redirect).
+No security logic is duplicated — the handlers own only the
+web gates (fresh `manage_users` for list/reset/deactivate/
+restore, dual `manage_users` + `manage_roles` for create and
+the full edit, nested middleware groups plus a fresh handler
+re-check, mirroring the API), the fail-closed scope (the
+API's `scoped_user_target` reused; out-of-scope, missing,
+soft-deleted-where-the-API-excludes-it and non-numeric are
+the identical web 404, never h-dashboard's revealing 403),
+step-up (`current_password` on create, privilege-adding
+edits, reset and deactivate — the framework has no
+`auth.password_timeout`, so the recorded default; wrong or
+empty is a form error on `current_password` and mutates
+nothing; removals, neutral edits and restore need none) and
+form validation equivalent to the API (guard refusals keep
+the API's 403 and Persian message; missing role/permission/
+unit and conflicts are field errors). Rows are the API DTO
+(`api::api_users`), so `n_code` is masked 3+2 and never full
+in props; the list mirrors the API search (multi-word name,
+digit word = national code with Persian digits normalized),
+status `active|inactive|all` (default all), role/unit
+filters (an out-of-scope unit filter is an empty page, never
+a probe), the `id|name|created_at|updated_at` sort allowlist
+and personnel/units pagination (20, options 10/20/50), with
+roles, memberships (responsible/staff + primary, shown
+separate from the security role), active state and the
+`must_change_password` badge. Create is only from the
+person-candidates picker (person unit in scope, no account
+at all — a soft-deleted account blocks candidacy, the task-4
+recorded gap), hand-set password min:8, bcrypt cost 12,
+`must_change_password=true`, at least one role, ceiling and
+admin reservation from the service; the edit is the API
+full-sync diff (at least one role, memberships a subset of
+scope — keeping one that fell outside is 403, removing it is
+the way through — no `n_code`/person change, self-edit
+refused on the edit page and on submit even for an admin,
+last-active-admin survival on the service's `FOR UPDATE`
+rows). Reset/deactivate/restore follow the API lifecycle
+(step-up before any scope answer on reset/deactivate, none
+on restore; restore never revives tokens and is a no-op
+success on an active user). Every mutation is the service's
+one transaction: one `activity_logs` row (ids and
+role/permission names only, ip/user-agent, never a password
+or full national code), tokens revoked on an effective
+access change and untouched by a neutral edit, full rollback
+on error. There is no global menu/layout yet, so navigation
+is the section header and the list's permission-gated actions
+(`can_manage_roles`/`is_admin`/`current_user_id` props hide
+buttons; handlers enforce). No new API endpoint and
+`PLANNED` stays 1 (activity log, task 11); web
+role/permission pages are also task 11. Tests in
+`tests/admin_users.rs` (8 new: gates incl. fresh revocation
+and the `/admin` redirect, scoped/searchable/filterable/
+masked list + pagination, picker scope incl. soft-deleted
+blocking, create audit + must-change, refusals mutating
+nothing incl. wrong/empty step-up and ceiling, edit diff
+neutral/removal/addition step-up rules + token revocation,
+scope/self/admin-reservation identical 404s, reset/
+deactivate/restore lifecycle; 327 total), clippy, fmt,
+`npm run check` and `types:check` clean. Next is task 11
+(web role/permission pages + activity log).

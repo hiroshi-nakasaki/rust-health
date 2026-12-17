@@ -1219,7 +1219,7 @@ struct UserUnitRow {
 /// permissions are guard `web` only, like every other read of
 /// those tables; each summary list is in id order. The person
 /// must be eager-loaded (`.with(User::person)`).
-async fn api_users(users: Vec<User>) -> laravel::Result<Vec<ApiUser>> {
+pub(crate) async fn api_users(users: Vec<User>) -> laravel::Result<Vec<ApiUser>> {
     let user_ids: Vec<i64> = users.iter().map(|user| user.id).collect();
 
     let role_rows: Vec<UserNamedRow> = db::table("model_has_roles")
@@ -2504,7 +2504,7 @@ async fn validate_unit_memberships(memberships: &[UnitMembership], accessible_id
 /// the edit's step-up diff (the service re-judges the same
 /// delta in its transaction; this read only decides whether
 /// step-up is demanded at all).
-async fn current_access_ids(user_id: i64) -> laravel::Result<(Vec<i64>, Vec<i64>)> {
+pub(crate) async fn current_access_ids(user_id: i64) -> laravel::Result<(Vec<i64>, Vec<i64>)> {
     let role_ids: Vec<i64> = db::table("model_has_roles")
         .filter(col("model_type").eq(authorization::USER_MORPH) & col("model_id").eq(user_id))
         .pluck("role_id")
