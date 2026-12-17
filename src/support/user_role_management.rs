@@ -3,7 +3,10 @@
 //! and 11) and the `/api/v1` handlers (tasks 5–8) both call, so
 //! the guards cannot diverge between surfaces. No handler, route
 //! or UI lives here; this module is the RoleGuard port plus the
-//! audit and token-revocation wiring every mutation needs.
+//! audit and token-revocation wiring every mutation needs. Task 9
+//! of 12 adds the self-service password change
+//! ([`change_own_password`]) — the one mutation whose actor and
+//! target are the same user, clearing `must_change_password`.
 //!
 //! Guards, all enforced inside the mutation's transaction on
 //! `FOR UPDATE` locked rows, never from a stale handler snapshot:
@@ -150,6 +153,14 @@ pub enum AuditEvent {
     PermissionCreated,
     PermissionUpdated,
     PermissionDeleted,
+    /// The self-service password change (task 9 of 12). The
+    /// string form deliberately reuses the web flow's existing
+    /// `password_change` activity type (the `PasswordChanged`
+    /// listener), so both surfaces share one audit type instead
+    /// of splitting the trail by surface; the payload here
+    /// additionally carries the `must_change_password`
+    /// transition as booleans.
+    PasswordChanged,
 }
 
 impl AuditEvent {
@@ -173,6 +184,7 @@ impl AuditEvent {
             Self::PermissionCreated => "permission.created",
             Self::PermissionUpdated => "permission.updated",
             Self::PermissionDeleted => "permission.deleted",
+            Self::PasswordChanged => "password_change",
         }
     }
 
@@ -197,6 +209,8 @@ impl AuditEvent {
             Self::PermissionCreated => "ساخت مجوز",
             Self::PermissionUpdated => "ویرایش مجوز",
             Self::PermissionDeleted => "حذف مجوز",
+            // Same description the web listener writes.
+            Self::PasswordChanged => "تغییر رمز عبور",
         }
     }
 }
@@ -256,6 +270,15 @@ pub enum GuardError {
     Validation {
         message: &'static str,
     },
+    /// The caller's current password did not match the locked
+    /// fresh row (self-service change, task 9 of 12; identity
+    /// v0.8 section 13).
+    CurrentPasswordInvalid,
+    /// The new password does not meet the current policy —
+    /// 8–1024 characters and different from the current one,
+    /// the web form's rule (task 9 of 12; identity v0.8
+    /// section 13).
+    PasswordPolicyFailed,
 }
 
 impl GuardError {
@@ -279,6 +302,8 @@ impl GuardError {
             Self::RoleAssignmentConflict => ApiErrorCode::RoleAssignmentConflict,
             Self::Conflict { .. } => ApiErrorCode::Conflict,
             Self::Validation { .. } => ApiErrorCode::ValidationFailed,
+            Self::CurrentPasswordInvalid => ApiErrorCode::CurrentPasswordInvalid,
+            Self::PasswordPolicyFailed => ApiErrorCode::PasswordPolicyFailed,
         }
     }
 
@@ -296,6 +321,8 @@ impl GuardError {
             Self::PermissionNotFound => "مجوز درخواستی یافت نشد.".to_string(),
             Self::RoleAssignmentConflict => "این انتساب نقش با وضعیت فعلی تداخل دارد.".to_string(),
             Self::Conflict { message } | Self::Validation { message } => (*message).to_string(),
+            Self::CurrentPasswordInvalid => "رمز عبور فعلی اشتباه است.".to_string(),
+            Self::PasswordPolicyFailed => "رمز عبور جدید باید دست‌کم ۸ نویسه و متفاوت از رمز فعلی باشد.".to_string(),
         }
     }
 
@@ -867,6 +894,27 @@ fn validate_password(password: &str) -> GuardResult<()> {
         Err(GuardError::Validation {
             message: "رمز عبور باید دست‌کم ۸ نویسه باشد.",
         })
+    }
+}
+
+/// The self-service new-password policy (task 9 of 12): the
+/// create/reset bounds — 8–1024 characters — plus the web
+/// form's different-from-current rule, so a handed-over
+/// password can never be "changed" into itself and clear
+/// `must_change_password`. Judged before the current password
+/// is verified, mirroring the web flow, where form validation
+/// runs before the throttle and the current-password check: a
+/// policy refusal therefore burns no throttle budget and
+/// reveals nothing about the current password. The API
+/// handler consults this before its throttle check (the web
+/// order: validation, then throttle, then verification);
+/// [`change_own_password`] re-checks it so no caller can
+/// bypass the policy.
+pub fn validate_new_password(current_password: &str, new_password: &str) -> GuardResult<()> {
+    if (8..=1024).contains(&new_password.chars().count()) && new_password != current_password {
+        Ok(())
+    } else {
+        Err(GuardError::PasswordPolicyFailed)
     }
 }
 
@@ -2219,6 +2267,101 @@ async fn reset_user_password_inner(
                 changed: true,
                 tokens_revoked,
                 audit_event: Some(AuditEvent::UserPasswordReset),
+            })
+        })
+        .await
+    }))
+    .await
+}
+
+/// Self-service password change (task 9 of 12): the caller
+/// proves the current password and sets a new one, clearing
+/// `must_change_password`. One transaction: the user row is
+/// locked, the current password is verified against that
+/// locked fresh row (never a handler snapshot), the new hash
+/// (bcrypt cost 12, `hash::make` as everywhere else) and the
+/// cleared flag are written, every API token of the user —
+/// the caller's current one included — is revoked, and one
+/// audit row is written. The audit type reuses the web flow's
+/// `password_change` (see [`AuditEvent::PasswordChanged`]);
+/// old/new carry the user id and the flag transition as
+/// booleans only — never a password. A deactivated (or gone)
+/// account is refused like a wrong current password, so the
+/// answer never distinguishes them. The throttle is the
+/// handler's, like step-up: it checks the shared per-account
+/// budget before calling and burns it on
+/// [`GuardError::CurrentPasswordInvalid`].
+pub fn change_own_password<'a>(
+    actor: &'a User,
+    context: &'a AuditContext,
+    current_password: &'a str,
+    new_password: &'a str,
+) -> BoxFuture<'a, laravel::Result<MutationOutcome<User>>> {
+    Box::pin(change_own_password_inner(
+        actor,
+        context,
+        current_password,
+        new_password,
+    ))
+}
+
+async fn change_own_password_inner(
+    actor: &User,
+    context: &AuditContext,
+    current_password: &str,
+    new_password: &str,
+) -> laravel::Result<MutationOutcome<User>> {
+    if let Err(error) = validate_new_password(current_password, new_password) {
+        return refuse(error);
+    }
+    // Hash before the transaction so the row lock is not held
+    // for the new hash; the current-password verification
+    // itself runs inside, against the locked row.
+    let password_hash = boxed(laravel::hash::make(new_password)).await?;
+    let actor_id = actor.id;
+    let current_password = current_password.to_string();
+    let context = context.clone();
+    Box::pin(db::transaction(async move |_| {
+        // Two boxed phases (guards, then writes) so neither
+        // phase's frame carries the whole mutation body;
+        // see the module docs. Early `return`s in either
+        // phase return from this transaction closure.
+        let target = Box::pin(async move {
+            lock_rows("users", &[actor_id]).await?;
+            let Some(target) = load_user(actor_id).await? else {
+                return refuse(GuardError::CurrentPasswordInvalid);
+            };
+            if target.deleted_at.is_some() || !boxed(laravel::hash::check(&current_password, &target.password)).await {
+                return refuse(GuardError::CurrentPasswordInvalid);
+            }
+            Ok::<_, laravel::Error>(target)
+        })
+        .await?;
+        Box::pin(async move {
+            let had_flag = target.must_change_password;
+            boxed(db::table("users").filter(col("id").eq(actor_id)).update(values! {
+                password: String::from(password_hash),
+                must_change_password: false,
+                updated_at: laravel::now(),
+            }))
+            .await?;
+            let tokens_revoked = revoke_tokens_of(&[actor_id]).await?;
+            record_audit(
+                actor_id,
+                AuditEvent::PasswordChanged,
+                "User",
+                actor_id,
+                json!({ "user_id": actor_id, "must_change_password": had_flag }),
+                json!({ "user_id": actor_id, "must_change_password": false }),
+                &context,
+            )
+            .await?;
+            let target = load_user(actor_id).await?.unwrap_or(target);
+            Ok(MutationOutcome {
+                value: target,
+                changed: true,
+                tokens_revoked,
+                audit_event: Some(AuditEvent::PasswordChanged),
             })
         })
         .await

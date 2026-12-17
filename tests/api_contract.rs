@@ -574,8 +574,10 @@ fn the_error_code_enum_is_the_closed_list() {
 
     // The closed list: the ten ADR-2 codes, the two rust-health
     // local additions (STEP_UP_REQUIRED, PASSWORD_CHANGE_REQUIRED
-    // — not in the shared contracts yet) and the six access-
-    // control section-10 codes. The shared contract's
+    // — not in the shared contracts yet), the six access-
+    // control section-10 codes and the two identity section-13
+    // codes (CURRENT_PASSWORD_INVALID, PASSWORD_POLICY_FAILED,
+    // task 9 of 12). The shared contract's
     // ACCESS_DENIED is deliberately not a separate code here (it
     // maps to AUTH_FORBIDDEN) and DELEGATION_NOT_ALLOWED /
     // DELEGATION_EXPIRED are deferred with general delegation, so
@@ -599,6 +601,8 @@ fn the_error_code_enum_is_the_closed_list() {
         "SCOPE_REQUIRED",
         "SCOPE_INVALID",
         "SCOPE_OUT_OF_AUTHORITY",
+        "CURRENT_PASSWORD_INVALID",
+        "PASSWORD_POLICY_FAILED",
     ]
     .iter()
     .map(|code| code.to_string())
@@ -627,6 +631,8 @@ fn the_error_code_enum_is_the_closed_list() {
         ApiErrorCode::ScopeRequired,
         ApiErrorCode::ScopeInvalid,
         ApiErrorCode::ScopeOutOfAuthority,
+        ApiErrorCode::CurrentPasswordInvalid,
+        ApiErrorCode::PasswordPolicyFailed,
     ]
     .iter()
     .map(|code| code.as_str().to_string())
@@ -645,6 +651,8 @@ fn the_error_code_enum_is_the_closed_list() {
         (ApiErrorCode::ScopeRequired, 422),
         (ApiErrorCode::ScopeInvalid, 422),
         (ApiErrorCode::ScopeOutOfAuthority, 403),
+        (ApiErrorCode::CurrentPasswordInvalid, 422),
+        (ApiErrorCode::PasswordPolicyFailed, 422),
     ] {
         assert_eq!(code.status().as_u16(), status, "{}", code.as_str());
     }
@@ -666,9 +674,19 @@ fn response_schemas_pin_the_exact_shapes() {
     let cases: [(&str, &[&str]); 17] = [
         (
             "TokenResponse",
-            &["token", "token_type", "expires_at", "expires_in", "abilities"],
+            &[
+                "token",
+                "token_type",
+                "expires_at",
+                "expires_in",
+                "abilities",
+                "must_change_password",
+            ],
         ),
-        ("MeResponse", &["id", "name", "n_code", "abilities", "units"]),
+        (
+            "MeResponse",
+            &["id", "name", "n_code", "abilities", "units", "must_change_password"],
+        ),
         (
             "Unit",
             &[

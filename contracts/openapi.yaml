@@ -4,7 +4,7 @@ info:
     version: 1.1.0
     description:
         "The versioned `/api/v1` contract of rust-health (API-first phase, task 9 of 12, persons added in task 11,
-        ticket meta/target-units in tickets task 2, user/role management operations planned in that section's task 2 of 12 and implemented through task 8 of 12).
+        ticket meta/target-units in tickets task 2, user/role management operations planned in that section's task 2 of 12 and implemented through task 9 of 12).
         `info.version` tracks the v1 surface: every production `/api/v1` route is in this document, and so is every PLANNED
         user/role management operation, marked `x-planned: true` with its implementation task in `x-implementation-task`.
         The contract test (`tests/api_contract.rs`) accounts exactly: documented operations = implemented routes + the explicit
@@ -23,12 +23,25 @@ info:
         its own throttle of 5 failed attempts a minute per IP and per account, and health is exempt.
 
 
+        `must_change_password` enforcement (user/role management task 9 of 12): an account an admin created or reset by hand
+        must change the handed-over password before using the API. Login still mints a token and both the login/refresh answer
+        (`TokenResponse`) and `GET /api/v1/me` carry the flag; while it is set the token reaches only `GET /api/v1/me`,
+        `POST /api/v1/auth/password/change` and `POST /api/v1/logout`, and token refresh plus every gated operation answer 403
+        `PASSWORD_CHANGE_REQUIRED` before the ability gate. The flag is read fresh from the database on every request, never from
+        the token, and a successful change clears it and revokes every token of the account, the current one included. The shared
+        contracts are silent on this flag and on `PASSWORD_CHANGE_REQUIRED` — a deliberate rust-health local deviation, recorded
+        here; the change operation itself follows the shared contract (identity v0.8 section 8), including its
+        `/auth/password/change` path, which sits beside the flat `/login`, `/logout` and `/me` naming of the earlier operations —
+        a recorded naming gap, kept rather than renaming either side.
+
+
         Every error under `/api/v1` is the ADR-2 envelope `{message, code, errors?}`: `errors` is present only on 422 and
         names each invalid field. `code` is the closed, machine-readable list on the `ApiError` schema; clients branch on
         status + `code` + `errors` keys, never on `message`, which is Persian and may change. An entity outside the caller's
         scope is the same 404 `RESOURCE_NOT_FOUND` as a missing one, so existence never leaks; `SCOPE_OUT_OF_AUTHORITY` is
         only for a granted scope reaching beyond the caller's authority, never for an out-of-scope target. `STEP_UP_REQUIRED`
-        and `PASSWORD_CHANGE_REQUIRED` are rust-health local additions, not yet in the shared contracts; the shared contract's
+        and `PASSWORD_CHANGE_REQUIRED` are rust-health local additions, not yet in the shared contracts, while
+        `CURRENT_PASSWORD_INVALID` and `PASSWORD_POLICY_FAILED` are the shared identity contract's codes (v0.8 section 13); the shared contract's
         `ACCESS_DENIED` maps to `AUTH_FORBIDDEN` here and its delegation codes are deferred with general delegation.
 
 
@@ -99,7 +112,8 @@ paths:
                 Public. Persian and Arabic digits in `n_code` are normalized and the national-code check digit is
                 validated. A wrong password, an unknown national code and a soft-deleted account are the identical 401 `AUTH_INVALID_CREDENTIALS`,
                 with no hint which. Failed attempts count against a throttle of 5 a minute per IP and per account; a successful
-                login clears the account budget. The token's abilities are exactly the projection of the user's current permissions
+                login clears the account budget. A flagged account (`must_change_password` true in the answer) still logs in, with a
+                token restricted to me/change-password/logout until the password is changed. The token's abilities are exactly the projection of the user's current permissions
                 (including `tickets:read`/`tickets:write`). The plaintext token is in this response once and is never stored
                 or shown again.
             x-access: public
@@ -152,7 +166,7 @@ paths:
             summary: Revoke the current token
             description:
                 "Self-scoped: any valid token, no ability gate. Only the token presented with this request is revoked;
-                the user's other tokens keep working."
+                the user's other tokens keep working. Reachable while `must_change_password` is set."
             x-access: self
             security:
                 - bearerAuth: []
@@ -193,7 +207,10 @@ paths:
                 the token's life; earlier is 400 `TOKEN_REFRESH_TOO_EARLY` and the current token stays valid. Success answers
                 exactly like login: a new plaintext shown once, same token name, abilities rebuilt from current permissions,
                 24-hour expiry, and the old token revoked. Presenting a rotated token again to any v1 route is reuse: every
-                still-active token of its family is revoked and the answer is the generic 401. There is no grace window."
+                still-active token of its family is revoked and the answer is the generic 401. There is no grace window. A caller who
+                must change their own password first is refused with 403 `PASSWORD_CHANGE_REQUIRED` before any rotation, so a restricted
+                token cannot be rotated into a fresh one; the answer's `must_change_password` is therefore false in practice and is
+                present only to keep one token-response shape with login."
             x-access: self
             security:
                 - bearerAuth: []
@@ -220,6 +237,14 @@ paths:
                         application/json:
                             schema:
                                 $ref: '#/components/schemas/ApiError'
+                '403':
+                    description:
+                        The caller must change their own password first (`PASSWORD_CHANGE_REQUIRED`); the current token
+                        is not rotated and stays valid only for me/change-password/logout.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
                 '429':
                     description:
                         'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait
@@ -241,7 +266,8 @@ paths:
                 "Self-scoped: any valid token, no ability gate. `n_code` is masked (first three and last two digits);
                 the full national code never leaves the server. `abilities` are the current token's own, not rebuilt from
                 permissions. `units` is every membership of the caller, in unit-id order. No role or permission names are
-                returned."
+                returned. `must_change_password` reports the forced-change flag, read fresh; this operation stays reachable
+                while it is set."
             x-access: self
             security:
                 - bearerAuth: []
@@ -264,6 +290,67 @@ paths:
                     description:
                         'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait
                         `Retry-After` seconds.'
+                    headers:
+                        Retry-After:
+                            $ref: '#/components/headers/RetryAfter'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+    /api/v1/auth/password/change:
+        post:
+            tags:
+                - auth
+            operationId: changePassword
+            summary: Change the caller's own password
+            description: "Self-scoped: any valid token, no ability gate, and one of the three operations a flagged
+                (`must_change_password`) caller may still reach. The current password is verified against the account, the new
+                password must meet the current policy (8-1024 characters and different from the current one, the web form's rule),
+                and on success the flag is cleared, every token of the account — the current one included — is revoked, and the
+                change is audited; the client must log in again with the new password. The raw password never appears in a log,
+                the audit trail or the response. Five wrong current-password guesses in 15 minutes lock the operation (the web
+                form's per-account throttle, shared across both surfaces); a policy or structural refusal burns no budget.
+                Unknown fields are named in the 422, like the other strict bodies."
+            x-access: self
+            security:
+                - bearerAuth: []
+            requestBody:
+                required: true
+                content:
+                    application/json:
+                        schema:
+                            $ref: '#/components/schemas/ChangePasswordRequest'
+            responses:
+                '200':
+                    description:
+                        The password is changed, `must_change_password` is cleared and every token of the account is
+                        revoked; log in again with the new password.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/MessageResponse'
+                '401':
+                    description:
+                        No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause
+                        is never distinguished.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '422':
+                    description: 'Refused (`CURRENT_PASSWORD_INVALID` when the current password does not match, naming
+                        `current_password`; `PASSWORD_POLICY_FAILED` when the new password is outside the policy, naming
+                        `new_password`; `VALIDATION_FAILED` for structural problems such as unknown, missing or non-string
+                        fields, or a non-object body naming `body`). Nothing changes and the token stays valid.'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '429':
+                    description:
+                        'Change-password throttle exhausted (`RATE_LIMITED`): 5 wrong current-password guesses in 15
+                        minutes per account, shared with the web form; or the general limit of 60 authenticated requests a
+                        minute per user. Wait `Retry-After` seconds.'
                     headers:
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
@@ -389,8 +476,8 @@ paths:
                                 $ref: '#/components/schemas/ApiError'
                 '403':
                     description:
-                        Authenticated, but the `units:read` ability or the `organization` permission is missing (`AUTH_FORBIDDEN`).
-                        An ability alone never grants access.
+                        Authenticated, but the `units:read` ability or the `organization` permission is missing (`AUTH_FORBIDDEN`),
+                        or the caller must change their own password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants access.
                     content:
                         application/json:
                             schema:
@@ -454,8 +541,8 @@ paths:
                                 $ref: '#/components/schemas/ApiError'
                 '403':
                     description:
-                        Authenticated, but the `units:read` ability or the `organization` permission is missing (`AUTH_FORBIDDEN`).
-                        An ability alone never grants access.
+                        Authenticated, but the `units:read` ability or the `organization` permission is missing (`AUTH_FORBIDDEN`),
+                        or the caller must change their own password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants access.
                     content:
                         application/json:
                             schema:
@@ -621,7 +708,8 @@ paths:
                 '403':
                     description:
                         Authenticated, but the `persons:read` ability or both of the `kargozini` / `manage_personnel`
-                        permissions are missing (`AUTH_FORBIDDEN`). An ability alone never grants access.
+                        permissions are missing (`AUTH_FORBIDDEN`), or the caller must change their own password first
+                        (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants access.
                     content:
                         application/json:
                             schema:
@@ -688,7 +776,8 @@ paths:
                 '403':
                     description:
                         Authenticated, but the `persons:read` ability or both of the `kargozini` / `manage_personnel`
-                        permissions are missing (`AUTH_FORBIDDEN`). An ability alone never grants access.
+                        permissions are missing (`AUTH_FORBIDDEN`), or the caller must change their own password first
+                        (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants access.
                     content:
                         application/json:
                             schema:
@@ -745,7 +834,8 @@ paths:
                 '403':
                     description:
                         Authenticated, but the `tickets:write` ability or the `create_ticket` permission is missing
-                        (`AUTH_FORBIDDEN`). An ability alone never grants access.
+                        (`AUTH_FORBIDDEN`), or the caller must change their own password first (`PASSWORD_CHANGE_REQUIRED`).
+                        An ability alone never grants access.
                     content:
                         application/json:
                             schema:
@@ -821,7 +911,8 @@ paths:
                 '403':
                     description:
                         Authenticated, but the `tickets:write` ability or the `create_ticket` permission is missing
-                        (`AUTH_FORBIDDEN`). An ability alone never grants access.
+                        (`AUTH_FORBIDDEN`), or the caller must change their own password first (`PASSWORD_CHANGE_REQUIRED`).
+                        An ability alone never grants access.
                     content:
                         application/json:
                             schema:
@@ -3353,6 +3444,28 @@ components:
                     description:
                         Optional client-chosen token name (for example the device model), stored on the token row.
                         Absent or blank means the token is named `api`.
+        ChangePasswordRequest:
+            type: object
+            additionalProperties: false
+            required:
+                - current_password
+                - new_password
+            properties:
+                current_password:
+                    type: string
+                    format: password
+                    writeOnly: true
+                    description: The caller's current password, verified against the account. A mismatch is 422
+                        `CURRENT_PASSWORD_INVALID`.
+                new_password:
+                    type: string
+                    format: password
+                    minLength: 8
+                    maxLength: 1024
+                    writeOnly: true
+                    description:
+                        The new password — 8-1024 characters and different from the current one. Outside the policy is
+                        422 `PASSWORD_POLICY_FAILED`.
         Ability:
             type: string
             description:
@@ -3380,6 +3493,7 @@ components:
                 - expires_at
                 - expires_in
                 - abilities
+                - must_change_password
             properties:
                 token:
                     type: string
@@ -3401,6 +3515,12 @@ components:
                     uniqueItems: true
                     items:
                         $ref: '#/components/schemas/Ability'
+                must_change_password:
+                    type: boolean
+                    description:
+                        Whether the account must change its password before using the API beyond me/change-password/logout.
+                        Login reports the real flag; refresh is refused while it is set, so a refresh answer carries false
+                        in practice — the field keeps one token-response shape for both.
         LogoutResponse:
             type: object
             additionalProperties: false
@@ -3440,6 +3560,7 @@ components:
                 - n_code
                 - abilities
                 - units
+                - must_change_password
             properties:
                 id:
                     type: integer
@@ -3462,6 +3583,11 @@ components:
                     description: Every unit membership of the caller, in unit-id order.
                     items:
                         $ref: '#/components/schemas/MeUnit'
+                must_change_password:
+                    type: boolean
+                    description:
+                        Whether the account must change its password before using the API beyond me/change-password/logout,
+                        read fresh from the account on every request.
         Unit:
             type: object
             additionalProperties: false
@@ -4766,10 +4892,10 @@ components:
             additionalProperties: false
             description:
                 "The ADR-2 error envelope. `errors` is present only on 422 and names each invalid field. `code` is
-                closed: a new code may be added, an existing code's meaning never changes. 409 `CONFLICT` / `ROLE_ASSIGNMENT_CONFLICT`
-                and 412 `PRECONDITION_FAILED` belong to the planned user/role management operations and are not returned by
-                implemented operations today; `STEP_UP_REQUIRED` and `PASSWORD_CHANGE_REQUIRED` are rust-health local additions;
-                500 `SERVER_ERROR` exposes no internal detail."
+                closed: a new code may be added, an existing code's meaning never changes. `STEP_UP_REQUIRED` and
+                `PASSWORD_CHANGE_REQUIRED` are rust-health local additions (the shared contracts are silent on the
+                must-change flag); `CURRENT_PASSWORD_INVALID` and `PASSWORD_POLICY_FAILED` are the shared identity
+                contract's codes (v0.8 section 13); 500 `SERVER_ERROR` exposes no internal detail."
             required:
                 - message
                 - code
@@ -4798,6 +4924,8 @@ components:
                         - SCOPE_REQUIRED
                         - SCOPE_INVALID
                         - SCOPE_OUT_OF_AUTHORITY
+                        - CURRENT_PASSWORD_INVALID
+                        - PASSWORD_POLICY_FAILED
                 errors:
                     type: object
                     description: Field errors, present only on 422.

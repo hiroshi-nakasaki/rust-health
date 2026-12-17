@@ -33,7 +33,14 @@
 //! `.../restore` behind `users:write` + `manage_users`),
 //! delegating to the same service layer. Task 8 of 12 adds
 //! the unit-membership full-sync (`PUT /users/{id}/units`
-//! behind `users:write` + `manage_users` alone).
+//! behind `users:write` + `manage_users` alone). Task 9 of 12
+//! adds `must_change_password` enforcement: the flag on the
+//! login/refresh and `me` responses, and the self-scoped
+//! `POST /auth/password/change` — one of the three routes a
+//! flagged caller's restricted token may still reach (the
+//! middleware in `src/http/middleware/must_change_password.rs`
+//! refuses refresh and every gated route with 403
+//! `PASSWORD_CHANGE_REQUIRED`).
 //!
 //! Every error here is raised as `ApiError` (or mapped by
 //! `support::api_error::respond`) so it renders the ADR-2
@@ -54,7 +61,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::events::{LoginLockout, UserLoggedIn, UserLoggedOut};
-use crate::http::handlers::auth::NationalCode;
+use crate::http::handlers::auth::{NationalCode, change_password_limit, change_password_throttle_key};
 use crate::models::{IdempotencyKey, Person, Ticket, Unit, User};
 use crate::support::access;
 use crate::support::api_error::{ApiError, ApiErrorCode};
@@ -112,6 +119,10 @@ pub struct ApiLogin {
 /// (per-IP and per-account, keys separate from the web login);
 /// exhausting either is `429 RATE_LIMITED` with `Retry-After`.
 /// A successful login clears the account budget, like the web.
+/// A flagged account (`must_change_password`, task 9 of 12)
+/// still logs in: the response carries the flag and the token
+/// is restricted to me/change-password/logout until the
+/// password is changed.
 pub async fn login(form: ValidRequest<ApiLogin>) -> laravel::Result<Json<serde_json::Value>> {
     let n_code = national_code::normalize_national_code(&form.n_code);
     let ip = form.request().ip();
@@ -180,15 +191,21 @@ pub async fn login(form: ValidRequest<ApiLogin>) -> laravel::Result<Json<serde_j
         laravel::report(error);
     }
 
-    Ok(token_response(issued))
+    Ok(token_response(issued, user.must_change_password))
 }
 
 /// The one token-issuing response shape, shared by login (task 5)
 /// and refresh (task 6) so the two cannot drift: exactly
 /// `{token, token_type: "Bearer", expires_at, expires_in,
-/// abilities}`, the plaintext shown this once, `expires_at`
-/// ISO-8601 UTC and `expires_in` its remaining seconds.
-fn token_response(issued: api_tokens::IssuedApiToken) -> Json<serde_json::Value> {
+/// abilities, must_change_password}`, the plaintext shown this
+/// once, `expires_at` ISO-8601 UTC and `expires_in` its
+/// remaining seconds. The flag (task 9 of 12) rides both
+/// answers to keep one shape: login reports the account's real
+/// flag, while refresh is refused for a flagged caller before
+/// it can rotate, so a refresh answer's flag is `false` in
+/// practice — the value passed is still the caller's actual
+/// flag, never a hardcoded constant.
+fn token_response(issued: api_tokens::IssuedApiToken, must_change_password: bool) -> Json<serde_json::Value> {
     let now: Timestamp = laravel::now().into();
     let expires_in = (issued.token.expires_at.as_second() - now.as_second()).max(0);
 
@@ -198,6 +215,7 @@ fn token_response(issued: api_tokens::IssuedApiToken) -> Json<serde_json::Value>
         "expires_at": issued.token.expires_at,
         "expires_in": expires_in,
         "abilities": issued.token.abilities.0,
+        "must_change_password": must_change_password,
     }))
 }
 
@@ -243,21 +261,28 @@ pub async fn logout(
 /// refreshes gets the same generic 401 without harming the
 /// winner's token. Authenticated without a token (`acting_as`)
 /// fails closed with that 401 — there is nothing to rotate. No
-/// grace window, no `Idempotency-Key`.
+/// grace window, no `Idempotency-Key`. A flagged caller
+/// (`must_change_password`, task 9 of 12) never reaches here:
+/// the must-change middleware answers 403
+/// `PASSWORD_CHANGE_REQUIRED` first, so a restricted token
+/// cannot be rotated into a fresh one.
 pub async fn refresh(Authenticated(user): Authenticated<User>) -> laravel::Result<Json<serde_json::Value>> {
     let Some(current) = api_tokens::current() else {
         return Err(ApiError::unauthenticated().into_error());
     };
 
     match api_tokens::refresh(&user, current.id).await? {
-        api_tokens::RefreshOutcome::Rotated(issued) => Ok(token_response(*issued)),
+        api_tokens::RefreshOutcome::Rotated(issued) => Ok(token_response(*issued, user.must_change_password)),
         api_tokens::RefreshOutcome::TooEarly => Err(ApiError::token_refresh_too_early().into_error()),
         api_tokens::RefreshOutcome::Unauthenticated => Err(ApiError::unauthenticated().into_error()),
     }
 }
 
 /// `GET /api/v1/me` — self-scoped, behind the token guard, no
-/// ability gate. Exactly `{id, name, n_code, abilities, units}`:
+/// ability gate. Exactly `{id, name, n_code, abilities, units,
+/// must_change_password}` (the flag added in task 9 of 12, read
+/// from the reloaded row so a restricted caller can see why
+/// everything else is 403):
 /// the name from the linked person, the national code masked
 /// (first three + last two digits, never the full code),
 /// `abilities` from the current token itself — not rebuilt from
@@ -291,7 +316,169 @@ pub async fn me(Authenticated(user): Authenticated<User>) -> laravel::Result<Jso
             "role": unit.join.role,
             "is_primary": unit.join.is_primary,
         })).collect::<Vec<_>>(),
+        "must_change_password": user.must_change_password,
     })))
+}
+
+/// The structurally validated change-password body.
+struct ChangePasswordBody {
+    current_password: String,
+    new_password: String,
+}
+
+/// Strict structural validation against `ChangePasswordRequest`:
+/// exactly `current_password` and `new_password`, both strings;
+/// unknown fields are named in one 422 `VALIDATION_FAILED`,
+/// like the other hand-parsed bodies. The new password's
+/// *policy* (8–1024 characters, different from the current
+/// one) is not judged here — that is the service's
+/// `PASSWORD_POLICY_FAILED`, so the two refusals keep their
+/// distinct contract codes. Passwords are never trimmed.
+fn parse_change_password_body(body: &serde_json::Value) -> Result<ChangePasswordBody, ApiError> {
+    let object = body.as_object().expect("caller checked the object shape");
+    let mut errors: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+    for field in object.keys() {
+        if !matches!(field.as_str(), "current_password" | "new_password") {
+            push_invalid(&mut errors, field);
+        }
+    }
+    let current_password = match object.get("current_password").and_then(serde_json::Value::as_str) {
+        Some(password) => password.to_string(),
+        None => {
+            push_invalid(&mut errors, "current_password");
+            String::new()
+        }
+    };
+    let new_password = match object.get("new_password").and_then(serde_json::Value::as_str) {
+        Some(password) => password.to_string(),
+        None => {
+            push_invalid(&mut errors, "new_password");
+            String::new()
+        }
+    };
+
+    if errors.is_empty() {
+        Ok(ChangePasswordBody {
+            current_password,
+            new_password,
+        })
+    } else {
+        Err(ApiError::validation(errors))
+    }
+}
+
+/// The one 422 `PASSWORD_POLICY_FAILED` answer, naming
+/// `new_password` — shared by the handler's policy pre-check
+/// and the service refusal it mirrors.
+fn password_policy_failed_error() -> laravel::Error {
+    ApiError::password_policy_failed(field_errors(
+        "new_password",
+        "رمز عبور جدید باید دست‌کم ۸ نویسه و متفاوت از رمز فعلی باشد.",
+    ))
+    .into_error()
+}
+
+/// `POST /api/v1/auth/password/change` — self-scoped, behind
+/// the token guard, no ability gate (user/role management task
+/// 9 of 12; the shared contract's path and rules, identity
+/// v0.8 section 8 — beside the flat login/logout/me naming, a
+/// recorded gap). One of the three routes a flagged caller's
+/// restricted token may reach, and equally open to an
+/// unflagged caller changing their password voluntarily.
+///
+/// The mutation is the service's `change_own_password`: in one
+/// transaction the current password is verified against the
+/// locked fresh row, the new hash (bcrypt cost 12) is stored,
+/// `must_change_password` is cleared, every API token of the
+/// caller — the current one included — is revoked, and one
+/// `password_change` audit row (the web flow's type, ids and
+/// booleans only, ip/user-agent) is written; the raw password
+/// never reaches a log, the audit trail or the response.
+/// Success answers `200 {message}` like logout — the caller
+/// must log in again with the new password, so there is no
+/// token or profile to return.
+///
+/// Refusals keep their contract codes (identity v0.8
+/// section 13): a wrong current password is 422
+/// `CURRENT_PASSWORD_INVALID` naming `current_password`, a
+/// new password outside the policy (8–1024 characters,
+/// different from the current one — the create/reset bounds
+/// plus the web form's rule) is 422 `PASSWORD_POLICY_FAILED`
+/// naming `new_password`, and structural problems (unknown
+/// fields, missing/non-string values, a non-object body) are
+/// 422 `VALIDATION_FAILED`. The web form's per-account
+/// throttle applies unchanged — five wrong current-password
+/// guesses in 15 minutes, the same key and budget as the web
+/// surface, so alternating surfaces cannot double the guesses;
+/// a policy or structural refusal burns nothing (validation
+/// runs first, as on the web), a wrong current password burns
+/// one, success clears the budget, and an exhausted budget is
+/// 429 `RATE_LIMITED` with `Retry-After` before any password
+/// is checked. Authenticated without a token (`acting_as`)
+/// fails closed with 401, like the other self-scoped routes.
+pub async fn change_password(
+    Authenticated(user): Authenticated<User>,
+    request: Request,
+) -> laravel::Result<Json<serde_json::Value>> {
+    if api_tokens::current().is_none() {
+        return Err(ApiError::unauthenticated().into_error());
+    }
+    let body = match json_object_body(&request) {
+        Ok(body) => body,
+        Err(error) => return Err(error.into_error()),
+    };
+    let parsed = match parse_change_password_body(&body) {
+        Ok(parsed) => parsed,
+        Err(error) => return Err(error.into_error()),
+    };
+
+    // Policy first, as form validation runs first on the web:
+    // a policy refusal is answered before the throttle check
+    // and burns no budget. The service re-checks the same
+    // policy, so this pre-check cannot be bypassed into a
+    // weaker one.
+    if user_role_management::validate_new_password(&parsed.current_password, &parsed.new_password).is_err() {
+        return Err(password_policy_failed_error());
+    }
+
+    // The shared per-account budget is checked before the
+    // current password, so a locked-out account cannot burn
+    // guesses probing it — the web handler's order.
+    let limit = change_password_limit();
+    let key = change_password_throttle_key(user.id);
+    if let Err(too_many) = rate_limit::check(&key, limit).await? {
+        return Err(too_many.into());
+    }
+
+    let context = audit_context(&request);
+    let outcome =
+        user_role_management::change_own_password(&user, &context, &parsed.current_password, &parsed.new_password)
+            .await;
+    if let Err(error) = outcome {
+        if let Some(guard) = error.downcast_ref::<GuardError>() {
+            match guard {
+                GuardError::CurrentPasswordInvalid => {
+                    rate_limit::hit(&key, limit).await?;
+                    return Err(ApiError::current_password_invalid(field_errors(
+                        "current_password",
+                        "رمز عبور فعلی اشتباه است.",
+                    ))
+                    .into_error());
+                }
+                GuardError::PasswordPolicyFailed => {
+                    return Err(password_policy_failed_error());
+                }
+                _ => {}
+            }
+        }
+        return Err(map_user_management_error(error));
+    }
+
+    // A successful change clears the account's budget (#1719).
+    rate_limit::clear(&key).await?;
+
+    Ok(Json(json!({ "message": "رمز عبور با موفقیت تغییر کرد." })))
 }
 
 /// One unit as the v1 API returns it (task 8) — an explicit DTO,

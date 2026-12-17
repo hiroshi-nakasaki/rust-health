@@ -724,7 +724,7 @@ holders fail that gate). The Dart smoke constructs `TicketsApi`.
 No ticket read/create endpoint yet (tasks 3 and 4). Tests in
 `tests/api_tickets.rs`; 256 tests green.
 
-## User/role management section (tasks 1–8 of 12 done; tickets paused)
+## User/role management section (tasks 1–9 of 12 done; tickets paused)
 
 Hiroshi redirected on 2026-12-15: tickets pause after task 2 of
 14 and user/role management (backlog section 8) is the current
@@ -1245,3 +1245,105 @@ shortcut + membership-only visibility, scope codes +
 validation + keeping an out-of-scope membership, self-edit
 incl. admin + admin reservation, audit-failure rollback via
 a Postgres trigger; 310 total), clippy and fmt clean.
+
+Task 9 added `must_change_password` enforcement (the flag
+itself landed in task 3; until now nothing read it). API:
+`require_password_changed`
+(`src/http/middleware/must_change_password.rs`) is mounted
+inside the token guard and the general rate limit, before
+the ability gates — auth -> rate limit -> must-change ->
+ability — around refresh and every gated route, while the
+exempt self-scoped trio (`GET /me`,
+`POST /auth/password/change`, `POST /logout`) sits outside
+it in `src/routes/api.rs`; health/login stay public and a
+flagged login still mints a restricted token. A flagged
+caller gets 403 `PASSWORD_CHANGE_REQUIRED` in the envelope
+whatever their abilities/permissions, refresh included, so
+a restricted token cannot be rotated. The flag is read
+fresh from the `users` row per request (never from the
+token), so an admin reset restricts already-issued tokens
+at once and clearing it lifts the restriction just as
+fast. No current token (`acting_as`) passes the middleware
+untouched, like the rate limit, so gated routes stay 403
+`AUTH_FORBIDDEN` and self routes 401 — the fail-closed
+answers did not change. `must_change_password` joined the
+login answer and `GET /me` (additive, `n_code` still
+masked); refresh shares the `token_response` shape and
+carries the field too — `false` in practice, since refresh
+is refused while flagged, but the caller's actual flag is
+passed, never a hardcoded constant. The change endpoint is
+the shared contract's `POST /api/v1/auth/password/change`
+(identity v0.8 section 8; beside the flat login/logout/me
+naming — a recorded gap in the spec intro, neither side
+renamed), self-scoped with no ability gate, strict
+hand-parsed body (unknown fields named in one 422
+`VALIDATION_FAILED`, non-object/invalid JSON is
+`errors.body`, passwords never trimmed). The mutation is
+the service's `change_own_password` (boxed-future
+discipline like the rest of the module): policy first
+(8–1024 chars, the create/reset bounds, plus the web
+form's different-from-current rule so the handed-over
+password cannot be "changed" into itself — 422
+`PASSWORD_POLICY_FAILED` naming `new_password`), then one
+transaction that locks the user row, verifies the current
+password against that locked fresh row (wrong, or a
+deactivated/gone account, is the identical 422
+`CURRENT_PASSWORD_INVALID` naming `current_password`),
+stores the bcrypt-cost-12 hash, clears the flag, revokes
+every API token including the current one and writes one
+audit row. Both codes are identity v0.8 section 13,
+added to `ApiErrorCode`, the spec enum and the contract
+test's closed list; the flag and `PASSWORD_CHANGE_REQUIRED`
+themselves are absent from the shared contracts — a
+deliberate local deviation recorded in the spec intro.
+The audit type reuses the web flow's `password_change`
+(`AuditEvent::PasswordChanged`, same Persian description)
+so both surfaces share one trail type; old/new carry the
+user id and the flag transition as booleans only, with
+ip/user-agent, never a password. Success is `200
+{message}` like logout (the caller logs in again; no
+token or profile to return). The web form's per-account
+throttle applies unchanged and shared — five wrong
+current-password guesses in 15 minutes under the same
+`change-password:account:{id}` key
+(`handlers::auth::change_password_limit` /
+`change_password_throttle_key` are the one source), so
+alternating surfaces cannot double the guesses; the
+handler checks policy before the throttle (the web order:
+validation, throttle, verification), a policy/structural
+refusal burns nothing, a wrong current burns one, success
+clears the budget, exhausted is 429 `RATE_LIMITED` +
+`Retry-After`. Web: `redirect_if_password_change_required`
+(same middleware file) wraps every authenticated page
+except `GET`/`POST /change-password` and `POST /logout`
+in `src/routes/web.rs`, redirecting a flagged user to
+`/change-password` (no loop; assets are outside
+`Authenticate`); a successful web change now also clears
+the flag (right after `update_password`, in the same
+small window as the existing token revocation, error
+propagated), keeping the existing `PasswordChanged` audit
+row and API-token revocation; unflagged users see no
+change on either surface. OpenAPI: the new operation
+(`x-access: self`, 200/401/422/429), `ChangePasswordRequest`
+(write-only passwords, `additionalProperties: false`),
+the two response fields, the enum additions, 403
+`PASSWORD_CHANGE_REQUIRED` now documented on refresh and
+on the units/persons/tickets gates that lacked it, and
+the intro updated (implemented through task 9,
+enforcement + contracts-silence + naming gap recorded);
+`PLANNED` is untouched at 1 (activity log, task 11) and
+the contract test stays exact. Tests in
+`tests/api_must_change_password.rs` (9 new, real
+`.token(...)` requests plus web sessions: restricted
+trio + gated read/write + refresh 403, fresh flag read,
+wrong-current/policy/structural refusals keeping flag and
+token, successful change clearing the flag, revoking all
+tokens, audit row with ip/user-agent and no password
+material, fresh login with full access, unflagged
+unaffected + voluntary change, `acting_as` fail-closed
+unchanged, throttle burn/lockout, web redirect/no-loop/
+clear-on-change, web logout while flagged; exact-shape
+assertions in `tests/api_auth.rs` and
+`tests/api_contract.rs` updated for the new fields and
+codes; 319 total), clippy, fmt and `npm run check` clean.
+Next is task 10 (web user/role panel).
