@@ -1917,8 +1917,7 @@ paths:
                 - roles
             operationId: getRole
             summary: Get one role
-            description:
-                'Requires `roles:read` + `manage_roles`.'
+            description: 'Requires `roles:read` + `manage_roles`.'
             x-required-abilities:
                 - roles:read
             x-required-permissions:
@@ -3311,8 +3310,7 @@ components:
             name: If-Match
             in: header
             required: false
-            description:
-                'The `ETag` from the last read of this resource. Honoured on `PUT /users/{id}`,
+            description: 'The `ETag` from the last read of this resource. Honoured on `PUT /users/{id}`,
                 `PATCH /roles/{role_id}` and `PUT /roles/{role_id}/permissions`. When sent and stale, the answer is
                 412 `PRECONDITION_FAILED`; when absent, the edit proceeds without the precondition.'
             schema:
