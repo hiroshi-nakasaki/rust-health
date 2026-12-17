@@ -143,6 +143,10 @@ pub enum AuditEvent {
     RoleCreated,
     RoleUpdated,
     RoleDeleted,
+    RoleAssignmentCreated,
+    RoleAssignmentEnded,
+    PermissionGrantCreated,
+    PermissionGrantEnded,
     PermissionCreated,
     PermissionUpdated,
     PermissionDeleted,
@@ -162,6 +166,10 @@ impl AuditEvent {
             Self::RoleCreated => "role.created",
             Self::RoleUpdated => "role.updated",
             Self::RoleDeleted => "role.deleted",
+            Self::RoleAssignmentCreated => "user.role_assignment_created",
+            Self::RoleAssignmentEnded => "user.role_assignment_ended",
+            Self::PermissionGrantCreated => "user.permission_grant_created",
+            Self::PermissionGrantEnded => "user.permission_grant_ended",
             Self::PermissionCreated => "permission.created",
             Self::PermissionUpdated => "permission.updated",
             Self::PermissionDeleted => "permission.deleted",
@@ -182,6 +190,10 @@ impl AuditEvent {
             Self::RoleCreated => "ساخت نقش",
             Self::RoleUpdated => "ویرایش نقش",
             Self::RoleDeleted => "حذف نقش",
+            Self::RoleAssignmentCreated => "انتساب نقش به کاربر",
+            Self::RoleAssignmentEnded => "پایان انتساب نقش کاربر",
+            Self::PermissionGrantCreated => "اعطای مجوز مستقیم به کاربر",
+            Self::PermissionGrantEnded => "پایان اعطای مجوز مستقیم کاربر",
             Self::PermissionCreated => "ساخت مجوز",
             Self::PermissionUpdated => "ویرایش مجوز",
             Self::PermissionDeleted => "حذف مجوز",
@@ -229,6 +241,9 @@ pub enum GuardError {
     RoleNotFound,
     PermissionNotFound,
     UnitNotFound,
+    /// Duplicate active role assignment, or ending an ended
+    /// one (access-control v1.0 section 10).
+    RoleAssignmentConflict,
     /// State conflict: duplicate name, person already has an
     /// account, deactivate of an already deactivated user.
     /// (Restoring an already active user is a no-op success,
@@ -261,6 +276,7 @@ impl GuardError {
             Self::UserNotFound | Self::PersonNotFound | Self::UnitNotFound => ApiErrorCode::ResourceNotFound,
             Self::RoleNotFound => ApiErrorCode::RoleNotFound,
             Self::PermissionNotFound => ApiErrorCode::PermissionNotFound,
+            Self::RoleAssignmentConflict => ApiErrorCode::RoleAssignmentConflict,
             Self::Conflict { .. } => ApiErrorCode::Conflict,
             Self::Validation { .. } => ApiErrorCode::ValidationFailed,
         }
@@ -278,6 +294,7 @@ impl GuardError {
             Self::UserNotFound | Self::PersonNotFound | Self::UnitNotFound => "مورد درخواستی یافت نشد.".to_string(),
             Self::RoleNotFound => "نقش درخواستی یافت نشد.".to_string(),
             Self::PermissionNotFound => "مجوز درخواستی یافت نشد.".to_string(),
+            Self::RoleAssignmentConflict => "این انتساب نقش با وضعیت فعلی تداخل دارد.".to_string(),
             Self::Conflict { message } | Self::Validation { message } => (*message).to_string(),
         }
     }
@@ -861,6 +878,278 @@ fn ids_and_names(named: &[(i64, String)]) -> (Vec<i64>, Vec<String>) {
 }
 
 // ---------------------------------------------------------------------
+// Assignment/grant event records (task 7 of 12). The Spatie
+// pivots stay the authorization truth; `role_assignments` /
+// `permission_grants` (migration 000013) are the grant history
+// beside them, written in the same transaction as every pivot
+// change this module makes — create, the syncs, role/permission
+// deletion and the assignment/grant operations below — so an
+// active record and a pivot row always agree. Name/label are
+// snapshotted so history survives deletion; a rename refreshes
+// the snapshots. `reason` lives on the record (the DTO returns
+// it); the audit payload carries ids, names and
+// `reason_present` only, never the free text.
+// ---------------------------------------------------------------------
+
+/// Start an active record for (user, role) unless one is
+/// already active (the sync paths: the pivot diff is the
+/// change, a pre-existing active record is left as the
+/// original grant). Returns the active record's id.
+fn start_role_assignment_record<'a>(
+    actor_id: i64,
+    user_id: i64,
+    role_id: i64,
+    reason: Option<&'a str>,
+) -> BoxFuture<'a, laravel::Result<i64>> {
+    Box::pin(start_role_assignment_record_inner(actor_id, user_id, role_id, reason))
+}
+
+async fn start_role_assignment_record_inner(
+    actor_id: i64,
+    user_id: i64,
+    role_id: i64,
+    reason: Option<&str>,
+) -> laravel::Result<i64> {
+    let existing: Option<i64> = boxed(
+        db::table("role_assignments")
+            .filter(col("user_id").eq(user_id) & col("role_id").eq(role_id) & col("ended_at").is_null())
+            .value("id"),
+    )
+    .await?;
+    if let Some(id) = existing {
+        return Ok(id);
+    }
+    let (name, label) = named_row_state("roles", role_id).await?.unwrap_or_default();
+    let id: i64 = boxed(db::table("role_assignments").insert_get_id(
+        values! {
+            user_id: user_id,
+            role_id: role_id,
+            role_name: name,
+            role_label: label,
+            granted_by_user_id: actor_id,
+            reason: reason.map(str::to_string),
+            created_at: laravel::now(),
+            updated_at: laravel::now(),
+        },
+        "id",
+    ))
+    .await?;
+    Ok(id)
+}
+
+/// End the active record for (user, role), if any.
+fn end_role_assignment_record(
+    actor_id: i64,
+    user_id: i64,
+    role_id: i64,
+    reason: Option<String>,
+) -> BoxFuture<'static, laravel::Result<()>> {
+    Box::pin(end_role_assignment_record_inner(actor_id, user_id, role_id, reason))
+}
+
+async fn end_role_assignment_record_inner(
+    actor_id: i64,
+    user_id: i64,
+    role_id: i64,
+    reason: Option<String>,
+) -> laravel::Result<()> {
+    // An end reason replaces the grant reason on the record
+    // only when supplied; the grant reason otherwise stays.
+    if let Some(reason) = reason {
+        boxed(
+            db::table("role_assignments")
+                .filter(col("user_id").eq(user_id) & col("role_id").eq(role_id) & col("ended_at").is_null())
+                .update(values! {
+                    ended_at: laravel::now(),
+                    ended_by_user_id: actor_id,
+                    reason: reason,
+                    updated_at: laravel::now(),
+                }),
+        )
+        .await?;
+    } else {
+        boxed(
+            db::table("role_assignments")
+                .filter(col("user_id").eq(user_id) & col("role_id").eq(role_id) & col("ended_at").is_null())
+                .update(values! {
+                    ended_at: laravel::now(),
+                    ended_by_user_id: actor_id,
+                    updated_at: laravel::now(),
+                }),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Start an active record for (user, permission) unless one
+/// is already active. Returns the active record's id.
+fn start_permission_grant_record<'a>(
+    actor_id: i64,
+    user_id: i64,
+    permission_id: i64,
+    reason: Option<&'a str>,
+) -> BoxFuture<'a, laravel::Result<i64>> {
+    Box::pin(start_permission_grant_record_inner(
+        actor_id,
+        user_id,
+        permission_id,
+        reason,
+    ))
+}
+
+async fn start_permission_grant_record_inner(
+    actor_id: i64,
+    user_id: i64,
+    permission_id: i64,
+    reason: Option<&str>,
+) -> laravel::Result<i64> {
+    let existing: Option<i64> = boxed(
+        db::table("permission_grants")
+            .filter(col("user_id").eq(user_id) & col("permission_id").eq(permission_id) & col("ended_at").is_null())
+            .value("id"),
+    )
+    .await?;
+    if let Some(id) = existing {
+        return Ok(id);
+    }
+    let (name, label) = named_row_state("permissions", permission_id).await?.unwrap_or_default();
+    let id: i64 = boxed(db::table("permission_grants").insert_get_id(
+        values! {
+            user_id: user_id,
+            permission_id: permission_id,
+            permission_name: name,
+            permission_label: label,
+            granted_by_user_id: actor_id,
+            reason: reason.map(str::to_string),
+            created_at: laravel::now(),
+            updated_at: laravel::now(),
+        },
+        "id",
+    ))
+    .await?;
+    Ok(id)
+}
+
+/// End the active record for (user, permission), if any.
+fn end_permission_grant_record(
+    actor_id: i64,
+    user_id: i64,
+    permission_id: i64,
+    reason: Option<String>,
+) -> BoxFuture<'static, laravel::Result<()>> {
+    Box::pin(end_permission_grant_record_inner(
+        actor_id,
+        user_id,
+        permission_id,
+        reason,
+    ))
+}
+
+async fn end_permission_grant_record_inner(
+    actor_id: i64,
+    user_id: i64,
+    permission_id: i64,
+    reason: Option<String>,
+) -> laravel::Result<()> {
+    if let Some(reason) = reason {
+        boxed(
+            db::table("permission_grants")
+                .filter(col("user_id").eq(user_id) & col("permission_id").eq(permission_id) & col("ended_at").is_null())
+                .update(values! {
+                    ended_at: laravel::now(),
+                    ended_by_user_id: actor_id,
+                    reason: reason,
+                    updated_at: laravel::now(),
+                }),
+        )
+        .await?;
+    } else {
+        boxed(
+            db::table("permission_grants")
+                .filter(col("user_id").eq(user_id) & col("permission_id").eq(permission_id) & col("ended_at").is_null())
+                .update(values! {
+                    ended_at: laravel::now(),
+                    ended_by_user_id: actor_id,
+                    updated_at: laravel::now(),
+                }),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Bring the assignment records along with a role sync diff:
+/// removed roles' records end, added roles' records start.
+fn sync_role_assignment_records<'a>(
+    actor_id: i64,
+    user_id: i64,
+    current_ids: &'a [i64],
+    desired_ids: &'a [i64],
+) -> BoxFuture<'a, laravel::Result<()>> {
+    Box::pin(sync_role_assignment_records_inner(
+        actor_id,
+        user_id,
+        current_ids,
+        desired_ids,
+    ))
+}
+
+async fn sync_role_assignment_records_inner(
+    actor_id: i64,
+    user_id: i64,
+    current_ids: &[i64],
+    desired_ids: &[i64],
+) -> laravel::Result<()> {
+    for role_id in current_ids {
+        if !desired_ids.contains(role_id) {
+            end_role_assignment_record(actor_id, user_id, *role_id, None).await?;
+        }
+    }
+    for role_id in desired_ids {
+        if !current_ids.contains(role_id) {
+            start_role_assignment_record(actor_id, user_id, *role_id, None).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Bring the grant records along with a direct-permission
+/// sync diff.
+fn sync_permission_grant_records<'a>(
+    actor_id: i64,
+    user_id: i64,
+    current_ids: &'a [i64],
+    desired_ids: &'a [i64],
+) -> BoxFuture<'a, laravel::Result<()>> {
+    Box::pin(sync_permission_grant_records_inner(
+        actor_id,
+        user_id,
+        current_ids,
+        desired_ids,
+    ))
+}
+
+async fn sync_permission_grant_records_inner(
+    actor_id: i64,
+    user_id: i64,
+    current_ids: &[i64],
+    desired_ids: &[i64],
+) -> laravel::Result<()> {
+    for permission_id in current_ids {
+        if !desired_ids.contains(permission_id) {
+            end_permission_grant_record(actor_id, user_id, *permission_id, None).await?;
+        }
+    }
+    for permission_id in desired_ids {
+        if !current_ids.contains(permission_id) {
+            start_permission_grant_record(actor_id, user_id, *permission_id, None).await?;
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------
 // User mutations. Organizational scope is the handler's check
 // before calling; everything about privilege is judged here.
 // ---------------------------------------------------------------------
@@ -1189,6 +1478,12 @@ async fn create_user_inner(
             if !permissions.is_empty() {
                 boxed(subject.sync_permissions(permissions.iter().map(|(id, _)| *id).collect::<Vec<_>>())).await?;
             }
+            for (role_id, _, _) in &roles {
+                start_role_assignment_record(actor_id, user.id, *role_id, None).await?;
+            }
+            for (permission_id, _) in &permissions {
+                start_permission_grant_record(actor_id, user.id, *permission_id, None).await?;
+            }
             write_memberships(&user, &[], &memberships).await?;
 
             let (role_ids, role_names) = ids_and_names(
@@ -1369,7 +1664,7 @@ async fn sync_user_roles_inner(
         // phase's frame carries the whole mutation body;
         // see the module docs. Early `return`s in either
         // phase return from this transaction closure.
-        let (target, desired, current, desired_ids, unchanged) = Box::pin(async move {
+        let (target, desired, current, current_ids, desired_ids, unchanged) = Box::pin(async move {
             let (access, target) =
                 access_mutation_prologue(actor_id, user_id, &["manage_users", "manage_roles"]).await?;
             let desired = resolve_roles(&role_ids).await?;
@@ -1390,7 +1685,7 @@ async fn sync_user_roles_inner(
                 ensure_last_admin_survives(user_id).await?;
             }
 
-            Ok::<_, laravel::Error>((target, desired, current, desired_ids, unchanged))
+            Ok::<_, laravel::Error>((target, desired, current, current_ids, desired_ids, unchanged))
         })
         .await?;
         Box::pin(async move {
@@ -1399,6 +1694,7 @@ async fn sync_user_roles_inner(
             }
             let registrar = boxed(laravel::resolve::<PermissionRegistrar>()).await?;
             boxed(registrar.for_model(&target)?.sync_roles(desired_ids.clone())).await?;
+            sync_role_assignment_records(actor_id, user_id, &current_ids, &desired_ids).await?;
             let tokens_revoked = revoke_tokens_of(&[user_id]).await?;
             let (old_ids, old_names) = ids_and_names(&current);
             let (new_ids, new_names) = ids_and_names(
@@ -1455,7 +1751,7 @@ async fn sync_user_permissions_inner(
         // phase's frame carries the whole mutation body;
         // see the module docs. Early `return`s in either
         // phase return from this transaction closure.
-        let (target, desired, current, desired_ids, unchanged) = Box::pin(async move {
+        let (target, desired, current, current_ids, desired_ids, unchanged) = Box::pin(async move {
             let (access, target) =
                 access_mutation_prologue(actor_id, user_id, &["manage_users", "manage_roles"]).await?;
             let desired = resolve_permissions(&permission_ids).await?;
@@ -1472,7 +1768,7 @@ async fn sync_user_permissions_inner(
                 return refuse(error);
             }
 
-            Ok::<_, laravel::Error>((target, desired, current, desired_ids, unchanged))
+            Ok::<_, laravel::Error>((target, desired, current, current_ids, desired_ids, unchanged))
         })
         .await?;
         Box::pin(async move {
@@ -1481,6 +1777,7 @@ async fn sync_user_permissions_inner(
             }
             let registrar = boxed(laravel::resolve::<PermissionRegistrar>()).await?;
             boxed(registrar.for_model(&target)?.sync_permissions(desired_ids.clone())).await?;
+            sync_permission_grant_records(actor_id, user_id, &current_ids, &desired_ids).await?;
             let tokens_revoked = revoke_tokens_of(&[user_id]).await?;
             let (old_ids, old_names) = ids_and_names(&current);
             let (new_ids, new_names) = ids_and_names(&desired);
@@ -1758,6 +2055,14 @@ async fn sync_user_access_inner(
                         .sync_permissions(plan.desired_permission_ids.clone()),
                 )
                 .await?;
+            }
+            if !plan.roles_unchanged {
+                let current_ids: Vec<i64> = plan.current_roles.iter().map(|(id, _)| *id).collect();
+                sync_role_assignment_records(actor_id, user_id, &current_ids, &plan.desired_role_ids).await?;
+            }
+            if !plan.permissions_unchanged {
+                let current_ids: Vec<i64> = plan.current_permissions.iter().map(|(id, _)| *id).collect();
+                sync_permission_grant_records(actor_id, user_id, &current_ids, &plan.desired_permission_ids).await?;
             }
             if !plan.units_unchanged {
                 write_memberships(&plan.target, &plan.current_memberships, &plan.desired_memberships).await?;
@@ -2277,6 +2582,13 @@ async fn update_role_inner(
                 });
             }
             let label = normalize_label(input.label);
+            if current_name == ADMIN_ROLE && label != current_label {
+                // Contract (task 7): the admin role can be
+                // neither renamed nor relabelled by anyone.
+                return refuse(GuardError::ReservedName {
+                    name: current_name.clone(),
+                });
+            }
             let desired_permissions = resolve_permissions(&input.permission_ids).await?;
             let current_permission_ids = permission_ids_of_role(role_id).await?;
             let current_permissions = names_of("permissions", &current_permission_ids).await?;
@@ -2290,6 +2602,15 @@ async fn update_role_inner(
                     .collect();
                 if let Err(error) = check_permission_ceiling(&access, &added) {
                     return refuse(error);
+                }
+                if current_name == ADMIN_ROLE {
+                    // Contract (task 7): the admin role's
+                    // permission set cannot be changed at all,
+                    // by anyone — the reserved-permission check
+                    // below stays as the narrower refusal.
+                    return refuse(GuardError::ReservedName {
+                        name: current_name.clone(),
+                    });
                 }
                 if current_name == ADMIN_ROLE {
                     for reserved in RESERVED_PERMISSIONS {
@@ -2328,9 +2649,27 @@ async fn update_role_inner(
                     updated_at: laravel::now(),
                 }))
                 .await?;
+                boxed(
+                    db::table("role_assignments")
+                        .filter(col("role_id").eq(role_id))
+                        .update(values! {
+                            role_name: name.clone(),
+                            role_label: label.clone(),
+                            updated_at: laravel::now(),
+                        }),
+                )
+                .await?;
             }
             let mut tokens_revoked = 0;
             if permissions_changed {
+                // The ETag validator moves with an effective
+                // permission change too, not only rename/relabel.
+                boxed(
+                    db::table("roles")
+                        .filter(col("id").eq(role_id))
+                        .update(values! { updated_at: laravel::now() }),
+                )
+                .await?;
                 let holders = role_holder_ids(role_id).await?;
                 boxed(
                     boxed(registrar.role(&role))
@@ -2416,6 +2755,12 @@ async fn delete_role_inner(actor: &User, context: &AuditContext, role_id: i64) -
             }
             let permission_ids = permission_ids_of_role(role_id).await?;
             let permissions = names_of("permissions", &permission_ids).await?;
+            // Contract (task 7): a non-admin cannot delete a
+            // role carrying a privilege they do not hold.
+            let carried: BTreeSet<String> = permissions.iter().map(|(_, name)| name.clone()).collect();
+            if let Err(error) = check_permission_ceiling(&access, &carried) {
+                return refuse(error);
+            }
             let holders = role_holder_ids(role_id).await?;
 
             Ok::<_, laravel::Error>((name, label, permissions, holders))
@@ -2425,6 +2770,18 @@ async fn delete_role_inner(actor: &User, context: &AuditContext, role_id: i64) -
             let registrar = boxed(laravel::resolve::<PermissionRegistrar>()).await?;
             let role = boxed(registrar.find_role(role_id, GUARD, None)).await?;
             boxed(registrar.delete_role(&role)).await?;
+            // Deleting ends every assignment; the records stay
+            // as history with their name/label snapshots.
+            boxed(
+                db::table("role_assignments")
+                    .filter(col("role_id").eq(role_id) & col("ended_at").is_null())
+                    .update(values! {
+                        ended_at: laravel::now(),
+                        ended_by_user_id: actor_id,
+                        updated_at: laravel::now(),
+                    }),
+            )
+            .await?;
             let tokens_revoked = revoke_tokens_of(&holders).await?;
             let (permission_ids, permission_names) = ids_and_names(&permissions);
             record_audit(
@@ -2618,6 +2975,16 @@ async fn update_permission_inner(
                     }),
             )
             .await?;
+            boxed(
+                db::table("permission_grants")
+                    .filter(col("permission_id").eq(permission_id))
+                    .update(values! {
+                        permission_name: name.clone(),
+                        permission_label: label.clone(),
+                        updated_at: laravel::now(),
+                    }),
+            )
+            .await?;
             let tokens_revoked = revoke_tokens_of(&holders).await?;
             record_audit(
                 actor_id,
@@ -2696,6 +3063,16 @@ async fn delete_permission_inner(
             let registrar = boxed(laravel::resolve::<PermissionRegistrar>()).await?;
             let permission = boxed(registrar.find_permission(permission_id, GUARD)).await?;
             boxed(registrar.delete_permission(&permission)).await?;
+            boxed(
+                db::table("permission_grants")
+                    .filter(col("permission_id").eq(permission_id) & col("ended_at").is_null())
+                    .update(values! {
+                        ended_at: laravel::now(),
+                        ended_by_user_id: actor_id,
+                        updated_at: laravel::now(),
+                    }),
+            )
+            .await?;
             let tokens_revoked = revoke_tokens_of(&holders).await?;
             record_audit(
                 actor_id,
@@ -2717,6 +3094,411 @@ async fn delete_permission_inner(
                 changed: true,
                 tokens_revoked,
                 audit_event: Some(AuditEvent::PermissionDeleted),
+            })
+        })
+        .await
+    }))
+    .await
+}
+
+// ---------------------------------------------------------------------
+// Event-sourced assignment/grant operations (task 7 of 12).
+// Organizational scope is the handler's check before calling
+// (out-of-scope target is the identical 404); step-up is the
+// handler's too (creating needs it, ending does not). Every
+// guard below is judged in the transaction on locked rows,
+// the pivot and the event record change together, the
+// target's tokens are revoked (effective change), and one
+// audit row is written — any refusal rolls all of it back.
+// ---------------------------------------------------------------------
+
+/// Assign one role to a user as an event record. Dual gate
+/// (`manage_users` + `manage_roles`), no self-assignment, a
+/// non-admin assigns neither `admin` nor a role above their
+/// ceiling, and an already-held role (pivot or active record)
+/// is `ROLE_ASSIGNMENT_CONFLICT`. Returns the assignment id.
+pub fn create_role_assignment<'a>(
+    actor: &'a User,
+    context: &'a AuditContext,
+    user_id: i64,
+    role_id: i64,
+    reason: Option<String>,
+) -> BoxFuture<'a, laravel::Result<MutationOutcome<i64>>> {
+    Box::pin(create_role_assignment_inner(actor, context, user_id, role_id, reason))
+}
+
+async fn create_role_assignment_inner(
+    actor: &User,
+    context: &AuditContext,
+    user_id: i64,
+    role_id: i64,
+    reason: Option<String>,
+) -> laravel::Result<MutationOutcome<i64>> {
+    let actor_id = actor.id;
+    let context = context.clone();
+    Box::pin(db::transaction(async move |_| {
+        let (target, role_name) = Box::pin(async move {
+            let (access, target) =
+                access_mutation_prologue(actor_id, user_id, &["manage_users", "manage_roles"]).await?;
+            if target.deleted_at.is_some() {
+                return refuse(GuardError::UserNotFound);
+            }
+            let roles = resolve_roles(&[role_id]).await?;
+            let (_, role_name, role_permissions) = &roles[0];
+            if let Err(error) = check_role_ceiling(&access, role_name, role_permissions) {
+                return refuse(error);
+            }
+            if role_ids_of_user(user_id).await?.contains(&role_id) {
+                return refuse(GuardError::RoleAssignmentConflict);
+            }
+            let active: Option<i64> = boxed(
+                db::table("role_assignments")
+                    .filter(col("user_id").eq(user_id) & col("role_id").eq(role_id) & col("ended_at").is_null())
+                    .lock_for_update()
+                    .value("id"),
+            )
+            .await?;
+            if active.is_some() {
+                return refuse(GuardError::RoleAssignmentConflict);
+            }
+            Ok::<_, laravel::Error>((target, role_name.clone()))
+        })
+        .await?;
+        Box::pin(async move {
+            let registrar = boxed(laravel::resolve::<PermissionRegistrar>()).await?;
+            boxed(registrar.for_model(&target)?.assign_role(role_id)).await?;
+            let assignment_id = start_role_assignment_record(actor_id, user_id, role_id, reason.as_deref()).await?;
+            let tokens_revoked = revoke_tokens_of(&[user_id]).await?;
+            record_audit(
+                actor_id,
+                AuditEvent::RoleAssignmentCreated,
+                "User",
+                user_id,
+                json!({}),
+                json!({
+                    "user_id": user_id,
+                    "assignment_id": assignment_id,
+                    "role_id": role_id,
+                    "role": role_name,
+                    "reason_present": reason.is_some(),
+                }),
+                &context,
+            )
+            .await?;
+            Ok(MutationOutcome {
+                value: assignment_id,
+                changed: true,
+                tokens_revoked,
+                audit_event: Some(AuditEvent::RoleAssignmentCreated),
+            })
+        })
+        .await
+    }))
+    .await
+}
+
+/// End one role assignment: the record stays with `ended_at`
+/// and who ended it, the pivot row goes, tokens are revoked.
+/// Dual gate, nobody ends their own assignment, a non-admin
+/// does not end an admin holder's assignment, the last active
+/// admin's `admin` assignment cannot end, and ending an
+/// already-ended assignment is `ROLE_ASSIGNMENT_CONFLICT`.
+/// A missing assignment is `UserNotFound` (the handler's
+/// identical 404 — scope was already judged there).
+/// Returns `(user_id, assignment_id)`.
+pub fn end_role_assignment<'a>(
+    actor: &'a User,
+    context: &'a AuditContext,
+    assignment_id: i64,
+    reason: Option<String>,
+) -> BoxFuture<'a, laravel::Result<MutationOutcome<(i64, i64)>>> {
+    Box::pin(end_role_assignment_inner(actor, context, assignment_id, reason))
+}
+
+async fn end_role_assignment_inner(
+    actor: &User,
+    context: &AuditContext,
+    assignment_id: i64,
+    reason: Option<String>,
+) -> laravel::Result<MutationOutcome<(i64, i64)>> {
+    let actor_id = actor.id;
+    let context = context.clone();
+    Box::pin(db::transaction(async move |_| {
+        let (target, user_id, role_id, role_name) = Box::pin(async move {
+            lock_rows("role_assignments", &[assignment_id]).await?;
+            let user_id: Option<i64> = boxed(
+                db::table("role_assignments")
+                    .filter(col("id").eq(assignment_id))
+                    .value("user_id"),
+            )
+            .await?;
+            let Some(user_id) = user_id else {
+                return refuse(GuardError::UserNotFound);
+            };
+            let role_id: i64 = boxed(
+                db::table("role_assignments")
+                    .filter(col("id").eq(assignment_id))
+                    .value("role_id"),
+            )
+            .await?
+            .unwrap_or(0);
+            let role_name: String = boxed(
+                db::table("role_assignments")
+                    .filter(col("id").eq(assignment_id))
+                    .value("role_name"),
+            )
+            .await?
+            .unwrap_or_default();
+            let ended: Option<laravel::time::Timestamp> = boxed(
+                db::table("role_assignments")
+                    .filter(col("id").eq(assignment_id))
+                    .value("ended_at"),
+            )
+            .await?;
+            let (access, target) =
+                access_mutation_prologue(actor_id, user_id, &["manage_users", "manage_roles"]).await?;
+            let _ = access;
+            if ended.is_some() {
+                return refuse(GuardError::RoleAssignmentConflict);
+            }
+            if role_name == ADMIN_ROLE && target.deleted_at.is_none() {
+                ensure_last_admin_survives(user_id).await?;
+            }
+            Ok::<_, laravel::Error>((target, user_id, role_id, role_name))
+        })
+        .await?;
+        Box::pin(async move {
+            let registrar = boxed(laravel::resolve::<PermissionRegistrar>()).await?;
+            // The role may already be deleted (its assignments
+            // were ended then, so this is unreachable for a
+            // live record); removing a missing pivot is a
+            // no-op either way.
+            let _ = boxed(registrar.for_model(&target)?.remove_role(role_id)).await;
+            end_role_assignment_record(actor_id, user_id, role_id, reason.clone()).await?;
+            let tokens_revoked = revoke_tokens_of(&[user_id]).await?;
+            record_audit(
+                actor_id,
+                AuditEvent::RoleAssignmentEnded,
+                "User",
+                user_id,
+                json!({
+                    "user_id": user_id,
+                    "assignment_id": assignment_id,
+                    "role_id": role_id,
+                    "role": role_name,
+                }),
+                json!({
+                    "user_id": user_id,
+                    "assignment_id": assignment_id,
+                    "role_id": role_id,
+                    "role": role_name,
+                    "reason_present": reason.is_some(),
+                }),
+                &context,
+            )
+            .await?;
+            Ok(MutationOutcome {
+                value: (user_id, assignment_id),
+                changed: true,
+                tokens_revoked,
+                audit_event: Some(AuditEvent::RoleAssignmentEnded),
+            })
+        })
+        .await
+    }))
+    .await
+}
+
+/// Grant one direct permission to a user as an event record.
+/// Dual gate, no self-grant, the ceiling judges the added
+/// permission, an already-held permission is `CONFLICT`, an
+/// unknown one `PERMISSION_NOT_FOUND`. Returns the grant id.
+pub fn create_permission_grant<'a>(
+    actor: &'a User,
+    context: &'a AuditContext,
+    user_id: i64,
+    permission_id: i64,
+    reason: Option<String>,
+) -> BoxFuture<'a, laravel::Result<MutationOutcome<i64>>> {
+    Box::pin(create_permission_grant_inner(
+        actor,
+        context,
+        user_id,
+        permission_id,
+        reason,
+    ))
+}
+
+async fn create_permission_grant_inner(
+    actor: &User,
+    context: &AuditContext,
+    user_id: i64,
+    permission_id: i64,
+    reason: Option<String>,
+) -> laravel::Result<MutationOutcome<i64>> {
+    let actor_id = actor.id;
+    let context = context.clone();
+    Box::pin(db::transaction(async move |_| {
+        let (target, permission_name) = Box::pin(async move {
+            let (access, target) =
+                access_mutation_prologue(actor_id, user_id, &["manage_users", "manage_roles"]).await?;
+            if target.deleted_at.is_some() {
+                return refuse(GuardError::UserNotFound);
+            }
+            let permissions = resolve_permissions(&[permission_id]).await?;
+            let permission_name = permissions[0].1.clone();
+            let added: BTreeSet<String> = [permission_name.clone()].into_iter().collect();
+            if let Err(error) = check_permission_ceiling(&access, &added) {
+                return refuse(error);
+            }
+            if direct_permission_ids_of_user(user_id).await?.contains(&permission_id) {
+                return refuse(GuardError::Conflict {
+                    message: "این مجوز مستقیم از قبل برای کاربر فعال است.",
+                });
+            }
+            let active: Option<i64> = boxed(
+                db::table("permission_grants")
+                    .filter(
+                        col("user_id").eq(user_id) & col("permission_id").eq(permission_id) & col("ended_at").is_null(),
+                    )
+                    .lock_for_update()
+                    .value("id"),
+            )
+            .await?;
+            if active.is_some() {
+                return refuse(GuardError::Conflict {
+                    message: "این مجوز مستقیم از قبل برای کاربر فعال است.",
+                });
+            }
+            Ok::<_, laravel::Error>((target, permission_name))
+        })
+        .await?;
+        Box::pin(async move {
+            let registrar = boxed(laravel::resolve::<PermissionRegistrar>()).await?;
+            boxed(registrar.for_model(&target)?.give_permission_to(permission_id)).await?;
+            let grant_id = start_permission_grant_record(actor_id, user_id, permission_id, reason.as_deref()).await?;
+            let tokens_revoked = revoke_tokens_of(&[user_id]).await?;
+            record_audit(
+                actor_id,
+                AuditEvent::PermissionGrantCreated,
+                "User",
+                user_id,
+                json!({}),
+                json!({
+                    "user_id": user_id,
+                    "grant_id": grant_id,
+                    "permission_id": permission_id,
+                    "permission": permission_name,
+                    "reason_present": reason.is_some(),
+                }),
+                &context,
+            )
+            .await?;
+            Ok(MutationOutcome {
+                value: grant_id,
+                changed: true,
+                tokens_revoked,
+                audit_event: Some(AuditEvent::PermissionGrantCreated),
+            })
+        })
+        .await
+    }))
+    .await
+}
+
+/// End one direct permission grant, mirroring
+/// [`end_role_assignment`]: ending an already-ended grant is
+/// `CONFLICT`. Returns `(user_id, grant_id)`.
+pub fn end_permission_grant<'a>(
+    actor: &'a User,
+    context: &'a AuditContext,
+    grant_id: i64,
+    reason: Option<String>,
+) -> BoxFuture<'a, laravel::Result<MutationOutcome<(i64, i64)>>> {
+    Box::pin(end_permission_grant_inner(actor, context, grant_id, reason))
+}
+
+async fn end_permission_grant_inner(
+    actor: &User,
+    context: &AuditContext,
+    grant_id: i64,
+    reason: Option<String>,
+) -> laravel::Result<MutationOutcome<(i64, i64)>> {
+    let actor_id = actor.id;
+    let context = context.clone();
+    Box::pin(db::transaction(async move |_| {
+        let (target, user_id, permission_id, permission_name) = Box::pin(async move {
+            lock_rows("permission_grants", &[grant_id]).await?;
+            let user_id: Option<i64> = boxed(
+                db::table("permission_grants")
+                    .filter(col("id").eq(grant_id))
+                    .value("user_id"),
+            )
+            .await?;
+            let Some(user_id) = user_id else {
+                return refuse(GuardError::UserNotFound);
+            };
+            let permission_id: i64 = boxed(
+                db::table("permission_grants")
+                    .filter(col("id").eq(grant_id))
+                    .value("permission_id"),
+            )
+            .await?
+            .unwrap_or(0);
+            let permission_name: String = boxed(
+                db::table("permission_grants")
+                    .filter(col("id").eq(grant_id))
+                    .value("permission_name"),
+            )
+            .await?
+            .unwrap_or_default();
+            let ended: Option<laravel::time::Timestamp> = boxed(
+                db::table("permission_grants")
+                    .filter(col("id").eq(grant_id))
+                    .value("ended_at"),
+            )
+            .await?;
+            let (_access, target) =
+                access_mutation_prologue(actor_id, user_id, &["manage_users", "manage_roles"]).await?;
+            if ended.is_some() {
+                return refuse(GuardError::Conflict {
+                    message: "این اعطای مجوز قبلاً پایان یافته است.",
+                });
+            }
+            Ok::<_, laravel::Error>((target, user_id, permission_id, permission_name))
+        })
+        .await?;
+        Box::pin(async move {
+            let registrar = boxed(laravel::resolve::<PermissionRegistrar>()).await?;
+            let _ = boxed(registrar.for_model(&target)?.revoke_permission_to(permission_id)).await;
+            end_permission_grant_record(actor_id, user_id, permission_id, reason.clone()).await?;
+            let tokens_revoked = revoke_tokens_of(&[user_id]).await?;
+            record_audit(
+                actor_id,
+                AuditEvent::PermissionGrantEnded,
+                "User",
+                user_id,
+                json!({
+                    "user_id": user_id,
+                    "grant_id": grant_id,
+                    "permission_id": permission_id,
+                    "permission": permission_name,
+                }),
+                json!({
+                    "user_id": user_id,
+                    "grant_id": grant_id,
+                    "permission_id": permission_id,
+                    "permission": permission_name,
+                    "reason_present": reason.is_some(),
+                }),
+                &context,
+            )
+            .await?;
+            Ok(MutationOutcome {
+                value: (user_id, grant_id),
+                changed: true,
+                tokens_revoked,
+                audit_event: Some(AuditEvent::PermissionGrantEnded),
             })
         })
         .await

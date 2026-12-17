@@ -2,10 +2,10 @@ use laravel::auth::Authenticate;
 use laravel::prelude::*;
 use serde_json::json;
 
-use crate::http::handlers::api;
+use crate::http::handlers::{api, api_roles};
 use crate::http::middleware::{require_api_access, require_api_rate_limit};
 use crate::support::api_tokens::{
-    ApiTokenGuard, PERSONS_READ, ROLES_WRITE, TICKETS_WRITE, UNITS_READ, USERS_READ, USERS_WRITE,
+    ApiTokenGuard, PERSONS_READ, ROLES_READ, ROLES_WRITE, TICKETS_WRITE, UNITS_READ, USERS_READ, USERS_WRITE,
 };
 
 pub fn routes(route: &mut Router) {
@@ -45,7 +45,12 @@ pub fn routes(route: &mut Router) {
     // adds the full-sync edit `PUT /users/{id}` behind the
     // same dual gate, and the lifecycle trio
     // (`reset-password` / `deactivate` / `restore`) behind
-    // `USERS_WRITE` + `manage_users` alone.
+    // `USERS_WRITE` + `manage_users` alone. Task 7 of 12 adds
+    // roles/permissions CRUD behind `ROLES_READ|WRITE` +
+    // `manage_roles` (global, no unit scope), the event-sourced
+    // assignment/grant create/end operations behind BOTH write
+    // gates stacked like create, and the assignment list /
+    // effective access behind `USERS_READ` + `manage_users`.
     // Errors under
     // `/api/v1` render the ADR-2 envelope via
     // `support::api_error::respond` (registered in `src/app.rs`),
@@ -99,6 +104,64 @@ pub fn routes(route: &mut Router) {
                 route
                     .post("/users/{id}/restore", api::users_restore)
                     .middleware(require_api_access(USERS_WRITE, &["manage_users"]));
+                route
+                    .get("/users/{user_id}/role-assignments", api_roles::users_role_assignments)
+                    .middleware(require_api_access(USERS_READ, &["manage_users"]));
+                route
+                    .post(
+                        "/users/{user_id}/role-assignments",
+                        api_roles::users_create_role_assignment,
+                    )
+                    .middleware(require_api_access(USERS_WRITE, &["manage_users"]))
+                    .middleware(require_api_access(ROLES_WRITE, &["manage_roles"]));
+                route
+                    .post(
+                        "/users/{user_id}/permission-grants",
+                        api_roles::users_create_permission_grant,
+                    )
+                    .middleware(require_api_access(USERS_WRITE, &["manage_users"]))
+                    .middleware(require_api_access(ROLES_WRITE, &["manage_roles"]));
+                route
+                    .get("/users/{user_id}/effective-access", api_roles::users_effective_access)
+                    .middleware(require_api_access(USERS_READ, &["manage_users"]));
+                route
+                    .get("/roles", api_roles::roles_index)
+                    .middleware(require_api_access(ROLES_READ, &["manage_roles"]));
+                route
+                    .post("/roles", api_roles::roles_create)
+                    .middleware(require_api_access(ROLES_WRITE, &["manage_roles"]));
+                route
+                    .get("/roles/{role_id}", api_roles::roles_show)
+                    .middleware(require_api_access(ROLES_READ, &["manage_roles"]));
+                route
+                    .patch("/roles/{role_id}", api_roles::roles_update)
+                    .middleware(require_api_access(ROLES_WRITE, &["manage_roles"]));
+                route
+                    .delete("/roles/{role_id}", api_roles::roles_delete)
+                    .middleware(require_api_access(ROLES_WRITE, &["manage_roles"]));
+                route
+                    .put("/roles/{role_id}/permissions", api_roles::roles_replace_permissions)
+                    .middleware(require_api_access(ROLES_WRITE, &["manage_roles"]));
+                route
+                    .get("/permissions", api_roles::permissions_index)
+                    .middleware(require_api_access(ROLES_READ, &["manage_roles"]));
+                route
+                    .post("/permissions", api_roles::permissions_create)
+                    .middleware(require_api_access(ROLES_WRITE, &["manage_roles"]));
+                route
+                    .patch("/permissions/{id}", api_roles::permissions_update)
+                    .middleware(require_api_access(ROLES_WRITE, &["manage_roles"]));
+                route
+                    .delete("/permissions/{id}", api_roles::permissions_delete)
+                    .middleware(require_api_access(ROLES_WRITE, &["manage_roles"]));
+                route
+                    .post("/role-assignments/{assignment_id}/end", api_roles::role_assignments_end)
+                    .middleware(require_api_access(USERS_WRITE, &["manage_users"]))
+                    .middleware(require_api_access(ROLES_WRITE, &["manage_roles"]));
+                route
+                    .post("/permission-grants/{grant_id}/end", api_roles::permission_grants_end)
+                    .middleware(require_api_access(USERS_WRITE, &["manage_users"]))
+                    .middleware(require_api_access(ROLES_WRITE, &["manage_roles"]));
                 route
                     .get("/tickets/meta", api::tickets_meta)
                     .middleware(require_api_access(TICKETS_WRITE, &["create_ticket"]));

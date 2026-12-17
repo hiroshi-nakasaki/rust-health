@@ -446,7 +446,7 @@ fn parse_units_query(request: &Request) -> Result<UnitsQuery, ApiError> {
 /// The raw query parameters (last value wins), percent-decoded.
 /// Read directly instead of `Query<T>` so invalid values reach
 /// the strict validation above instead of falling back silently.
-fn query_params(request: &Request) -> BTreeMap<String, String> {
+pub(crate) fn query_params(request: &Request) -> BTreeMap<String, String> {
     let mut params = BTreeMap::new();
     let Some(query) = request.uri().query() else {
         return params;
@@ -1697,8 +1697,8 @@ pub async fn users_create(Authenticated(user): Authenticated<User>, request: Req
     // request never burns the key.
     let mut reservation: Option<IdempotencyKey> = None;
     if let Some(key) = &idempotency_key {
-        if let Some(existing) = find_idempotency_key(user.id, key).await? {
-            match idempotency_replay(&existing, &request_hash) {
+        if let Some(existing) = find_idempotency_key(user.id, CREATE_USER_ROUTE, key).await? {
+            match idempotency_replay(&existing, &request_hash, "user") {
                 IdempotencyReplay::Replay(response) => return Ok(response),
                 IdempotencyReplay::Conflict => return Err(ApiError::conflict().into_error()),
                 IdempotencyReplay::Expired => {
@@ -1723,10 +1723,10 @@ pub async fn users_create(Authenticated(user): Authenticated<User>, request: Req
             Ok(row) => reservation = Some(row),
             Err(error) if db::is_unique_violation(&error) => {
                 // A concurrent request reserved the key first.
-                let Some(existing) = find_idempotency_key(user.id, key).await? else {
+                let Some(existing) = find_idempotency_key(user.id, CREATE_USER_ROUTE, key).await? else {
                     return Err(ApiError::conflict().into_error());
                 };
-                return match idempotency_replay(&existing, &request_hash) {
+                return match idempotency_replay(&existing, &request_hash, "user") {
                     IdempotencyReplay::Replay(response) => Ok(response),
                     _ => Err(ApiError::conflict().into_error()),
                 };
@@ -1767,7 +1767,7 @@ pub async fn users_create(Authenticated(user): Authenticated<User>, request: Req
 }
 
 /// What a stored idempotency row means for this request.
-enum IdempotencyReplay {
+pub(crate) enum IdempotencyReplay {
     /// Same body, completed: answer the stored 201 again.
     Replay(Response),
     /// Different body, or the first request is still in
@@ -1777,7 +1777,7 @@ enum IdempotencyReplay {
     Expired,
 }
 
-fn idempotency_replay(existing: &IdempotencyKey, request_hash: &str) -> IdempotencyReplay {
+pub(crate) fn idempotency_replay(existing: &IdempotencyKey, request_hash: &str, etag_kind: &str) -> IdempotencyReplay {
     let now: Timestamp = laravel::now().into();
     if existing.expires_at.as_second() <= now.as_second() {
         return IdempotencyReplay::Expired;
@@ -1787,18 +1787,20 @@ fn idempotency_replay(existing: &IdempotencyKey, request_hash: &str) -> Idempote
     }
     match (&existing.response_status, &existing.response_body) {
         (Some(201), Some(body)) => {
-            IdempotencyReplay::Replay(created_user_response(body.clone(), etag_from_stored(body)))
+            IdempotencyReplay::Replay(created_user_response(body.clone(), etag_from_stored(body, etag_kind)))
         }
         _ => IdempotencyReplay::Conflict,
     }
 }
 
-async fn find_idempotency_key(user_id: i64, key: &str) -> laravel::Result<Option<IdempotencyKey>> {
+pub(crate) async fn find_idempotency_key(
+    user_id: i64,
+    route: &str,
+    key: &str,
+) -> laravel::Result<Option<IdempotencyKey>> {
     IdempotencyKey::query()
         .filter(
-            IdempotencyKey::user_id.eq(user_id)
-                & IdempotencyKey::route.eq(CREATE_USER_ROUTE)
-                & IdempotencyKey::key_value.eq(key),
+            IdempotencyKey::user_id.eq(user_id) & IdempotencyKey::route.eq(route) & IdempotencyKey::key_value.eq(key),
         )
         .first()
         .await
@@ -1806,7 +1808,7 @@ async fn find_idempotency_key(user_id: i64, key: &str) -> laravel::Result<Option
 
 /// The `201` answer, fresh or replayed: `{data: {...}}` plus
 /// the `ETag` when it is known.
-fn created_user_response(body: serde_json::Value, etag: Option<String>) -> Response {
+pub(crate) fn created_user_response(body: serde_json::Value, etag: Option<String>) -> Response {
     let response = Response::new((StatusCode::CREATED, Json(body)));
     match etag {
         Some(etag) => response.with_header("etag", etag),
@@ -1817,11 +1819,11 @@ fn created_user_response(body: serde_json::Value, etag: Option<String>) -> Respo
 /// The ETag of a stored response, derived from its DTO the
 /// same way show derives it (`user-{id}-{updated_at}`), so a
 /// replay carries the identical validator.
-fn etag_from_stored(body: &serde_json::Value) -> Option<String> {
+fn etag_from_stored(body: &serde_json::Value, kind: &str) -> Option<String> {
     let data = body.get("data")?;
     let id = data.get("id")?.as_i64()?;
     let updated_at = data.get("updated_at")?.as_str()?;
-    Some(format!("\"user-{}-{}\"", id, iso8601_epoch_seconds(updated_at)?))
+    Some(format!("\"{kind}-{}-{}\"", id, iso8601_epoch_seconds(updated_at)?))
 }
 
 /// Epoch seconds of an ISO-8601 UTC timestamp as the DTO
@@ -1854,7 +1856,7 @@ fn iso8601_epoch_seconds(value: &str) -> Option<i64> {
 /// fractional part, so two encodings of the same body hash
 /// alike. Only the hash is stored, never the body (which
 /// carries two passwords).
-fn canonical_json(value: &serde_json::Value) -> serde_json::Value {
+pub(crate) fn canonical_json(value: &serde_json::Value) -> serde_json::Value {
     match value {
         serde_json::Value::Object(object) => {
             let mut keys: Vec<&String> = object.keys().collect();
@@ -1877,7 +1879,7 @@ fn canonical_json(value: &serde_json::Value) -> serde_json::Value {
 }
 
 /// One field's validation errors, the shape `ApiError` wants.
-fn field_errors(field: &str, message: &str) -> BTreeMap<String, Vec<String>> {
+pub(crate) fn field_errors(field: &str, message: &str) -> BTreeMap<String, Vec<String>> {
     BTreeMap::from([(field.to_string(), vec![message.to_string()])])
 }
 
@@ -1967,7 +1969,7 @@ fn parse_create_user_body(body: &serde_json::Value) -> Result<CreateUserBody, Ap
 
 /// A JSON integer id (`>= 1`); an integral float counts, a
 /// string, boolean, fraction or non-positive number does not.
-fn positive_id(value: &serde_json::Value) -> Option<i64> {
+pub(crate) fn positive_id(value: &serde_json::Value) -> Option<i64> {
     if let Some(id) = value.as_i64() {
         return (id >= 1).then_some(id);
     }
@@ -1977,7 +1979,7 @@ fn positive_id(value: &serde_json::Value) -> Option<i64> {
 
 /// A unique list of positive ids; `nonempty` is the contract's
 /// `minItems: 1` on `role_ids`.
-fn id_list(
+pub(crate) fn id_list(
     value: &serde_json::Value,
     field: &str,
     nonempty: bool,
@@ -2101,7 +2103,7 @@ async fn create_user_from_body(
 /// concurrent creations under different keys) is the same
 /// `409 CONFLICT` as the sequential already-has-an-account;
 /// anything else propagates as the framework error it is.
-fn map_user_management_error(error: laravel::Error) -> laravel::Error {
+pub(crate) fn map_user_management_error(error: laravel::Error) -> laravel::Error {
     if let Some(guard) = error.downcast_ref::<GuardError>() {
         let message = guard.to_string();
         return if guard.api_code() == ApiErrorCode::ValidationFailed {
@@ -2120,7 +2122,7 @@ fn map_user_management_error(error: laravel::Error) -> laravel::Error {
 
 /// The audit metadata handlers hand the service: request IP
 /// and user-agent, never invented.
-fn audit_context(request: &Request) -> AuditContext {
+pub(crate) fn audit_context(request: &Request) -> AuditContext {
     AuditContext {
         ip_address: Some(request.ip().to_string()),
         user_agent: request.header("user-agent").map(str::to_string),
@@ -2132,7 +2134,7 @@ fn audit_context(request: &Request) -> AuditContext {
 /// passwords, null empty strings and ignore unknown fields).
 /// Anything else — no body, invalid JSON, a non-object — is
 /// one 422 naming `body`.
-fn json_object_body(request: &Request) -> Result<serde_json::Value, ApiError> {
+pub(crate) fn json_object_body(request: &Request) -> Result<serde_json::Value, ApiError> {
     match request.content().and_then(|bytes| serde_json::from_slice(bytes).ok()) {
         Some(body @ serde_json::Value::Object(_)) => Ok(body),
         _ => Err(ApiError::validation(field_errors(
@@ -2154,7 +2156,7 @@ fn user_etag(user: &User) -> String {
 /// A path id as a positive user id; anything else (missing
 /// shape, non-numeric, zero, negative) is the identical 404,
 /// exactly like show.
-fn parse_user_id(raw: &str) -> Option<i64> {
+pub(crate) fn parse_user_id(raw: &str) -> Option<i64> {
     raw.parse::<i64>().ok().filter(|id| *id > 0)
 }
 
@@ -2169,7 +2171,7 @@ fn parse_user_id(raw: &str) -> Option<i64> {
 /// caller answers the identical 404 for all of them. The
 /// accessible set rides along for the unit-membership
 /// pre-validation of the edit.
-async fn scoped_user_target(
+pub(crate) async fn scoped_user_target(
     caller: &User,
     id: i64,
     include_deleted: bool,
@@ -2210,7 +2212,7 @@ async fn user_dto_response(user_id: i64) -> laravel::Result<Response> {
 /// checked against the caller's hash. Missing, empty,
 /// over-long, non-string (all collapsed to `None` by
 /// [`step_up_password`]) and wrong are the same refusal.
-async fn step_up_ok(caller: &User, current_password: Option<&str>) -> bool {
+pub(crate) async fn step_up_ok(caller: &User, current_password: Option<&str>) -> bool {
     match current_password {
         Some(current_password) => hash::check(current_password, &caller.password).await,
         None => false,
@@ -2221,7 +2223,7 @@ async fn step_up_ok(caller: &User, current_password: Option<&str>) -> bool {
 /// absent, empty, over-long or not a string — all of those
 /// are the step-up refusal (`403 STEP_UP_REQUIRED`), never
 /// a 422, the decision create already recorded.
-fn step_up_password(object: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+pub(crate) fn step_up_password(object: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
     object
         .get("current_password")
         .and_then(serde_json::Value::as_str)
@@ -2231,7 +2233,7 @@ fn step_up_password(object: &serde_json::Map<String, serde_json::Value>) -> Opti
 
 /// One invalid field in a validation error map, the shared
 /// Persian message of the strict body parsers.
-fn push_invalid(errors: &mut BTreeMap<String, Vec<String>>, field: &str) {
+pub(crate) fn push_invalid(errors: &mut BTreeMap<String, Vec<String>>, field: &str) {
     errors
         .entry(field.to_string())
         .or_default()

@@ -724,7 +724,7 @@ holders fail that gate). The Dart smoke constructs `TicketsApi`.
 No ticket read/create endpoint yet (tasks 3 and 4). Tests in
 `tests/api_tickets.rs`; 256 tests green.
 
-## User/role management section (tasks 1–6 of 12 done; tickets paused)
+## User/role management section (tasks 1–7 of 12 done; tickets paused)
 
 Hiroshi redirected on 2026-12-15: tickets pause after task 2 of
 14 and user/role management (backlog section 8) is the current
@@ -1117,3 +1117,77 @@ restore incl. reason-not-persisted and already-active
 no-op, validation/unknown-id atomicity/unit scope incl.
 keeping an out-of-scope membership; 295 total),
 clippy and fmt clean.
+
+Task 7 added the roles/permissions API and the event-sourced
+assignments/grants/effective-access group (handlers in
+`src/http/handlers/api_roles.rs`, routes in `src/routes/api.rs`;
+the idempotency helpers in `api.rs` generalized by route/ETag
+kind so `POST /roles` reuses task 5's exactly): the 16
+operations left `x-planned`/`x-implementation-task` and
+`PLANNED` (18 to 2 — unit membership 8/12 and activity log
+11/12 remain), and the contract test's 409/412 rules now name
+the exact implemented sets. Gates are the contract's:
+roles/permissions global behind `ROLES_READ|WRITE` +
+`manage_roles` (permission create/delete/rename admin-role
+only in the service, label edit under `manage_roles`),
+assignment/grant create/end behind BOTH write gates stacked,
+assignment list and effective access behind `USERS_READ` +
+`manage_users`; target-user scope is decision 4 fail-closed
+with no admin shortcut (out-of-scope/missing/soft-deleted/
+non-numeric the identical 404, including an assignment/grant
+whose owner is out of scope). Migration `000013` adds
+`role_assignments` + `permission_grants`: grantor, reason,
+timestamps, ended-by, name/label snapshots with no FK to
+roles/permissions (deleting a role/permission ends its
+records but history stays readable; a rename refreshes the
+snapshots in the same transaction), partial unique indexes
+for one active record per (user, role/permission), and a
+backfill of existing pivot rows as active records with null
+grantor/reason. The Spatie pivots stay the authorization
+truth; the service writes both sides in one transaction on
+every path that changes them — user creation, the
+role/permission syncs and `sync_user_access` (diff ends/starts
+records, no extra audit rows there), role/permission deletion
+(ends records), and the new `create/end_role_assignment` +
+`create/end_permission_grant` service functions (dual gate,
+self-edit ban, admin reservation, ceiling on create,
+last-admin on ending an `admin` assignment, duplicate active
+assignment 409 `ROLE_ASSIGNMENT_CONFLICT` / duplicate grant
+409 `CONFLICT`, ending an ended record the same conflicts;
+one new audit event each — `user.role_assignment_created/
+ended`, `user.permission_grant_created/ended` — with ids,
+names and `reason_present` only, the reason itself stored on
+the event record because the DTO returns it; effective change
+revokes the target's tokens in the transaction). Two service
+gaps against the contract closed here: `delete_role` now
+judges the ceiling (a non-admin cannot delete a role carrying
+a privilege they do not hold) and the `admin` role is fully
+immutable in `update_role` (relabel and any permission-set
+change refused for everyone, per the PATCH/PUT contract
+descriptions; a neutral same-set re-sync stays a no-op).
+Handlers own strict validation (machine name
+`^[a-z][a-z0-9_-]*$`, label 1–255, unknown fields named,
+strict list query/pagination), step-up exactly on privilege
+addition (role create with permissions, permission-set
+replace adding, assignment/grant create — verified before
+any scope answer on the latter two; removals, neutral edits
+and ends need none), scope codes (`SCOPE_REQUIRED` missing,
+`SCOPE_INVALID` anything but `{"type":"membership"}`),
+`Idempotency-Key` on `POST /roles` and `If-Match` on
+`PATCH /roles/{role_id}` + `PUT /roles/{role_id}/permissions`
+(stale 412, nothing applied; role ETag is
+`"role-{id}-{updated_at}"` and an effective permission change
+bumps `roles.updated_at` so it moves). DTOs are exact
+(role with permission summaries + `users_count`, permission
+with `roles_count`/`users_count`, assignment/grant with the
+snapshot summary, effective access one row per source with
+membership scope and `evaluated_at`, display-only). The Dart
+smoke now constructs `UsersApi`/`RolesApi`/`PermissionsApi`
+too. Next is task 8 (unit membership). Tests in
+`tests/api_roles.rs` (8 new, real `.token(...)` requests:
+exact DTOs + audit, both gates + fail-closed incl.
+`acting_as`, ceiling + reservations incl. admin immutability,
+step-up, last-admin/admin-assignment reservation, self-edit,
+identical 404 out-of-scope, conflicts/duplicate names, token
+revocation on effective change + none on neutral edit,
+idempotency + If-Match; 303 total), clippy and fmt clean.

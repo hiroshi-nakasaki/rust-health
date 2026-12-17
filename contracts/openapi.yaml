@@ -4,7 +4,7 @@ info:
     version: 1.1.0
     description:
         "The versioned `/api/v1` contract of rust-health (API-first phase, task 9 of 12, persons added in task 11,
-        ticket meta/target-units in tickets task 2, user/role management operations planned in that section's task 2 of 12).
+        ticket meta/target-units in tickets task 2, user/role management operations planned in that section's task 2 of 12 and implemented through task 7 of 12).
         `info.version` tracks the v1 surface: every production `/api/v1` route is in this document, and so is every PLANNED
         user/role management operation, marked `x-planned: true` with its implementation task in `x-implementation-task`.
         The contract test (`tests/api_contract.rs`) accounts exactly: documented operations = implemented routes + the explicit
@@ -33,9 +33,9 @@ info:
 
 
         `Idempotency-Key` (8-128 characters, kept 24 hours; same key and body replays the same 201, a different body is 409
-        `CONFLICT`) is honoured on `POST /api/v1/users` and part of the planned `POST /api/v1/roles` contract, and `If-Match`
-        (an `ETag` from `updated_at` plus an internal version; a stale value is 412 `PRECONDITION_FAILED`) is honoured on
-        `PUT /api/v1/users/{id}` and part of the planned role-edit contract.
+        `CONFLICT`) is honoured on `POST /api/v1/users` and `POST /api/v1/roles`, and `If-Match`
+        (an `ETag` from `updated_at`; a stale value is 412 `PRECONDITION_FAILED`) is honoured on
+        `PUT /api/v1/users/{id}`, `PATCH /api/v1/roles/{role_id}` and `PUT /api/v1/roles/{role_id}/permissions`.
 
 
         This document carries no examples, so no real or personal data can leak through it.
@@ -65,9 +65,9 @@ tags:
     - name: users
       description: User account administration, scoped to the caller.
     - name: roles
-      description: Role administration and role assignments (planned).
+      description: Role administration and role assignments.
     - name: permissions
-      description: Permission administration and direct grants (planned).
+      description: Permission administration and direct grants.
     - name: activity-log
       description: Scoped audit trail (planned).
 paths:
@@ -1725,10 +1725,7 @@ paths:
             summary: List roles
             description:
                 'Requires `roles:read` + `manage_roles`. Roles are global (no unit scope) and carry their Persian
-                label and permission set. PLANNED (user/role management task 2 of 12): documented contract only, no handler
-                yet; the route answers the identical 404 `RESOURCE_NOT_FOUND` envelope until its implementation task lands.'
-            x-planned: true
-            x-implementation-task: 7/12
+                label and permission set.'
             x-required-abilities:
                 - roles:read
             x-required-permissions:
@@ -1836,11 +1833,7 @@ paths:
                 requires step-up (`current_password`). A non-admin cannot create a role named `admin` or grant a privilege
                 they do not hold (delegation ceiling). A duplicate name is 409 `CONFLICT`; an unknown permission id is 404
                 `PERMISSION_NOT_FOUND`. `Idempotency-Key` is supported: replaying the same key with the same body within 24
-                hours returns the same 201, a different body is 409 `CONFLICT`. PLANNED (user/role management task 2 of 12):
-                documented contract only, no handler yet; the route answers the identical 404 `RESOURCE_NOT_FOUND` envelope
-                until its implementation task lands.'
-            x-planned: true
-            x-implementation-task: 7/12
+                hours returns the same 201, a different body is 409 `CONFLICT`.'
             x-required-abilities:
                 - roles:write
             x-required-permissions:
@@ -1925,11 +1918,7 @@ paths:
             operationId: getRole
             summary: Get one role
             description:
-                'Requires `roles:read` + `manage_roles`. PLANNED (user/role management task 2 of 12): documented
-                contract only, no handler yet; the route answers the identical 404 `RESOURCE_NOT_FOUND` envelope until its
-                implementation task lands.'
-            x-planned: true
-            x-implementation-task: 7/12
+                'Requires `roles:read` + `manage_roles`.'
             x-required-abilities:
                 - roles:read
             x-required-permissions:
@@ -2001,10 +1990,7 @@ paths:
                 'Partial edit of `name` and/or `label` (at least one). The `admin` role can be neither renamed nor
                 relabelled by anyone, and a non-admin cannot edit the `admin` role at all (403 `AUTH_FORBIDDEN`). A duplicate
                 name is 409 `CONFLICT`. `If-Match` is honoured when sent. Permission changes go through `PUT /api/v1/roles/{role_id}/permissions`,
-                not here. PLANNED (user/role management task 2 of 12): documented contract only, no handler yet; the route
-                answers the identical 404 `RESOURCE_NOT_FOUND` envelope until its implementation task lands.'
-            x-planned: true
-            x-implementation-task: 7/12
+                not here.'
             x-required-abilities:
                 - roles:write
             x-required-permissions:
@@ -2103,10 +2089,7 @@ paths:
             summary: Delete a role
             description: "Deletes the role and ends every assignment of it; holders' API tokens are revoked. The `admin`
                 role cannot be deleted by anyone, and a non-admin cannot delete a role carrying a privilege they do not hold
-                (403 `AUTH_FORBIDDEN`). PLANNED (user/role management task 2 of 12): documented contract only, no handler
-                yet; the route answers the identical 404 `RESOURCE_NOT_FOUND` envelope until its implementation task lands."
-            x-planned: true
-            x-implementation-task: 7/12
+                (403 `AUTH_FORBIDDEN`)."
             x-required-abilities:
                 - roles:write
             x-required-permissions:
@@ -2176,11 +2159,7 @@ paths:
                 "Full-sync of the role's permissions. Adding any permission requires step-up (`current_password`)
                 and, for a non-admin, the delegation ceiling (only privileges the caller holds). The `admin` role's permission
                 set cannot be changed. An effective change revokes the API tokens of every holder; a neutral re-sync revokes
-                nothing. An unknown permission id is 404 `PERMISSION_NOT_FOUND`. `If-Match` is honoured when sent. PLANNED
-                (user/role management task 2 of 12): documented contract only, no handler yet; the route answers the identical
-                404 `RESOURCE_NOT_FOUND` envelope until its implementation task lands."
-            x-planned: true
-            x-implementation-task: 7/12
+                nothing. An unknown permission id is 404 `PERMISSION_NOT_FOUND`. `If-Match` is honoured when sent."
             x-required-abilities:
                 - roles:write
             x-required-permissions:
@@ -2276,11 +2255,7 @@ paths:
             description:
                 'Requires `roles:read` + `manage_roles`. Permissions are global (no unit scope) and carry their Persian
                 label. The shared contract names only this list operation; create/update/delete below are a recorded rust-health
-                extension of it (the web panel already manages permissions), gated more strictly. PLANNED (user/role management
-                task 2 of 12): documented contract only, no handler yet; the route answers the identical 404 `RESOURCE_NOT_FOUND`
-                envelope until its implementation task lands.'
-            x-planned: true
-            x-implementation-task: 7/12
+                extension of it (the web panel already manages permissions), gated more strictly.'
             x-required-abilities:
                 - roles:read
             x-required-permissions:
@@ -2385,11 +2360,7 @@ paths:
             summary: Create a permission (admin only)
             description:
                 'Defining a new privilege is restricted to holders of the `admin` role (`x-required-role: admin`),
-                on top of the `roles:write` + `manage_roles` gate. A duplicate name is 409 `CONFLICT`. PLANNED (user/role
-                management task 2 of 12): documented contract only, no handler yet; the route answers the identical 404 `RESOURCE_NOT_FOUND`
-                envelope until its implementation task lands.'
-            x-planned: true
-            x-implementation-task: 7/12
+                on top of the `roles:write` + `manage_roles` gate. A duplicate name is 409 `CONFLICT`.'
             x-required-abilities:
                 - roles:write
             x-required-permissions:
@@ -2462,11 +2433,7 @@ paths:
             description:
                 'Editing the Persian `label` needs `roles:write` + `manage_roles`; renaming (`name`) additionally
                 needs the `admin` role. The reserved permissions `manage_users` and `manage_roles` can be relabelled but never
-                renamed (403 `AUTH_FORBIDDEN`). A duplicate name is 409 `CONFLICT`. PLANNED (user/role management task 2 of
-                12): documented contract only, no handler yet; the route answers the identical 404 `RESOURCE_NOT_FOUND` envelope
-                until its implementation task lands.'
-            x-planned: true
-            x-implementation-task: 7/12
+                renamed (403 `AUTH_FORBIDDEN`). A duplicate name is 409 `CONFLICT`.'
             x-required-abilities:
                 - roles:write
             x-required-permissions:
@@ -2556,10 +2523,7 @@ paths:
                 "Restricted to holders of the `admin` role (`x-required-role: admin`), on top of the `roles:write`
                 + `manage_roles` gate. Deleting ends every direct grant and removes the permission from every role; affected
                 holders' API tokens are revoked. The reserved permissions `manage_users` and `manage_roles` cannot be deleted
-                (403 `AUTH_FORBIDDEN`). PLANNED (user/role management task 2 of 12): documented contract only, no handler
-                yet; the route answers the identical 404 `RESOURCE_NOT_FOUND` envelope until its implementation task lands."
-            x-planned: true
-            x-implementation-task: 7/12
+                (403 `AUTH_FORBIDDEN`)."
             x-required-abilities:
                 - roles:write
             x-required-permissions:
@@ -2628,11 +2592,7 @@ paths:
             summary: List a user's role assignments
             description:
                 'Requires `users:read` + `manage_users` and the target user in scope (otherwise the identical 404).
-                Active and ended assignments are both listed under `status=all`, so the grant history is visible. PLANNED
-                (user/role management task 2 of 12): documented contract only, no handler yet; the route answers the identical
-                404 `RESOURCE_NOT_FOUND` envelope until its implementation task lands.'
-            x-planned: true
-            x-implementation-task: 7/12
+                Active and ended assignments are both listed under `status=all`, so the grant history is visible.'
             x-required-abilities:
                 - users:read
             x-required-permissions:
@@ -2744,11 +2704,7 @@ paths:
                 per-assignment scope is a later IAM phase) is 422 `SCOPE_INVALID`. The grantor, reason and time are recorded
                 and returned; timed validity and automatic expiry are likewise deferred. Requires BOTH write abilities (`users:write`
                 AND `roles:write`) AND BOTH fresh permissions (`manage_users` AND `manage_roles`, `x-required-permissions-mode:
-                all`): assigning a role or a direct permission is privilege assignment, not plain user editing. PLANNED (user/role
-                management task 2 of 12): documented contract only, no handler yet; the route answers the identical 404 `RESOURCE_NOT_FOUND`
-                envelope until its implementation task lands.'
-            x-planned: true
-            x-implementation-task: 7/12
+                all`): assigning a role or a direct permission is privilege assignment, not plain user editing.'
             x-required-abilities:
                 - users:write
                 - roles:write
@@ -2844,11 +2800,7 @@ paths:
                 an assignment whose user is outside the caller's scope is the identical 404 as a missing one. The last active
                 admin's admin assignment cannot be ended, and nobody ends their own assignment. Requires BOTH write abilities
                 (`users:write` AND `roles:write`) AND BOTH fresh permissions (`manage_users` AND `manage_roles`, `x-required-permissions-mode:
-                all`): assigning a role or a direct permission is privilege assignment, not plain user editing. PLANNED (user/role
-                management task 2 of 12): documented contract only, no handler yet; the route answers the identical 404 `RESOURCE_NOT_FOUND`
-                envelope until its implementation task lands."
-            x-planned: true
-            x-implementation-task: 7/12
+                all`): assigning a role or a direct permission is privilege assignment, not plain user editing."
             x-required-abilities:
                 - users:write
                 - roles:write
@@ -2948,10 +2900,7 @@ paths:
                 time are recorded and returned; timed validity and automatic expiry are likewise deferred. Requires BOTH write
                 abilities (`users:write` AND `roles:write`) AND BOTH fresh permissions (`manage_users` AND `manage_roles`,
                 `x-required-permissions-mode: all`): assigning a role or a direct permission is privilege assignment, not
-                plain user editing. PLANNED (user/role management task 2 of 12): documented contract only, no handler yet;
-                the route answers the identical 404 `RESOURCE_NOT_FOUND` envelope until its implementation task lands.'
-            x-planned: true
-            x-implementation-task: 7/12
+                plain user editing.'
             x-required-abilities:
                 - users:write
                 - roles:write
@@ -3047,11 +2996,7 @@ paths:
                 a grant whose user is outside the caller's scope is the identical 404 as a missing one, and nobody ends their
                 own grant. Requires BOTH write abilities (`users:write` AND `roles:write`) AND BOTH fresh permissions (`manage_users`
                 AND `manage_roles`, `x-required-permissions-mode: all`): assigning a role or a direct permission is privilege
-                assignment, not plain user editing. PLANNED (user/role management task 2 of 12): documented contract only,
-                no handler yet; the route answers the identical 404 `RESOURCE_NOT_FOUND` envelope until its implementation
-                task lands."
-            x-planned: true
-            x-implementation-task: 7/12
+                assignment, not plain user editing."
             x-required-abilities:
                 - users:write
                 - roles:write
@@ -3144,11 +3089,7 @@ paths:
                 'The evaluated permission set of one user in scope: each permission code with its source (`role`
                 or `direct_grant`) and its membership-derived scope, plus `evaluated_at` (shared contract, access-control
                 v1.0 section 9). This output is for display and diagnosis only: a client must never present it as proof of
-                authorization, and the server evaluates every request independently against the fresh permissions. PLANNED
-                (user/role management task 2 of 12): documented contract only, no handler yet; the route answers the identical
-                404 `RESOURCE_NOT_FOUND` envelope until its implementation task lands.'
-            x-planned: true
-            x-implementation-task: 7/12
+                authorization, and the server evaluates every request independently against the fresh permissions.'
             x-required-abilities:
                 - users:read
             x-required-permissions:
@@ -3361,8 +3302,7 @@ components:
             required: false
             description:
                 '8-128 characters, kept 24 hours. Replaying the same key with the same body returns the same 201; the
-                same key with a different body is 409 `CONFLICT`. Honoured on `POST /users`; PLANNED with `POST /roles`
-                until its implementation task lands.'
+                same key with a different body is 409 `CONFLICT`. Honoured on `POST /users` and `POST /roles`.'
             schema:
                 type: string
                 minLength: 8
@@ -3372,9 +3312,9 @@ components:
             in: header
             required: false
             description:
-                'The `ETag` from the last read of this resource. Honoured on `PUT /users/{id}`; PLANNED with the role
-                edits. When sent and stale, the answer is 412 `PRECONDITION_FAILED`; when absent, the edit proceeds
-                without the precondition.'
+                'The `ETag` from the last read of this resource. Honoured on `PUT /users/{id}`,
+                `PATCH /roles/{role_id}` and `PUT /roles/{role_id}/permissions`. When sent and stale, the answer is
+                412 `PRECONDITION_FAILED`; when absent, the edit proceeds without the precondition.'
             schema:
                 type: string
     schemas:

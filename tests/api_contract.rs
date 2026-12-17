@@ -43,32 +43,14 @@ const TESTING_ONLY_ROUTES: [(&str, &str); 0] = [];
 /// them may be routed yet, and every other documented operation
 /// must be routed. Remove an entry in the task that implements
 /// it (and drop its `x-planned` markers in the spec).
-const PLANNED: [(&str, &str); 18] = [
+const PLANNED: [(&str, &str); 2] = [
     // (Users read — list, person-candidates, show — landed
-    // in task 4 of 12, create in task 5 of 12 and the
-    // full-sync edit/lifecycle in task 6 of 12; all left
-    // this list.)
+    // in task 4 of 12, create in task 5 of 12, the
+    // full-sync edit/lifecycle in task 6 of 12 and
+    // roles/permissions/assignments/grants/effective-access
+    // in task 7 of 12; all left this list.)
     // Unit membership (task 8 of 12).
     ("put", "/api/v1/users/{id}/units"),
-    // Roles and permissions (task 7 of 12).
-    ("get", "/api/v1/roles"),
-    ("post", "/api/v1/roles"),
-    ("get", "/api/v1/roles/{role_id}"),
-    ("patch", "/api/v1/roles/{role_id}"),
-    ("delete", "/api/v1/roles/{role_id}"),
-    ("put", "/api/v1/roles/{role_id}/permissions"),
-    ("get", "/api/v1/permissions"),
-    ("post", "/api/v1/permissions"),
-    ("patch", "/api/v1/permissions/{id}"),
-    ("delete", "/api/v1/permissions/{id}"),
-    // Event-sourced assignments, grants, effective access
-    // (task 7 of 12).
-    ("get", "/api/v1/users/{user_id}/role-assignments"),
-    ("post", "/api/v1/users/{user_id}/role-assignments"),
-    ("post", "/api/v1/role-assignments/{assignment_id}/end"),
-    ("post", "/api/v1/users/{user_id}/permission-grants"),
-    ("post", "/api/v1/permission-grants/{grant_id}/end"),
-    ("get", "/api/v1/users/{user_id}/effective-access"),
     // Activity log (task 11 of 12).
     ("get", "/api/v1/activity-log"),
 ];
@@ -848,8 +830,12 @@ fn idempotency_and_if_match_live_only_on_their_writes() {
     // POST /users, so its 409 (already-has-an-account and the
     // idempotency conflict) is the one implemented 409. Task
     // 6 of 12 implements PUT /users/{id}, so its 412 (stale
-    // If-Match) is the one implemented 412; the role edits
-    // stay planned.
+    // If-Match) is the one implemented 412. Task 7 of 12
+    // implements the role edits and the assignment/grant
+    // writes, so the implemented 409s are exactly the writes
+    // below (duplicate name, duplicate/end conflict,
+    // idempotency) and the implemented 412s the three
+    // If-Match edits.
     let spec = spec();
     assert!(
         get(&spec, "x-reserved-contract").is_none(),
@@ -880,16 +866,32 @@ fn idempotency_and_if_match_live_only_on_their_writes() {
         }
         if !is_planned {
             let responses = required(&operation, "responses");
-            if (method.as_str(), path.as_str()) != ("put", "/api/v1/users/{id}") {
+            const IMPLEMENTED_412: [(&str, &str); 3] = [
+                ("put", "/api/v1/users/{id}"),
+                ("patch", "/api/v1/roles/{role_id}"),
+                ("put", "/api/v1/roles/{role_id}/permissions"),
+            ];
+            if !IMPLEMENTED_412.contains(&(method.as_str(), path.as_str())) {
                 assert!(
                     get(responses, "412").is_none(),
-                    "{method} {path} is implemented but answers 412 outside the user edit"
+                    "{method} {path} is implemented but answers 412 outside the If-Match edits"
                 );
             }
-            if (method.as_str(), path.as_str()) != ("post", "/api/v1/users") {
+            const IMPLEMENTED_409: [(&str, &str); 9] = [
+                ("post", "/api/v1/users"),
+                ("post", "/api/v1/roles"),
+                ("patch", "/api/v1/roles/{role_id}"),
+                ("post", "/api/v1/permissions"),
+                ("patch", "/api/v1/permissions/{id}"),
+                ("post", "/api/v1/users/{user_id}/role-assignments"),
+                ("post", "/api/v1/role-assignments/{assignment_id}/end"),
+                ("post", "/api/v1/users/{user_id}/permission-grants"),
+                ("post", "/api/v1/permission-grants/{grant_id}/end"),
+            ];
+            if !IMPLEMENTED_409.contains(&(method.as_str(), path.as_str())) {
                 assert!(
                     get(responses, "409").is_none(),
-                    "{method} {path} is implemented but answers 409 outside user creation"
+                    "{method} {path} is implemented but answers 409 outside the conflict writes"
                 );
             }
         }

@@ -85,10 +85,14 @@ void main() {
   final units = UnitsApi(client);
   final persons = PersonsApi(client);
   final tickets = TicketsApi(client);
+  final users = UsersApi(client);
+  final roles = RolesApi(client);
+  final permissions = PermissionsApi(client);
   final login = LoginRequest(nCode: '0000000000', password: 'smoke');
   print('rust_health_api smoke: ${auth.runtimeType} '
       '${system.runtimeType} ${units.runtimeType} ${persons.runtimeType} '
-      '${tickets.runtimeType} ${login.nCode} ${Ability.unitsColonRead}');
+      '${tickets.runtimeType} ${users.runtimeType} ${roles.runtimeType} '
+      '${permissions.runtimeType} ${login.nCode} ${Ability.unitsColonRead}');
 }
 DART
     "$dart_bin" compile exe tool/smoke.dart -o tool/smoke
