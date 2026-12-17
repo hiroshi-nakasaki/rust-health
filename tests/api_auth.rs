@@ -102,10 +102,20 @@ async fn login_issues_a_token_with_the_projected_read_abilities(app: Application
     keys.sort_unstable();
     assert_eq!(
         keys,
-        ["abilities", "expires_at", "expires_in", "token", "token_type"],
+        [
+            "abilities",
+            "expires_at",
+            "expires_in",
+            "must_change_password",
+            "token",
+            "token_type",
+        ],
         "exact login response keys"
     );
     assert_eq!(body["token_type"], "Bearer");
+    // Unflagged account (task 9 of 12): the flag rides the login
+    // answer and is false.
+    assert_eq!(body["must_change_password"], false);
     // Exactly the permission projection for this user's grants.
     assert_eq!(body["abilities"], json!(["units:read", "persons:read"]));
     let expires_in = body["expires_in"].as_i64().expect("expires_in is seconds");
@@ -385,7 +395,12 @@ async fn me_returns_the_exact_self_scoped_shape(app: Application) -> laravel::Re
     let object = body.as_object().expect("me body is a JSON object");
     let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
     keys.sort_unstable();
-    assert_eq!(keys, ["abilities", "id", "n_code", "name", "units"], "exact me keys");
+    assert_eq!(
+        keys,
+        ["abilities", "id", "must_change_password", "n_code", "name", "units"],
+        "exact me keys"
+    );
+    assert_eq!(body["must_change_password"], false);
     assert_eq!(body["id"], user.id);
     assert_eq!(body["name"], "کاربر تستی");
     assert_eq!(body["n_code"], "001*****79");
@@ -511,7 +526,14 @@ async fn refresh_in_the_last_hour_rotates_and_rebuilds_abilities(app: Applicatio
     keys.sort_unstable();
     assert_eq!(
         keys,
-        ["abilities", "expires_at", "expires_in", "token", "token_type"],
+        [
+            "abilities",
+            "expires_at",
+            "expires_in",
+            "must_change_password",
+            "token",
+            "token_type",
+        ],
         "refresh answers exactly like login"
     );
     assert_eq!(body["token_type"], "Bearer");

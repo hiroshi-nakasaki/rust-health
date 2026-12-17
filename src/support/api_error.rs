@@ -86,6 +86,15 @@ pub enum ApiErrorCode {
     /// from a target user outside scope, which stays the
     /// identical 404 `ResourceNotFound`.
     ScopeOutOfAuthority,
+    /// 422 — the caller's current password did not match on
+    /// `POST /auth/password/change` (shared contract, identity
+    /// v0.8 sections 8 and 13; user/role management task 9 of
+    /// 12). The `errors` map names `current_password`.
+    CurrentPasswordInvalid,
+    /// 422 — the new password does not meet the current policy
+    /// (identity v0.8 sections 8 and 13; task 9 of 12). The
+    /// `errors` map names `new_password`.
+    PasswordPolicyFailed,
 }
 
 impl ApiErrorCode {
@@ -109,6 +118,8 @@ impl ApiErrorCode {
             Self::ScopeRequired => "SCOPE_REQUIRED",
             Self::ScopeInvalid => "SCOPE_INVALID",
             Self::ScopeOutOfAuthority => "SCOPE_OUT_OF_AUTHORITY",
+            Self::CurrentPasswordInvalid => "CURRENT_PASSWORD_INVALID",
+            Self::PasswordPolicyFailed => "PASSWORD_POLICY_FAILED",
         }
     }
 
@@ -127,6 +138,7 @@ impl ApiErrorCode {
             Self::RoleNotFound | Self::PermissionNotFound => StatusCode::NOT_FOUND,
             Self::RoleAssignmentConflict => StatusCode::CONFLICT,
             Self::ScopeRequired | Self::ScopeInvalid => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::CurrentPasswordInvalid | Self::PasswordPolicyFailed => StatusCode::UNPROCESSABLE_ENTITY,
         }
     }
 
@@ -152,6 +164,8 @@ impl ApiErrorCode {
             Self::ScopeRequired => "محدوده سازمانی لازم تعیین نشده است.",
             Self::ScopeInvalid => "محدوده سازمانی تعیین‌شده معتبر نیست.",
             Self::ScopeOutOfAuthority => "محدوده درخواستی از اختیار شما فراتر است.",
+            Self::CurrentPasswordInvalid => "رمز عبور فعلی اشتباه است.",
+            Self::PasswordPolicyFailed => "رمز عبور جدید سیاست رمز عبور را رعایت نمی‌کند.",
         }
     }
 
@@ -265,6 +279,24 @@ impl ApiError {
 
     pub fn scope_out_of_authority() -> Self {
         Self::new(ApiErrorCode::ScopeOutOfAuthority)
+    }
+
+    /// A 422 current-password refusal naming `current_password`,
+    /// like [`Self::validation`] but with the identity code.
+    pub fn current_password_invalid(errors: BTreeMap<String, Vec<String>>) -> Self {
+        Self {
+            errors: Some(errors),
+            ..Self::new(ApiErrorCode::CurrentPasswordInvalid)
+        }
+    }
+
+    /// A 422 new-password policy refusal naming `new_password`,
+    /// like [`Self::validation`] but with the identity code.
+    pub fn password_policy_failed(errors: BTreeMap<String, Vec<String>>) -> Self {
+        Self {
+            errors: Some(errors),
+            ..Self::new(ApiErrorCode::PasswordPolicyFailed)
+        }
     }
 
     /// A 429 with the `Retry-After` the client must wait, in seconds.
@@ -421,6 +453,8 @@ mod tests {
             (ApiErrorCode::ScopeRequired, 422, "SCOPE_REQUIRED"),
             (ApiErrorCode::ScopeInvalid, 422, "SCOPE_INVALID"),
             (ApiErrorCode::ScopeOutOfAuthority, 403, "SCOPE_OUT_OF_AUTHORITY"),
+            (ApiErrorCode::CurrentPasswordInvalid, 422, "CURRENT_PASSWORD_INVALID"),
+            (ApiErrorCode::PasswordPolicyFailed, 422, "PASSWORD_POLICY_FAILED"),
         ];
         for (code, status, name) in cases {
             assert_eq!(code.status().as_u16(), status, "{name}");

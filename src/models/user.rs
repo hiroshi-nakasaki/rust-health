@@ -29,10 +29,14 @@ pub struct User {
     /// Set when an admin created the account or reset the password
     /// by hand (user/role management task 3 of 12): the handed-over
     /// password must not become permanent. The service layer sets
-    /// it; enforcement (web redirect, API 403
-    /// `PASSWORD_CHANGE_REQUIRED`) is task 9 of 12, so nothing
-    /// reads it yet. Database default `false`; `create!` may omit
-    /// it, and the factory leaves it `false`.
+    /// it; enforcement (task 9 of 12) restricts a flagged account
+    /// to the password change itself — web redirect to
+    /// `/change-password`, API 403 `PASSWORD_CHANGE_REQUIRED`
+    /// outside me/change-password/logout — reading the flag fresh
+    /// from this row per request, and a successful self-service
+    /// change on either surface clears it. Database default
+    /// `false`; `create!` may omit it, and the factory leaves it
+    /// `false`.
     #[default]
     pub must_change_password: bool,
     #[serde(skip)]

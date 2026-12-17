@@ -16,6 +16,7 @@
 use std::net::IpAddr;
 
 use laravel::auth::{Auth, Authenticated};
+use laravel::db::{self, col, values};
 use laravel::hash::Password;
 use laravel::inertia::{self, Inertia, Page, props};
 use laravel::prelude::*;
@@ -152,9 +153,18 @@ pub async fn logout(
 }
 
 /// Five wrong current-password guesses in 15 minutes, per account —
-/// h-dashboard's change-password throttle (#1719).
-fn change_password_limit() -> Limit {
+/// h-dashboard's change-password throttle (#1719). The API
+/// self-service change (user/role management task 9 of 12)
+/// shares this exact budget and key, so guesses cannot be
+/// doubled by alternating surfaces.
+pub(crate) fn change_password_limit() -> Limit {
     Limit::per(5, 15.minutes())
+}
+
+/// The one per-account change-password throttle key, shared by
+/// the web form and `POST /api/v1/auth/password/change`.
+pub(crate) fn change_password_throttle_key(user_id: i64) -> String {
+    format!("change-password:account:{user_id}")
 }
 
 #[laravel::input]
@@ -187,13 +197,17 @@ pub async fn show_change_password() -> Page {
 /// with the new password; a failed change (wrong current password
 /// or a validation error) deletes nothing, and the web session
 /// itself is untouched beyond `update_password`'s own rotation.
+/// A successful change also clears `must_change_password`
+/// (task 9 of 12), lifting the redirect-to-here enforcement;
+/// the existing `PasswordChanged` audit row is kept as the
+/// one audit record of the change on this surface.
 pub async fn change_password(
     Authenticated(user): Authenticated<User>,
     auth: Auth<User>,
     form: ValidRequest<ChangePassword>,
 ) -> laravel::Result<Redirect> {
     let limit = change_password_limit();
-    let key = format!("change-password:account:{}", user.id);
+    let key = change_password_throttle_key(user.id);
     let ip = form.request().ip();
 
     // The per-account budget is checked before the current password,
@@ -216,6 +230,16 @@ pub async fn change_password(
     rate_limit::clear(&key).await?;
 
     auth.update_password(&form.password).await?;
+
+    // Clear the forced-change flag (task 9 of 12) immediately
+    // after the password update, in the same small window as
+    // the token revocation below: `update_password` exposes no
+    // transaction hook to join, and propagating an error here
+    // keeps a still-flagged account visible instead of silent.
+    db::table("users")
+        .filter(col("id").eq(user.id))
+        .update(values! { must_change_password: false })
+        .await?;
 
     // Delete all of the user's API tokens (task 7), immediately
     // after the password update and before anything else.
