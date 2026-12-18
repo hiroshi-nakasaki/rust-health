@@ -62,7 +62,7 @@ pub async fn index() -> Redirect {
 /// `manage_users` (and `manage_roles` on the dual-gate routes);
 /// this is the same check inside the handler so a grant revoked
 /// after login cannot slip through on either layer.
-async fn require_permissions(user: &User, permissions: &[&str]) -> laravel::Result<()> {
+pub(crate) async fn require_permissions(user: &User, permissions: &[&str]) -> laravel::Result<()> {
     for permission in permissions {
         if !authorization::has_permission(user, permission).await? {
             laravel::abort!(403, "شما مجوز انجام این عملیات را ندارید.");
@@ -127,7 +127,7 @@ pub struct NamedOption {
 }
 
 impl NamedOption {
-    fn resolved(mut self) -> Self {
+    pub(crate) fn resolved(mut self) -> Self {
         if self.label.is_none() {
             self.label = Some(self.name.clone());
         }
@@ -137,7 +137,7 @@ impl NamedOption {
 
 /// The role or permission options of one table, guard `web`
 /// only, in id order.
-async fn named_options(table: &str) -> laravel::Result<Vec<NamedOption>> {
+pub(crate) async fn named_options(table: &str) -> laravel::Result<Vec<NamedOption>> {
     let options: Vec<NamedOption> = db::table(table)
         .select([col("id"), col("name"), col("label")])
         .filter(col("guard_name").eq(authorization::GUARD))
@@ -478,7 +478,7 @@ async fn validate_membership_scope(memberships: &[UnitMembership], accessible_id
 /// the mutation. Wrong or empty is a clear form error on
 /// `current_password` and nothing is mutated — the web form of
 /// the API's `403 STEP_UP_REQUIRED`.
-async fn require_step_up(user: &User, current_password: Option<&Password>) -> laravel::Result<()> {
+pub(crate) async fn require_step_up(user: &User, current_password: Option<&Password>) -> laravel::Result<()> {
     let current_password = current_password
         .map(|password| password.as_str())
         .filter(|password| (1..=1024).contains(&password.chars().count()));

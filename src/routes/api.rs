@@ -188,6 +188,9 @@ pub fn routes(route: &mut Router) {
                         .middleware(require_api_access(USERS_WRITE, &["manage_users"]))
                         .middleware(require_api_access(ROLES_WRITE, &["manage_roles"]));
                     route
+                        .get("/activity-log", api_roles::activity_log_index)
+                        .middleware(require_api_access(USERS_READ, &["manage_users"]));
+                    route
                         .get("/tickets/meta", api::tickets_meta)
                         .middleware(require_api_access(TICKETS_WRITE, &["create_ticket"]));
                     route

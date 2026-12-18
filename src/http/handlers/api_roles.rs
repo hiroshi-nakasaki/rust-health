@@ -43,6 +43,7 @@ use crate::http::handlers::api::{
     positive_id, push_invalid, query_params, scoped_user_target, step_up_ok, step_up_password,
 };
 use crate::models::{IdempotencyKey, User};
+use crate::support::activity_log::{self, ActivityLogFilters};
 use crate::support::api_error::ApiError;
 use crate::support::authorization;
 use crate::support::user_role_management::{self, PermissionInput, RoleInput, StepUpAction};
@@ -1410,4 +1411,109 @@ pub async fn users_effective_access(
             "evaluated_at": evaluated_at,
         }
     })))
+}
+
+// ---------------------------------------------------------------------
+// Activity log (task 11 of 12) — the last PLANNED operation.
+// ---------------------------------------------------------------------
+
+/// Strict query of `GET /api/v1/activity-log`: exactly the
+/// documented parameters. An invalid `page`/`per_page`
+/// (default 20, cap 100), a non-positive id filter or an
+/// unparseable `from`/`to` instant is a 422 naming the field,
+/// never a silent clamp or fallback — the v1 list rule.
+fn parse_activity_log_query(request: &Request) -> Result<(ActivityLogFilters, u64), ApiError> {
+    let params = query_params(request);
+    let mut errors: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    if let Some(page) = params.get("page")
+        && page
+            .parse::<u64>()
+            .map_or(true, |page| page == 0 || page > u64::from(u32::MAX))
+    {
+        push_invalid(&mut errors, "page");
+    }
+    let per_page = match params.get("per_page") {
+        None => 20,
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(value) if (1..=100).contains(&value) => value,
+            _ => {
+                push_invalid(&mut errors, "per_page");
+                20
+            }
+        },
+    };
+    let id_filter = |field: &str, errors: &mut BTreeMap<String, Vec<String>>| match params.get(field) {
+        None => None,
+        Some(raw) => match raw.parse::<i64>() {
+            Ok(value) if value > 0 => Some(value),
+            _ => {
+                push_invalid(errors, field);
+                None
+            }
+        },
+    };
+    let subject_id = id_filter("subject_id", &mut errors);
+    let actor_user_id = id_filter("actor_user_id", &mut errors);
+    let instant = |field: &str, errors: &mut BTreeMap<String, Vec<String>>| match params.get(field) {
+        None => None,
+        Some(raw) => match raw.parse::<Timestamp>() {
+            Ok(value) => Some(value),
+            Err(_) => {
+                push_invalid(errors, field);
+                None
+            }
+        },
+    };
+    let from = instant("from", &mut errors);
+    let to = instant("to", &mut errors);
+    let text_filter = |field: &str, errors: &mut BTreeMap<String, Vec<String>>| match params.get(field) {
+        None => None,
+        Some(raw) if !raw.trim().is_empty() && raw.chars().count() <= 255 => Some(raw.clone()),
+        Some(_) => {
+            push_invalid(errors, field);
+            None
+        }
+    };
+    let activity_type = text_filter("type", &mut errors);
+    let subject_type = text_filter("subject_type", &mut errors);
+
+    if errors.is_empty() {
+        Ok((
+            ActivityLogFilters {
+                activity_type,
+                subject_type,
+                subject_id,
+                actor_user_id,
+                from,
+                to,
+            },
+            per_page,
+        ))
+    } else {
+        Err(ApiError::validation(errors))
+    }
+}
+
+/// `GET /api/v1/activity-log` — one page of audit entries,
+/// newest first, behind `users:read` + fresh `manage_users`
+/// (the route gate; fail-closed without a current token, so
+/// `acting_as` is refused too) and inside the task-9 order
+/// auth -> rate limit -> must-change -> ability. Visibility is
+/// the shared scoped query (`support::activity_log`):
+/// user-subject entries only inside the caller's scope, no
+/// admin shortcut, role/permission-subject entries visible to
+/// the `manage_users` holder. Read-only: no edit or delete
+/// operation exists for the trail.
+pub async fn activity_log_index(
+    Authenticated(user): Authenticated<User>,
+    request: Request,
+) -> laravel::Result<Json<serde_json::Value>> {
+    let (filters, per_page) = match parse_activity_log_query(&request) {
+        Ok(parsed) => parsed,
+        Err(error) => return Err(error.into_error()),
+    };
+    let page = activity_log::scoped_page(&user, &filters, per_page).await?;
+    let mut body = pagination_json(&page, json!([]));
+    body["data"] = json!(page.into_items());
+    Ok(Json(body))
 }

@@ -4,7 +4,7 @@ info:
     version: 1.1.0
     description:
         "The versioned `/api/v1` contract of rust-health (API-first phase, task 9 of 12, persons added in task 11,
-        ticket meta/target-units in tickets task 2, user/role management operations planned in that section's task 2 of 12 and implemented through task 9 of 12).
+        ticket meta/target-units in tickets task 2, user/role management operations planned in that section's task 2 of 12 and implemented through task 11 of 12).
         `info.version` tracks the v1 surface: every production `/api/v1` route is in this document, and so is every PLANNED
         user/role management operation, marked `x-planned: true` with its implementation task in `x-implementation-task`.
         The contract test (`tests/api_contract.rs`) accounts exactly: documented operations = implemented routes + the explicit
@@ -55,12 +55,10 @@ info:
 
         "
 x-planned-contract:
-    status: planned-not-implemented
+    status: implemented
     section: user-role-management
-    note:
-        'Operations with x-planned: true are contract only (task 2 of 12); each names its implementation task in x-implementation-task
-        and answers the RESOURCE_NOT_FOUND envelope (404, or 405 when its path is already routed for another method) until
-        that task lands and removes it from the contract test PLANNED list.'
+    note: 'No operation is planned any more: the activity log (task 11 of 12) was the last x-planned operation, and the
+        contract test PLANNED list is empty, so documented operations are exactly the implemented routes.'
 servers:
     - url: /
       description: Same origin as the web application; paths are absolute.
@@ -82,7 +80,7 @@ tags:
     - name: permissions
       description: Permission administration and direct grants.
     - name: activity-log
-      description: Scoped audit trail (planned).
+      description: Scoped audit trail.
 paths:
     /api/v1/health:
         get:
@@ -3249,11 +3247,7 @@ paths:
             description:
                 "Requires `users:read` + `manage_users`. Entries are scoped on their subject: an entry about a user
                 is visible only when that user is in the caller's scope. Passwords, tokens and full national codes are never
-                recorded, so they can never appear here; `old_values`/`new_values` carry ids and role/permission names only.
-                PLANNED (user/role management task 2 of 12): documented contract only, no handler yet; the route answers the
-                identical 404 `RESOURCE_NOT_FOUND` envelope until its implementation task lands."
-            x-planned: true
-            x-implementation-task: 11/12
+                recorded, so they can never appear here; `old_values`/`new_values` carry ids and role/permission names only."
             x-required-abilities:
                 - users:read
             x-required-permissions:

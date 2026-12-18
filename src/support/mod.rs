@@ -1,4 +1,5 @@
 pub mod access;
+pub mod activity_log;
 pub mod api_error;
 pub mod api_tokens;
 pub mod authorization;

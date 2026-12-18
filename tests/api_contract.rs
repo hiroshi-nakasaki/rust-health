@@ -43,15 +43,14 @@ const TESTING_ONLY_ROUTES: [(&str, &str); 0] = [];
 /// them may be routed yet, and every other documented operation
 /// must be routed. Remove an entry in the task that implements
 /// it (and drop its `x-planned` markers in the spec).
-const PLANNED: [(&str, &str); 1] = [
+const PLANNED: [(&str, &str); 0] = [
     // (Users read — list, person-candidates, show — landed
     // in task 4 of 12, create in task 5 of 12, the
     // full-sync edit/lifecycle in task 6 of 12,
     // roles/permissions/assignments/grants/effective-access
-    // in task 7 of 12 and unit membership in task 8 of 12;
-    // all left this list.)
-    // Activity log (task 11 of 12).
-    ("get", "/api/v1/activity-log"),
+    // in task 7 of 12, unit membership in task 8 of 12 and
+    // the activity log in task 11 of 12; all left this list,
+    // so the contract now covers 100% of the v1 surface.)
 ];
 
 fn planned_set() -> BTreeSet<(String, String)> {

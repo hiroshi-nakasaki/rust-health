@@ -724,7 +724,7 @@ holders fail that gate). The Dart smoke constructs `TicketsApi`.
 No ticket read/create endpoint yet (tasks 3 and 4). Tests in
 `tests/api_tickets.rs`; 256 tests green.
 
-## User/role management section (tasks 1–10 of 12 done; tickets paused)
+## User/role management section (tasks 1–11 of 12 done; tickets paused)
 
 Hiroshi redirected on 2026-12-15: tickets pause after task 2 of
 14 and user/role management (backlog section 8) is the current
@@ -1412,5 +1412,73 @@ nothing incl. wrong/empty step-up and ceiling, edit diff
 neutral/removal/addition step-up rules + token revocation,
 scope/self/admin-reservation identical 404s, reset/
 deactivate/restore lifecycle; 327 total), clippy, fmt,
-`npm run check` and `types:check` clean. Next is task 11
-(web role/permission pages + activity log).
+`npm run check` and `types:check` clean.
+
+Task 11 added the web role/permission pages and the activity
+log (`src/http/handlers/admin_roles.rs`, routes in
+`src/routes/web.rs`, pages
+`resources/js/pages/admin/{roles,permissions}/{Index,Create,Edit}.tsx`
++ `resources/js/pages/admin/activity-log/Index.tsx` +
+`resources/js/components/AdminNamedForms.tsx`, the API handler
+in `src/http/handlers/api_roles.rs`, the shared scoped query
+in `src/support/activity_log.rs`): `/admin/roles` and
+`/admin/permissions` behind fresh `manage_roles` (guests 302
+to `/login`, no grant 403; global entities, no unit scope),
+list search over name/label, the `id|name|label|created_at`
+sort allowlist and 20/10/50 pagination, Persian labels,
+permission sets/counts and holder counts (direct permission
+holders are a count only — naming them would bypass the
+scoped user list). Mutations are the task-3 service only:
+ceiling delta, `admin` fully reserved for non-admins and
+undeletable/unrenameable/immutable for everyone,
+`manage_users`/`manage_roles` undeletable/unrenameable,
+permission create/delete/rename admin-only (label edit under
+`manage_roles`), duplicate name a field error (the web 409),
+one audit row per mutation, full rollback, tokens revoked on
+an effective change and untouched by a neutral edit. The
+service also gained the effective self-edit guard this task
+pinned: changing the permission set of, or deleting, a role
+the actor holds is refused even for an admin (a neutral
+rename/relabel of a held role stays allowed; permission
+rename/delete keeps the task-7 rule, or every seeded
+permission would be locked for the admin who holds it through
+the `admin` role). Step-up is privilege addition only —
+creating a role with permissions, adding a permission to a
+role, and creating a permission (web-only; the task-7 API
+create has none, a recorded surface difference).
+`GET /api/v1/activity-log` is the last PLANNED operation
+implemented exactly per `contracts/openapi.yaml` (its
+`x-planned` markers and the contract test's PLANNED entry
+removed, 1 to 0 — the contract now covers 100% of v1):
+`users:read` + fresh `manage_users`, fail-closed without a
+current token (`acting_as` too), inside the task-9 order
+auth -> rate limit -> must-change -> ability, strict
+documented filters (`type`, `subject_type`, `subject_id`,
+`actor_user_id`, `from`, `to`), `created_at`+`id` descending,
+per_page default 20 cap 100 with invalid values 422 and no
+silent clamp, and the exact `ActivityLogEntry` DTO (ids and
+role/permission names only). Visibility is one shared scoped
+query for the API and the read-only web `/admin/activity-log`
+(fresh `manage_users`, Persian type labels, same filters,
+20/10/50 pagination, no edit/delete route or button):
+user-subject rows only inside the viewer's scope (person
+`u_id` OR a `user_units` membership in `accessibleUnitIds`,
+soft-deleted included, no admin shortcut, empty scope sees
+no user rows), role/permission-subject rows visible to the
+`manage_users` holder (the recorded default), subject-less
+login/logout rows only when their actor is in scope, any
+other subject type hidden. The audit contract's conceptual
+fields (outcome, request id, actor type, an independent
+audit permission, `/audit-events`, export) are recorded gaps
+deferred behind the implementable OpenAPI operation; no
+endpoint beyond the documented one was added. Tests in
+`tests/admin_roles.rs` and `tests/api_activity_log.rs` (7
+new: gates incl. fresh revocation and section separation,
+lists/search/pagination/counts, role CRUD step-up/ceiling/
+reserved/self-edit/audit/revocation, permission CRUD
+admin-only/reserved/step-up/revocation, web log scope/
+filters/read-only, API gate fail-closed + must-change
+ordering, API scope/filters/pagination/422/exact DTO with
+real tokens; 334 total), clippy, fmt, `npm run check` and
+`types:check` clean. Next is task 12 (closing the section:
+end-to-end parity/security tests and final docs).

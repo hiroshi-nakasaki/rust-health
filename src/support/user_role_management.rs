@@ -33,8 +33,12 @@
 //!   Persian label edit needs only `manage_roles`.
 //! - **No self-edit of own access.** Nobody — admin included —
 //!   changes their own roles, direct permissions or unit
-//!   memberships, or deactivates themselves. Access changes are
-//!   always made by someone else.
+//!   memberships, or deactivates themselves; nor the permission
+//!   set of a role they hold, nor deletes a role they hold
+//!   (task 11 of 12: an effective change through a held role is
+//!   still editing one's own access, while a neutral rename or
+//!   relabel of a held role is not). Access changes are always
+//!   made by someone else.
 //! - **Last active admin survives.** The last active holder of
 //!   the `admin` role is not deactivated and does not lose the
 //!   role. The check runs in the transaction after locking the
@@ -2764,6 +2768,12 @@ async fn update_role_inner(
                         name: current_name.clone(),
                     });
                 }
+                if role_holder_ids(role_id).await?.contains(&actor_id) {
+                    // Task 11 of 12: changing the permission
+                    // set of a role the actor holds edits the
+                    // actor's own effective access.
+                    return refuse(GuardError::SelfEdit);
+                }
                 if current_name == ADMIN_ROLE {
                     for reserved in RESERVED_PERMISSIONS {
                         if !desired_permissions.iter().any(|(_, name)| name == reserved) {
@@ -2914,6 +2924,11 @@ async fn delete_role_inner(actor: &User, context: &AuditContext, role_id: i64) -
                 return refuse(error);
             }
             let holders = role_holder_ids(role_id).await?;
+            if holders.contains(&actor_id) {
+                // Task 11 of 12: deleting a held role removes
+                // the actor's own access.
+                return refuse(GuardError::SelfEdit);
+            }
 
             Ok::<_, laravel::Error>((name, label, permissions, holders))
         })

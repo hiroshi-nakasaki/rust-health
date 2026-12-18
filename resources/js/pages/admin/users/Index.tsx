@@ -11,6 +11,7 @@
 // enforce the same gates.
 import { Form, Head, Link, useForm, usePage } from '@inertiajs/react';
 import { useState } from 'react';
+import { AdminNav } from '../../../components/AdminNamedForms';
 import { StepUpModal, type AdminUser, type NamedOption } from '../../../components/UserAccessForm';
 import UnitTreePicker, { type UnitTreeOption } from '../../../components/UnitTreePicker';
 
@@ -90,6 +91,7 @@ export default function Index({ users, filters, roles, units, can_manage_roles, 
             <Head title="مدیریت کاربران" />
 
             <div className="mx-auto max-w-6xl px-4 py-8 sm:px-6">
+                <AdminNav current="/admin/users" />
                 {flash?.status && (
                     <p className="mb-4 rounded-xl bg-green-50 px-4 py-3 text-sm text-green-700">{flash.status}</p>
                 )}

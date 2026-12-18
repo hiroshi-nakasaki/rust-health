@@ -2,7 +2,7 @@ use laravel::auth::{Authenticate, RedirectIfAuthenticated};
 use laravel::prelude::*;
 use spatie_permission::{MiddlewareKind, PermissionMiddleware, PermissionRegistrar};
 
-use crate::http::handlers::{admin, auth, personnel, units, welcome};
+use crate::http::handlers::{admin, admin_roles, auth, personnel, units, welcome};
 use crate::http::middleware::{clear_site_data_on_logout, redirect_if_password_change_required};
 use crate::models::User;
 
@@ -58,6 +58,9 @@ pub fn routes(route: &mut Router) {
                 .group(|route| {
                     route.get("/admin", admin::index);
                     route.get("/admin/users", admin::users_index);
+                    // Activity log (task 11 of 12): read-only,
+                    // fresh `manage_users`, scoped like the API.
+                    route.get("/admin/activity-log", admin_roles::activity_log_index);
                     route.post("/admin/users/{id}/reset-password", admin::users_reset_password);
                     route.post("/admin/users/{id}/deactivate", admin::users_deactivate);
                     route.post("/admin/users/{id}/restore", admin::users_restore);
@@ -74,6 +77,33 @@ pub fn routes(route: &mut Router) {
                             route.get("/admin/users/{id}/edit", admin::users_edit);
                             route.put("/admin/users/{id}", admin::users_update);
                         });
+                });
+
+            // Admin role/permission pages (user/role management
+            // task 11 of 12): global entities behind fresh
+            // `manage_roles` alone (no unit scope, no
+            // `manage_users` half); permission create/delete/
+            // rename additionally needs the `admin` role, judged
+            // in the service. Guests 302 to /login, no grant 403.
+            route
+                .middleware(PermissionMiddleware::<User>::new(
+                    PermissionRegistrar::default(),
+                    MiddlewareKind::Permission,
+                    ["manage_roles"],
+                ))
+                .group(|route| {
+                    route.get("/admin/roles", admin_roles::roles_index);
+                    route.get("/admin/roles/create", admin_roles::roles_create);
+                    route.post("/admin/roles", admin_roles::roles_store);
+                    route.get("/admin/roles/{id}/edit", admin_roles::roles_edit);
+                    route.put("/admin/roles/{id}", admin_roles::roles_update);
+                    route.delete("/admin/roles/{id}", admin_roles::roles_destroy);
+                    route.get("/admin/permissions", admin_roles::permissions_index);
+                    route.get("/admin/permissions/create", admin_roles::permissions_create);
+                    route.post("/admin/permissions", admin_roles::permissions_store);
+                    route.get("/admin/permissions/{id}/edit", admin_roles::permissions_edit);
+                    route.put("/admin/permissions/{id}", admin_roles::permissions_update);
+                    route.delete("/admin/permissions/{id}", admin_roles::permissions_destroy);
                 });
 
             // Personnel section (step 4 of 10): reading (list, create form,
