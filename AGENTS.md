@@ -724,7 +724,7 @@ holders fail that gate). The Dart smoke constructs `TicketsApi`.
 No ticket read/create endpoint yet (tasks 3 and 4). Tests in
 `tests/api_tickets.rs`; 256 tests green.
 
-## User/role management section (tasks 1–11 of 12 done; tickets paused)
+## User/role management section (tasks 1–12 of 12 done; tickets paused)
 
 Hiroshi redirected on 2026-12-15: tickets pause after task 2 of
 14 and user/role management (backlog section 8) is the current
@@ -1480,5 +1480,64 @@ admin-only/reserved/step-up/revocation, web log scope/
 filters/read-only, API gate fail-closed + must-change
 ordering, API scope/filters/pagination/422/exact DTO with
 real tokens; 334 total), clippy, fmt, `npm run check` and
-`types:check` clean. Next is task 12 (closing the section:
-end-to-end parity/security tests and final docs).
+`types:check` clean.
+
+Task 12 closed the section (12/12): existing coverage was
+audited against the plan's section-6 exit criteria and the
+15 acceptance criteria of access-control contract v1.0
+section 11, and only the missing scenarios were added, in
+`tests/user_role_parity.rs` (5 tests, real `.token(...)` for
+the API, web sessions for the web surface): responsible/
+primary membership alone grants no permission on either
+surface (contract 3/11); a direct grant and a role
+permission are additive and end independently, effective on
+the next request with token revocation (contract 2/8); a
+role permission change reaches every holder on the next
+request without re-assignment, revokes all their tokens and
+writes exactly one audit row with ip/user_agent and no
+password or full `n_code` (contract 7/14); creating a direct
+permission grant without the manager's password is 403
+`STEP_UP_REQUIRED` and writes nothing (the one privilege
+mutation whose step-up the API suites had not pinned); and
+identical ALLOW/DENY inputs decide identically on web and
+API — non-admin granting `admin` or an above-ceiling
+permission denied on both with no state or audit change,
+out-of-scope/missing/non-numeric targets the uniform 404 on
+both, a neutral edit allowed on both and revoking nothing
+(contract 15 at scenario-matrix level; no live PHP-vs-Rust
+run — a recorded gap). No code, endpoint or contract change
+was needed and none was made: `PLANNED` stays 0 and no
+inconsistency with the contract was found. The section's
+fixed contracts, to keep in any later phase: abilities only
+attenuate and every request re-checks the fresh permission;
+delegation-ceiling delta (non-admin adds only privilege
+they hold; neutral/removing edits above the ceiling
+allowed); `admin` fully reserved for non-admins and the
+`admin` role plus `manage_users`/`manage_roles`
+undeletable/unrenamable by anyone; no self-edit of own
+access even for an admin; last active admin survives on
+`FOR UPDATE` rows (concurrent deactivations have exactly
+one winner); step-up on account creation, privilege
+addition, password reset and deactivation — a stolen API
+token alone never suffices for a privilege mutation;
+`must_change_password` closes everything except
+me/change-password/logout until the user changes it
+themselves; exactly one activity-log row per mutation in
+the same transaction (no password, no full `n_code`, ip and
+user_agent recorded, full rollback on error); token
+revocation of affected users on every effective access
+change (role/direct permission, role permissions, deleting
+a held role/permission, password reset, deactivation, unit
+membership) and none on a neutral edit; fail-closed scope
+with no admin shortcut (empty scope sees nothing) and the
+uniform 404 on web and API; masked `n_code`, never in a
+path. Intentional deviations from h-dashboard and the
+explicit contract gaps (per-grant scoped/time-bounded
+assignment and automatic expiry, general delegation/
+succession, final permission-code list and role matrix,
+audit conceptual fields, web-only permission-create
+step-up, scenario-level PHP parity) are recorded in the
+README task-12 entries (both languages) — never diverge
+silently. 339 tests green, clippy, fmt, `npm run check` and
+`types:check` clean. The section is done; tickets remain
+paused after task 2 of 14 until Hiroshi redirects back.
