@@ -327,7 +327,7 @@ async fn the_eleventh_login_prunes_the_oldest_live_token(app: Application) -> la
 }
 
 #[laravel::test]
-async fn logout_revokes_only_the_current_token(app: Application) -> laravel::Result<()> {
+async fn logout_revokes_the_current_family_but_not_other_families(app: Application) -> laravel::Result<()> {
     seed_user().await?;
     let first = token_of(&login(&app, "0012345679", "password").await);
     let second = token_of(&login(&app, "0012345679", "password").await);
@@ -339,7 +339,8 @@ async fn logout_revokes_only_the_current_token(app: Application) -> laravel::Res
     response.assert_header_missing("clear-site-data");
     assert_eq!(response.json(), json!({ "message": "با موفقیت خارج شدید." }));
 
-    // The revoked token is dead; the other session is untouched.
+    // The revoked token is dead; the other login (a different
+    // family) is untouched.
     let me = app.get("/api/v1/me").token(&first).await;
     assert_envelope(&me, 401, "AUTH_UNAUTHENTICATED");
     app.get("/api/v1/me").token(&second).await.assert_ok();
@@ -347,6 +348,52 @@ async fn logout_revokes_only_the_current_token(app: Application) -> laravel::Res
     // No token at all: the guard's 401 envelope.
     let response = app.post("/api/v1/logout").await;
     assert_envelope(&response, 401, "AUTH_UNAUTHENTICATED");
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn logout_kills_a_live_refresh_successor_in_the_same_family(app: Application) -> laravel::Result<()> {
+    // Upstream-sync 1/6 (h-dashboard #2399): a successor minted
+    // by a concurrent refresh in the same family must not
+    // survive logout. The live same-family sibling below stands
+    // in for that successor — both rows are live when logout
+    // runs, which is exactly the state the old
+    // revoke-current-only logout left behind.
+    let user = seed_user().await?;
+    let current = token_of(&login(&app, "0012345679", "password").await);
+    let other_family = token_of(&login(&app, "0012345679", "password").await);
+    let family_id = stored_token(&current).await?.family_id;
+
+    let future: Timestamp = (laravel::now() + 24.hours()).into();
+    create!(ApiToken {
+        user_id: user.id,
+        name: "refresh-successor".to_string(),
+        token_hash: hash_token("refresh-successor-plain-token"),
+        abilities: Json(vec![]),
+        family_id,
+        expires_at: future,
+    })
+    .await?;
+    app.get("/api/v1/me")
+        .token("refresh-successor-plain-token")
+        .await
+        .assert_ok();
+
+    app.post("/api/v1/logout").token(&current).await.assert_ok();
+
+    // Current and successor are both dead, revoked only (never
+    // rotated, so a later replay is not reuse).
+    for plain in [&current, &"refresh-successor-plain-token".to_string()] {
+        let me = app.get("/api/v1/me").token(plain).await;
+        assert_envelope(&me, 401, "AUTH_UNAUTHENTICATED");
+        let row = stored_token(plain).await?;
+        assert!(row.revoked_at.is_some() && row.rotated_at.is_none());
+    }
+
+    // The other family of the same user still works.
+    app.get("/api/v1/me").token(&other_family).await.assert_ok();
+    assert!(stored_token(&other_family).await?.revoked_at.is_none());
 
     Ok(())
 }
@@ -695,8 +742,9 @@ async fn a_logged_out_token_is_not_reuse(app: Application) -> laravel::Result<()
     let rotated = token_of(&refresh(&app, &first).await);
     let family_id = stored_token(&rotated).await?.family_id;
 
-    // A live sibling in the same family, to prove a logout replay
-    // does not revoke the family.
+    // A live sibling in the same family: logout itself revokes
+    // the whole family (upstream-sync 1/6, #2399), sibling
+    // included.
     let future: Timestamp = (laravel::now() + 24.hours()).into();
     create!(ApiToken {
         user_id: user.id,
@@ -714,12 +762,28 @@ async fn a_logged_out_token_is_not_reuse(app: Application) -> laravel::Result<()
         row.revoked_at.is_some() && row.rotated_at.is_none(),
         "logout stamps revoked only"
     );
+    let me = app.get("/api/v1/me").token("sibling-plain-token").await;
+    assert_envelope(&me, 401, "AUTH_UNAUTHENTICATED");
 
-    // Presenting the logged-out token again: generic 401, family
-    // sibling untouched.
+    // Reuse handling is unchanged: presenting the logged-out
+    // token again is a generic 401 and revokes nothing further —
+    // a sibling created after the logout survives the replay,
+    // because the logged-out row carries no `rotated_at`.
+    create!(ApiToken {
+        user_id: user.id,
+        name: "after-logout".to_string(),
+        token_hash: hash_token("after-logout-plain-token"),
+        abilities: Json(vec![]),
+        family_id,
+        expires_at: future,
+    })
+    .await?;
     let replay = refresh(&app, &rotated).await;
     assert_envelope(&replay, 401, "AUTH_UNAUTHENTICATED");
-    app.get("/api/v1/me").token("sibling-plain-token").await.assert_ok();
+    app.get("/api/v1/me")
+        .token("after-logout-plain-token")
+        .await
+        .assert_ok();
 
     Ok(())
 }

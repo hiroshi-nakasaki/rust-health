@@ -297,17 +297,79 @@ async fn prune_beyond_cap(user_id: i64, keep_id: i64) -> laravel::Result<()> {
     Ok(())
 }
 
-/// Revoke one token by id (logout, task 5): stamp `revoked_at` on
-/// its row, the same marker `resolve` already rejects. The row
-/// stays, unlike h-dashboard's hard delete, so the lifecycle
-/// tasks keep the trail. Other tokens of the same user are
-/// untouched.
+/// Revoke one token by id: stamp `revoked_at` on its row, the
+/// same marker `resolve` already rejects. The row stays, unlike
+/// h-dashboard's hard delete, so the lifecycle tasks keep the
+/// trail. Other tokens of the same user are untouched. API
+/// logout does not use this — it revokes the whole family
+/// ([`revoke_family_on_logout`]).
 pub async fn revoke(token_id: i64) -> laravel::Result<()> {
     db::table("api_tokens")
         .filter(col("id").eq(token_id))
         .update(values! { revoked_at: laravel::now() })
         .await?;
     Ok(())
+}
+
+/// Revoke the caller's whole token family on API logout
+/// (upstream-sync task 1 of 6, h-dashboard PR #2399): stamp
+/// `revoked_at` on every still-active row of the current
+/// token's `family_id`, not only the current row, so a
+/// successor minted by a concurrent refresh in the same family
+/// does not survive logout. Other families (other
+/// logins/devices) of the same user are untouched, and rows
+/// already revoked/rotated keep their original stamps — in
+/// particular `rotated_at` is never written here, so a
+/// logged-out token replayed later is still plain revocation,
+/// not reuse. Returns how many rows were revoked, or `None`
+/// when the token does not belong to `user` (fail-closed; the
+/// handler answers the generic 401).
+///
+/// The current row is locked first (`SELECT ... FOR UPDATE`,
+/// the same lock [`refresh`] serialises on), inside one
+/// transaction, and the family is re-read only after the lock:
+/// if a refresh of the current token committed first, its
+/// successor already exists when the family update runs and is
+/// revoked with the rest; if logout takes the lock first, the
+/// waiting refresh finds the row revoked under its own lock
+/// and mints nothing. A plain family update without the lock
+/// could miss a successor inserted by a refresh still in
+/// flight. The identity contract (v0.8 section 6) already
+/// requires every credential of the logged-out session to be
+/// unusable while other sessions stay untouched; the
+/// concurrent-refresh successor case is not spelled out there
+/// yet (contracts unchanged since 2026-12-14) — a recorded
+/// gap, implemented per upstream #2399.
+pub async fn revoke_family_on_logout(user: &User, current_token_id: i64) -> laravel::Result<Option<u64>> {
+    db::transaction(async |_| {
+        let _locked: Option<i64> = db::table("api_tokens")
+            .filter(col("id").eq(current_token_id))
+            .lock_for_update()
+            .value("id")
+            .await?;
+
+        let Some(current) = ApiToken::query()
+            .filter(ApiToken::id.eq(current_token_id))
+            .first()
+            .await?
+        else {
+            return Ok(None);
+        };
+        if current.user_id != user.id {
+            return Ok(None);
+        }
+
+        let revoked: u64 = db::table("api_tokens")
+            .filter(col("family_id").eq(current.family_id) & col("user_id").eq(user.id) & col("revoked_at").is_null())
+            .update(values! {
+                revoked_at: laravel::now(),
+                updated_at: laravel::now(),
+            })
+            .await?;
+
+        Ok(Some(revoked))
+    })
+    .await
 }
 
 /// Delete every API token of `user` (task 7), returning how many
@@ -543,7 +605,9 @@ async fn revoke_family(token: &ApiToken) -> laravel::Result<()> {
 /// guard. Two carve-outs, both from h-dashboard (#2176): an
 /// *expired* rotated token is plain expiration and does not
 /// revoke the live replacement, and a token that is only revoked
-/// (logout, no `rotated_at`) is not reuse and revokes nothing.
+/// (logout, no `rotated_at`) is not reuse and its replay revokes
+/// nothing further — logout itself already revoked its whole
+/// family ([`revoke_family_on_logout`]).
 /// A soft-deleted user's tokens all fail here on every request,
 /// so the family is unusable while the account is deleted; the
 /// rows themselves are swept by the lifecycle task (7), not here.

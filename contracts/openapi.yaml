@@ -161,16 +161,18 @@ paths:
             tags:
                 - auth
             operationId: logout
-            summary: Revoke the current token
+            summary: Revoke the current token family
             description:
-                "Self-scoped: any valid token, no ability gate. Only the token presented with this request is revoked;
-                the user's other tokens keep working. Reachable while `must_change_password` is set."
+                "Self-scoped: any valid token, no ability gate. The whole token family of the token presented with
+                this request is revoked, so a successor minted by a concurrent refresh in the same family does not
+                survive logout (h-dashboard PR #2399); the user's other families (other logins/devices) keep
+                working. Reachable while `must_change_password` is set."
             x-access: self
             security:
                 - bearerAuth: []
             responses:
                 '200':
-                    description: The current token is revoked.
+                    description: The current token family is revoked.
                     content:
                         application/json:
                             schema:

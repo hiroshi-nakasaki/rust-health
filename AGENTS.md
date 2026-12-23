@@ -1541,3 +1541,31 @@ README task-12 entries (both languages) — never diverge
 silently. 339 tests green, clippy, fmt, `npm run check` and
 `types:check` clean. The section is done; tickets remain
 paused after task 2 of 14 until Hiroshi redirects back.
+
+## Upstream sync phase (h-dashboard, approved 2026-12-24)
+
+Task 1 of 6 done: API logout revokes the whole token family
+(h-dashboard PR #2399). `api_tokens::revoke_family_on_logout(user,
+current_id)` runs one transaction locked on the current token row
+(the same `FOR UPDATE` lock `refresh` serialises on), re-reads the
+row under the lock, fails closed (`None` -> generic 401) when the
+token is not the caller's, and stamps `revoked_at` on every
+still-active row of that `family_id` for that user. The lock is the
+point: a successor minted by a concurrent refresh either already
+exists when the family update runs (refresh committed first) and is
+revoked with the rest, or is never minted (logout locked first, the
+waiting refresh finds the row revoked). Other families are
+untouched; already-revoked/rotated rows keep their stamps;
+`rotated_at` is never written by logout, so replaying a logged-out
+token is still not reuse (`resolve` carve-out unchanged). This
+supersedes the task-5 note above that logout revokes only the
+current token. Contract position: identity v0.8 section 6 already
+requires all credentials of the logged-out session unusable with
+other sessions untouched; the concurrent-refresh successor case is
+not explicit in the contracts (unchanged since 2026-12-14,
+f4a3254) — recorded gap, behavior follows upstream #2399, and the
+logout description in `contracts/openapi.yaml` says so. Tests in
+`tests/api_auth.rs` (logout kills a live same-family successor,
+other family works, logout replay non-reuse with a post-logout
+sibling; 340 total), clippy and fmt clean. Tickets stay paused; no
+tickets files in this commit.

@@ -220,9 +220,12 @@ fn token_response(issued: api_tokens::IssuedApiToken, must_change_password: bool
 }
 
 /// `POST /api/v1/logout` — self-scoped, behind the token guard,
-/// no ability gate. Revokes only the current token
-/// (`revoked_at` on its row); the user's other tokens keep
-/// working. Answers `200 {message}`. No token at all never
+/// no ability gate. Revokes the current token's whole family
+/// (`revoked_at` on every still-active row of its `family_id`,
+/// upstream-sync task 1 of 6 / h-dashboard PR #2399), so a
+/// successor minted by a concurrent refresh does not survive
+/// logout; the user's other families (other logins/devices)
+/// keep working. Answers `200 {message}`. No token at all never
 /// reaches here (the guard's 401); a request authenticated
 /// without a token (the testing `acting_as` bypass) fails closed
 /// with the same 401, because there is no token to revoke.
@@ -234,7 +237,9 @@ pub async fn logout(
         return Err(ApiError::unauthenticated().into_error());
     };
 
-    api_tokens::revoke(current.id).await?;
+    if api_tokens::revoke_family_on_logout(&user, current.id).await?.is_none() {
+        return Err(ApiError::unauthenticated().into_error());
+    }
 
     let logged_out = UserLoggedOut {
         user_id: user.id,
