@@ -2865,3 +2865,193 @@ async fn chart_soft_deleted_accounts_not_counted(app: Application) -> laravel::R
 
     Ok(())
 }
+
+// Upstream-sync task 2 of 6 (h-dashboard #2296 / #2292 / #2385):
+// the four web writes run in one locked transaction and re-judge
+// scope / server rules / impact on the state at write time. The
+// tests below change that state after the form would have been
+// rendered — membership removed, parent moved out of scope — and
+// pin that every write path refuses and changes nothing; the
+// cycle and impact refusals above already pin their messages.
+
+#[laravel::test]
+async fn locked_writes_recheck_scope_after_membership_removed(app: Application) -> laravel::Result<()> {
+    let user = write_user().await?;
+    let (ministry, university) = create_type_matrix().await?;
+    let region = create!(Region {
+        name: "زنجان".to_string(),
+        region_type: "county".to_string(),
+    })
+    .await?;
+    let parent = create!(Unit {
+        name: "وزارت بهداشت".to_string(),
+        unit_type_id: Some(ministry.id),
+    })
+    .await?;
+    let child = create!(Unit {
+        name: "دانشگاه".to_string(),
+        unit_type_id: Some(university.id),
+        parent_id: Some(parent.id),
+    })
+    .await?;
+    attach_to(&user, parent.id).await?;
+
+    // The membership that put parent and child in scope is gone
+    // by the time the writes arrive.
+    db::table("user_units")
+        .filter(col("user_id").eq(user.id))
+        .delete()
+        .await?;
+
+    // store under the now out-of-scope parent.
+    let form = unit_form("دانشگاه تازه", university.id, parent.id, region.id);
+    app.post("/units")
+        .acting_as(&user)
+        .from("/units/create")
+        .form(form)
+        .await
+        .assert_forbidden();
+    assert!(
+        Unit::query()
+            .filter(Unit::name.eq("دانشگاه تازه"))
+            .first()
+            .await?
+            .is_none()
+    );
+
+    // update, set_inactive and destroy on the child.
+    let form = unit_form("نام تازه", university.id, parent.id, region.id);
+    app.put(format!("/units/{}", child.id))
+        .acting_as(&user)
+        .from(&format!("/units/{}/edit", child.id))
+        .form(form)
+        .await
+        .assert_forbidden();
+    app.post(format!("/units/{}/set-inactive", child.id))
+        .acting_as(&user)
+        .form([("active", "0")])
+        .await
+        .assert_forbidden();
+    app.delete(format!("/units/{}", child.id))
+        .acting_as(&user)
+        .await
+        .assert_forbidden();
+
+    let reloaded = Unit::query().find_or_fail(child.id).await?;
+    assert_eq!(reloaded.name, "دانشگاه");
+    assert_eq!(reloaded.parent_id, Some(parent.id));
+    assert!(reloaded.is_active);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn locked_update_rechecks_parent_scope_and_rolls_back_on_cycle(app: Application) -> laravel::Result<()> {
+    let user = write_user().await?;
+    let (ministry, university) = create_type_matrix().await?;
+    // The university type may also sit under itself, so the cycle
+    // move below passes the matrix and only the cycle rule bites.
+    create!(UnitTypeRelationship {
+        child_unit_type_id: university.id,
+        allowed_parent_unit_type_id: university.id,
+    })
+    .await?;
+    let region = create!(Region {
+        name: "زنجان".to_string(),
+        region_type: "county".to_string(),
+    })
+    .await?;
+    let root = create!(Unit {
+        name: "وزارت بهداشت".to_string(),
+        unit_type_id: Some(ministry.id),
+    })
+    .await?;
+    let child = create!(Unit {
+        name: "دانشگاه".to_string(),
+        unit_type_id: Some(university.id),
+        parent_id: Some(root.id),
+    })
+    .await?;
+    let grandchild = create!(Unit {
+        name: "دانشگاه زیرمجموعه".to_string(),
+        unit_type_id: Some(university.id),
+        parent_id: Some(child.id),
+    })
+    .await?;
+    // A second ministry unit outside the actor's scope.
+    let outside = create!(Unit {
+        name: "وزارت دیگر".to_string(),
+        unit_type_id: Some(ministry.id),
+    })
+    .await?;
+    attach_to(&user, root.id).await?;
+
+    // Reparenting under the out-of-scope unit is refused at write
+    // time and the name change in the same form does not land.
+    let form = unit_form("نام تازه", university.id, outside.id, region.id);
+    app.put(format!("/units/{}", child.id))
+        .acting_as(&user)
+        .from(&format!("/units/{}/edit", child.id))
+        .form(form)
+        .await
+        .assert_forbidden();
+
+    // Reparenting under its own descendant is refused and rolls
+    // the whole form back — no partial rename.
+    let form = unit_form("نام تازه", university.id, grandchild.id, region.id);
+    app.put(format!("/units/{}", child.id))
+        .acting_as(&user)
+        .from(&format!("/units/{}/edit", child.id))
+        .form(form)
+        .await
+        .assert_redirect_back_with_errors(&["parent_id"]);
+
+    let reloaded = Unit::query().find_or_fail(child.id).await?;
+    assert_eq!(reloaded.name, "دانشگاه");
+    assert_eq!(reloaded.parent_id, Some(root.id));
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn locked_destroy_refusal_leaves_dependents_untouched(app: Application) -> laravel::Result<()> {
+    let user = write_user().await?;
+    let parent = create_unit("واحد بالادستی").await?;
+    let unit = make_unit_under("مرکز بهداشت", parent.id).await?;
+    attach_to(&user, parent.id).await?;
+    let person = create!(Person {
+        n_code: national_code::with_check_digit(123_456_789),
+        f_name: "سارا".to_string(),
+        l_name: "احمدی".to_string(),
+        u_id: Some(unit.id),
+    })
+    .await?;
+    let member = seed_user_with(&national_code::with_check_digit(123_456_788)).await?;
+    attach_to(&member, unit.id).await?;
+
+    // Impact (person + account) is counted and judged in the same
+    // locked transaction as the delete: refusal, nothing orphaned.
+    app.delete(format!("/units/{}", unit.id))
+        .acting_as(&user)
+        .follow_redirects()
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("units/Index")
+        .flash(
+            "error",
+            "امکان حذف این واحد وجود ندارد؛ این واحد هنوز دارد: 1 پرسنل، 1 حساب کاربری. ابتدا آن‌ها را به واحد دیگری منتقل کنید یا واحد را غیرفعال کنید.",
+        );
+
+    assert!(Unit::query().find(unit.id).await?.is_some());
+    assert_eq!(Person::query().find_or_fail(person.id).await?.u_id, Some(unit.id));
+    assert_eq!(
+        db::table("user_units")
+            .filter(col("unit_id").eq(unit.id))
+            .count()
+            .await?,
+        1
+    );
+
+    Ok(())
+}

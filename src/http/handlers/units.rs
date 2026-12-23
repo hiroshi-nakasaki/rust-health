@@ -395,7 +395,12 @@ async fn check_server_rules(
     }
 
     if let Some(parent_id) = parent_id {
-        let parent = Unit::query().find_or_fail(parent_id).await?;
+        // Re-read under the write lock: a parent deleted between
+        // form validation and the lock is a field error, not a 404
+        // or a foreign-key 500.
+        let Some(parent) = Unit::query().find(parent_id).await? else {
+            invalid!(parent_id => "واحد بالادستی یافت نشد.");
+        };
         let allowed = match parent.unit_type_id {
             Some(parent_type_id) => UnitTypeRelationship::query()
                 .filter(UnitTypeRelationship::child_unit_type_id.eq(unit_type_id))
@@ -417,6 +422,79 @@ async fn check_server_rules(
     }
 
     Ok(())
+}
+
+/// The advisory-lock key serializing unit web writes. Arbitrary
+/// and fixed; namespaced by value so no other feature picks it.
+const UNIT_HIERARCHY_LOCK_KEY: i64 = 8_229_238_596;
+
+/// Take every lock a unit web write needs, in one fixed order, and
+/// return the ids of the unit rows actually locked (a missing id
+/// locks nothing — the caller re-reads and answers 404 / a field
+/// error). Must run inside `db::transaction`; every lock here is
+/// released by commit/rollback.
+///
+/// Order: (1) the hierarchy advisory lock, (2) the actor's `users`
+/// row, (3) the actor's `user_units` rows in id order, (4) the
+/// touched `units` rows in id order, `FOR UPDATE`.
+///
+/// Why an advisory lock on top of row locks (upstream-sync task
+/// 2 of 6, h-dashboard #2296 / #2292 / #2385 — not yet in the
+/// contracts, which are unchanged since 2026-12-14; implemented
+/// per upstream behaviour, gap recorded in the task output):
+/// locking only the edited unit and its new parent cannot stop
+/// two concurrent reparents from closing a cycle through other
+/// rows (move A under P while Q, an ancestor of P, moves under a
+/// descendant of A — disjoint row sets, both cycle checks pass on
+/// the pre-state). Serializing the hierarchy writes themselves
+/// makes the in-transaction re-checks authoritative: scope
+/// (`accessible_unit_ids`, fail-closed, no admin shortcut), the
+/// parent-type matrix, the cycle guard and the delete impact
+/// count all judge the state the write actually commits on.
+/// Unit writes are rare admin operations, so the serialization
+/// costs nothing measurable.
+///
+/// The actor rows pin the scope inputs: a membership removal
+/// waits on the locked `user_units` rows instead of landing
+/// between the scope check and the write (#2385's web
+/// equivalent), and the `users` row first matches the lock order
+/// of `User::set_primary_unit` and user/role management, so no
+/// deadlock cycle forms with them (they never take the advisory
+/// lock). The `units` row locks also block dependent inserts —
+/// a child unit, a person or an account referencing the unit
+/// takes a `FOR KEY SHARE` lock through its foreign key, which
+/// conflicts with `FOR UPDATE` — so the delete impact count and
+/// the delete itself are atomic (#2292).
+async fn lock_unit_write(user: &User, unit_ids: &[i64]) -> laravel::Result<Vec<i64>> {
+    let key = UNIT_HIERARCHY_LOCK_KEY;
+    db::query!("SELECT pg_advisory_xact_lock({key}) AS locked")
+        .select()
+        .await?;
+
+    let _locked_user: Option<i64> = db::table("users")
+        .filter(col("id").eq(user.id))
+        .lock_for_update()
+        .value("id")
+        .await?;
+    let _locked_memberships: Vec<i64> = db::table("user_units")
+        .filter(col("user_id").eq(user.id))
+        .order_by("id")
+        .lock_for_update()
+        .pluck("id")
+        .await?;
+
+    let mut ids = unit_ids.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    db::table("units")
+        .filter(col("id").is_in(ids))
+        .order_by("id")
+        .lock_for_update()
+        .pluck("id")
+        .await
 }
 
 /// The create-unit form (step 6 of 11). The ticket checkbox is only
@@ -459,28 +537,40 @@ pub async fn store(
     Authenticated(user): Authenticated<User>,
     Valid(form): Valid<StoreUnit>,
 ) -> laravel::Result<Redirect> {
-    access::require_optional_unit_in_scope(
-        &user,
-        form.parent_id,
-        "شما مجاز به انجام این عملیات روی این واحد نیستید.",
-    )
-    .await?;
-    check_server_rules(&user, form.unit_type_id, form.parent_id, None).await?;
+    // One locked transaction (upstream-sync task 2 of 6): the
+    // scope check, the server rules, the region resolution and
+    // the insert judge and commit on the same state — a parent
+    // moved, deactivated or taken out of the actor's scope by a
+    // concurrent write is re-judged here, not on the pre-state.
+    db::transaction(async |_| {
+        lock_unit_write(&user, &form.parent_id.into_iter().collect::<Vec<_>>()).await?;
+        access::require_optional_unit_in_scope(
+            &user,
+            form.parent_id,
+            "شما مجاز به انجام این عملیات روی این واحد نیستید.",
+        )
+        .await?;
+        check_server_rules(&user, form.unit_type_id, form.parent_id, None).await?;
 
-    // The ticket flag is written only for holders of
-    // `manage_unit_tickets`; anyone else gets the default `false`,
-    // even if they submitted the checkbox (PHP comment #1679).
-    let can_receive_tickets = UnitPolicy::manage_unit_tickets(&user).await? && form.can_receive_tickets;
+        // The ticket flag is written only for holders of
+        // `manage_unit_tickets`; anyone else gets the default
+        // `false`, even if they submitted the checkbox (PHP
+        // comment #1679).
+        let can_receive_tickets = UnitPolicy::manage_unit_tickets(&user).await? && form.can_receive_tickets;
 
-    // The region is resolved by the scope rules (decision 12), not
-    // taken from the form: an admin's `region_id ?: province_id`,
-    // anyone else's primary unit's region.
-    let region_id = access::determine_region_id(&user, form.region_id, form.province_id).await?;
+        // The region is resolved by the scope rules (decision
+        // 12), not taken from the form: an admin's
+        // `region_id ?: province_id`, anyone else's primary
+        // unit's region.
+        let region_id = access::determine_region_id(&user, form.region_id, form.province_id).await?;
 
-    create!(Unit {
-        can_receive_tickets,
-        region_id,
-        ..form
+        create!(Unit {
+            can_receive_tickets,
+            region_id,
+            ..form
+        })
+        .await?;
+        Ok(())
     })
     .await?;
 
@@ -535,36 +625,55 @@ pub async fn update(
     Authenticated(user): Authenticated<User>,
     Valid(form): Valid<UpdateUnit>,
 ) -> laravel::Result<Redirect> {
-    let mut unit = Unit::query().find_or_fail(id).await?;
-    access::require_unit_in_scope(&user, unit.id, "شما مجاز به انجام این عملیات روی این واحد نیستید.").await?;
-    access::require_optional_unit_in_scope(
-        &user,
-        form.parent_id,
-        "شما مجاز به انجام این عملیات روی این واحد نیستید.",
-    )
-    .await?;
-    check_server_rules(&user, form.unit_type_id, form.parent_id, Some(&unit)).await?;
+    // One locked transaction (upstream-sync task 2 of 6): the
+    // unit is re-read fresh under the lock, and the scope checks
+    // (edited unit and new parent), the server rules — root
+    // privilege judged on the fresh `parent_id`, parent-type
+    // matrix, cycle guard — the ticket flag's current value and
+    // the region resolution all judge the state the write
+    // commits on. Two concurrent reparents cannot close a cycle
+    // (#2296): the second waits on the hierarchy lock and its
+    // cycle check then sees the first move.
+    db::transaction(async |_| {
+        let mut touched = vec![id];
+        touched.extend(form.parent_id);
+        lock_unit_write(&user, &touched).await?;
 
-    // Without `manage_unit_tickets` the submitted flag is dropped
-    // and the stored value survives — the field is never overwritten
-    // with a value the actor may not write (PHP comment #1679).
-    // The explicit field keeps the current value, and `update!`
-    // only writes columns that changed, so this is a no-op write
-    // for actors without the permission.
-    let can_receive_tickets = if UnitPolicy::manage_unit_tickets(&user).await? {
-        form.can_receive_tickets
-    } else {
-        unit.can_receive_tickets
-    };
+        let mut unit = Unit::query().find_or_fail(id).await?;
+        access::require_unit_in_scope(&user, unit.id, "شما مجاز به انجام این عملیات روی این واحد نیستید.").await?;
+        access::require_optional_unit_in_scope(
+            &user,
+            form.parent_id,
+            "شما مجاز به انجام این عملیات روی این واحد نیستید.",
+        )
+        .await?;
+        check_server_rules(&user, form.unit_type_id, form.parent_id, Some(&unit)).await?;
 
-    // The region is resolved by the scope rules (decision 12), like
-    // in `store` — the submitted `region_id` only counts for admins.
-    let region_id = access::determine_region_id(&user, form.region_id, form.province_id).await?;
+        // Without `manage_unit_tickets` the submitted flag is
+        // dropped and the stored value survives — the field is
+        // never overwritten with a value the actor may not write
+        // (PHP comment #1679). The explicit field keeps the
+        // current (freshly locked) value, and `update!` only
+        // writes columns that changed, so this is a no-op write
+        // for actors without the permission.
+        let can_receive_tickets = if UnitPolicy::manage_unit_tickets(&user).await? {
+            form.can_receive_tickets
+        } else {
+            unit.can_receive_tickets
+        };
 
-    update!(unit {
-        can_receive_tickets,
-        region_id,
-        ..form
+        // The region is resolved by the scope rules (decision
+        // 12), like in `store` — the submitted `region_id` only
+        // counts for admins.
+        let region_id = access::determine_region_id(&user, form.region_id, form.province_id).await?;
+
+        update!(unit {
+            can_receive_tickets,
+            region_id,
+            ..form
+        })
+        .await?;
+        Ok(())
     })
     .await?;
 
@@ -589,34 +698,66 @@ pub async fn update(
 /// the window between the check and the delete, like the personnel
 /// destroy path.
 pub async fn destroy(Params(id): Params<i64>, Authenticated(user): Authenticated<User>) -> laravel::Result<Redirect> {
-    let unit = Unit::query().find_or_fail(id).await?;
-    access::require_unit_in_scope(&user, unit.id, "شما مجاز به انجام این عملیات روی این واحد نیستید.").await?;
-
-    // #817: the explicit children guard (parity with
-    // `UnitController::destroy`) instead of relying on the
-    // swallowed FK exception below.
-    if db::table("units").filter(col("parent_id").eq(unit.id)).exists().await? {
-        inertia::flash("error", "امکان حذف واحدی که زیرمجموعه دارد وجود ندارد.")?;
-        return Ok(Redirect::to("/units"));
+    // One locked transaction (upstream-sync task 2 of 6, #2292):
+    // scope re-check, children guard, impact count and the delete
+    // itself are atomic. The unit row lock blocks a dependent
+    // (child unit / person / account) from landing between the
+    // count and the delete — its foreign-key check needs
+    // `FOR KEY SHARE`, which conflicts with `FOR UPDATE` — so a
+    // refused delete changes nothing and an allowed delete
+    // orphans nothing. The outcome travels out of the transaction
+    // so the flash is set after commit; a foreign-key violation
+    // (a dependent committed by a writer that never took the
+    // lock, e.g. a ticket row) rolls the transaction back and is
+    // mapped to the children message below, as before.
+    enum DestroyOutcome {
+        Deleted(String),
+        Refused(String),
     }
 
-    // #949: refuse, and say what is actually in the way.
-    let impact = unit_deletion::impact(&unit).await?;
-    if !impact.is_clear() {
-        inertia::flash("error", unit_deletion::describe_impact(&impact))?;
-        return Ok(Redirect::to("/units"));
-    }
+    let outcome = db::transaction(async |_| {
+        lock_unit_write(&user, &[id]).await?;
 
-    let name = unit.name.clone();
-    if let Err(error) = unit.delete().await {
-        if db::is_foreign_key_violation(&error) {
-            inertia::flash("error", "امکان حذف واحدی که زیرمجموعه دارد وجود ندارد.")?;
-            return Ok(Redirect::to("/units"));
+        let unit = Unit::query().find_or_fail(id).await?;
+        access::require_unit_in_scope(&user, unit.id, "شما مجاز به انجام این عملیات روی این واحد نیستید.").await?;
+
+        // #817: the explicit children guard (parity with
+        // `UnitController::destroy`) instead of relying on the
+        // swallowed FK exception below.
+        if db::table("units").filter(col("parent_id").eq(unit.id)).exists().await? {
+            return Ok(DestroyOutcome::Refused(
+                "امکان حذف واحدی که زیرمجموعه دارد وجود ندارد.".to_string(),
+            ));
         }
-        return Err(error);
-    }
 
-    inertia::flash("status", format!("{name} حذف شد."))?;
+        // #949: refuse, and say what is actually in the way.
+        let impact = unit_deletion::impact(&unit).await?;
+        if !impact.is_clear() {
+            return Ok(DestroyOutcome::Refused(unit_deletion::describe_impact(&impact)));
+        }
+
+        let name = unit.name.clone();
+        unit.delete().await?;
+        Ok(DestroyOutcome::Deleted(name))
+    })
+    .await;
+
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(error) if db::is_foreign_key_violation(&error) => {
+            DestroyOutcome::Refused("امکان حذف واحدی که زیرمجموعه دارد وجود ندارد.".to_string())
+        }
+        Err(error) => return Err(error),
+    };
+
+    match outcome {
+        DestroyOutcome::Deleted(name) => {
+            inertia::flash("status", format!("{name} حذف شد."))?;
+        }
+        DestroyOutcome::Refused(message) => {
+            inertia::flash("error", message)?;
+        }
+    }
     Ok(Redirect::to("/units"))
 }
 
@@ -643,13 +784,24 @@ pub async fn set_inactive(
     Authenticated(user): Authenticated<User>,
     Valid(form): Valid<SetInactive>,
 ) -> laravel::Result<Redirect> {
-    let mut unit = Unit::query().find_or_fail(id).await?;
-    access::require_unit_in_scope(&user, unit.id, "شما مجاز به انجام این عملیات روی این واحد نیستید.").await?;
+    // One locked transaction (upstream-sync task 2 of 6): scope
+    // is re-checked on the fresh row under the hierarchy lock —
+    // deactivation changes what descendants the actor's ancestors
+    // can see, so it serializes with the other hierarchy writes
+    // instead of racing a concurrent reparent or scope change.
+    let name = db::transaction(async |_| {
+        lock_unit_write(&user, &[id]).await?;
 
-    update!(unit { is_active: form.active }).await?;
+        let mut unit = Unit::query().find_or_fail(id).await?;
+        access::require_unit_in_scope(&user, unit.id, "شما مجاز به انجام این عملیات روی این واحد نیستید.").await?;
+
+        update!(unit { is_active: form.active }).await?;
+        Ok(unit.name.clone())
+    })
+    .await?;
 
     let status = if form.active { "فعال" } else { "غیرفعال" };
-    inertia::flash("status", format!("واحد «{}» {status} شد.", unit.name))?;
+    inertia::flash("status", format!("واحد «{name}» {status} شد."))?;
     Ok(Redirect::to("/units"))
 }
 

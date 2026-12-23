@@ -1569,3 +1569,35 @@ logout description in `contracts/openapi.yaml` says so. Tests in
 other family works, logout replay non-reuse with a post-logout
 sibling; 340 total), clippy and fmt clean. Tickets stay paused; no
 tickets files in this commit.
+
+Task 2 of 6 done: unit web writes hardened under lock
+(h-dashboard #2296 / #2292 / #2385). `store`, `update`,
+`destroy` and `set_inactive` in `src/http/handlers/units.rs`
+each run one `db::transaction` starting with `lock_unit_write`:
+fixed order hierarchy advisory lock
+(`pg_advisory_xact_lock(8229238596)`), actor `users` row,
+actor `user_units` rows in id order, touched `units` rows in
+id order `FOR UPDATE`. The advisory lock is the cycle guard's
+teeth: row locks on the edited unit + new parent alone cannot
+stop two concurrent reparents closing a cycle through disjoint
+rows; unit writes are rare, so serializing them is free. Inside
+the transaction, on fresh rows: scope re-check
+(`accessible_unit_ids`, fail-closed, no admin shortcut) for the
+unit and the new parent, server rules (root reservation judged
+on the fresh `parent_id`, parent-type matrix, structural cycle
+guard; a parent deleted since validation is a field error, not
+a 404), region resolution, ticket flag. Delete counts impact
+and deletes atomically — the row lock blocks dependent inserts
+(FK `FOR KEY SHARE` conflicts with `FOR UPDATE`); an FK
+violation from a lock-free writer rolls back and maps to the
+children message as before. `toggle_tickets` keeps its own
+row-lock transaction (it touches no hierarchy/scope input).
+Population sync (#2356) does not apply (no populations module).
+Contract position: these fixes are not in the contracts yet
+(unchanged since 2026-12-14, f4a3254) — recorded gap, behavior
+follows upstream. Tests in `tests/units.rs` (3 new: scope
+re-check after membership removal across all four writes,
+parent-out-of-scope + cycle rollback with no partial rename,
+destroy refusal leaves dependents untouched; 343 total),
+clippy and fmt clean. Tickets stay paused; no tickets files in
+this commit.
