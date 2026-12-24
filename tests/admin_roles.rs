@@ -822,3 +822,66 @@ async fn activity_log_web_is_scoped_filtered_and_read_only(app: Application) -> 
 
     Ok(())
 }
+
+#[laravel::test]
+async fn permission_names_are_reserved_as_role_names_on_the_web(app: Application) -> laravel::Result<()> {
+    // Upstream-sync task 4 of 6 (#2318), web surface: the
+    // shared service refusal is a form error on `name`.
+    let manager = role_manager().await?;
+    let admin = admin_user().await?;
+
+    // Create a role named like a permission (plain, `manage_*`
+    // and whitespace-trimmed variant): field error, nothing
+    // created, no audit row.
+    for name in ["organization", "manage_personnel", "  organization  "] {
+        app.post("/admin/roles")
+            .acting_as(&manager)
+            .from("/admin/roles/create")
+            .form(role_form(name, "نام مجوز", &[]))
+            .await
+            .assert_redirect_back_with_errors(&["name"]);
+    }
+    assert!(role_id("organization").await?.is_none());
+    assert!(role_id("manage_personnel").await?.is_none());
+    assert_eq!(audit_count("role.created").await?, 0);
+
+    // Similar-not-equal creates; renaming it into a permission
+    // name is a field error and changes nothing; a neutral
+    // relabel still works.
+    app.post("/admin/roles")
+        .acting_as(&manager)
+        .from("/admin/roles/create")
+        .form(role_form("organization_team", "تیم ساختار", &[]))
+        .await
+        .assert_redirect_to("/admin/roles");
+    let team = role_id("organization_team").await?.expect("team created");
+    app.put(format!("/admin/roles/{team}"))
+        .acting_as(&manager)
+        .from(&format!("/admin/roles/{team}/edit"))
+        .form(role_form("organization", "تیم ساختار", &[]))
+        .await
+        .assert_redirect_back_with_errors(&["name"]);
+    assert_eq!(role_id("organization_team").await?, Some(team));
+    app.put(format!("/admin/roles/{team}"))
+        .acting_as(&manager)
+        .from(&format!("/admin/roles/{team}/edit"))
+        .form(role_form("organization_team", "تیم ساختار سازمانی", &[]))
+        .await
+        .assert_redirect_to("/admin/roles");
+
+    // Reverse direction on the web: a permission named like an
+    // existing role is a field error for the admin too.
+    app.post("/admin/permissions")
+        .acting_as(&admin)
+        .from("/admin/permissions/create")
+        .form(vec![
+            ("name".to_string(), "expert".to_string()),
+            ("label".to_string(), "کارشناس".to_string()),
+            ("current_password".to_string(), "password".to_string()),
+        ])
+        .await
+        .assert_redirect_back_with_errors(&["name"]);
+    assert_eq!(audit_count("permission.created").await?, 0);
+
+    Ok(())
+}

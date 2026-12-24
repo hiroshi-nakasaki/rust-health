@@ -30,7 +30,17 @@
 //!   lock the panel. The `admin` role must also keep both
 //!   permissions. Permission create/delete/rename is admin-role
 //!   only (a new permission is a new privilege definition); a
-//!   Persian label edit needs only `manage_roles`.
+//!   Persian label edit needs only `manage_roles`. Since
+//!   upstream-sync task 4 of 6 (h-dashboard #2318) the two name
+//!   spaces are also reserved against each other: a role may not
+//!   be created or renamed to an existing permission's name, and
+//!   symmetrically a permission may not be created or renamed to
+//!   an existing role's name (trimmed, case-insensitive, judged
+//!   against the live table inside the mutation transaction
+//!   under a shared advisory lock, so a concurrent role-create
+//!   and permission-create cannot both slip through). A neutral
+//!   edit that keeps a legacy colliding name is grandfathered;
+//!   only creating or renaming *into* a collision is refused.
 //! - **No self-edit of own access.** Nobody — admin included —
 //!   changes their own roles, direct permissions or unit
 //!   memberships, or deactivates themselves; nor the permission
@@ -247,6 +257,17 @@ pub enum GuardError {
     ReservedName {
         name: String,
     },
+    /// Creating or renaming into the other name space
+    /// (upstream-sync task 4 of 6, h-dashboard #2318): a role
+    /// named like an existing permission, or a permission named
+    /// like an existing role. `name` is the conflicting existing
+    /// name as stored; `is_permission_name` says which space it
+    /// belongs to. A validation refusal (422), not a guard 403:
+    /// the name itself is not acceptable input.
+    CrossReservedName {
+        name: String,
+        is_permission_name: bool,
+    },
     /// Permission create/delete/rename by a non-admin.
     PermissionAdminOnly,
     /// Editing one's own access (roles, direct permissions,
@@ -305,7 +326,7 @@ impl GuardError {
             Self::PermissionNotFound => ApiErrorCode::PermissionNotFound,
             Self::RoleAssignmentConflict => ApiErrorCode::RoleAssignmentConflict,
             Self::Conflict { .. } => ApiErrorCode::Conflict,
-            Self::Validation { .. } => ApiErrorCode::ValidationFailed,
+            Self::Validation { .. } | Self::CrossReservedName { .. } => ApiErrorCode::ValidationFailed,
             Self::CurrentPasswordInvalid => ApiErrorCode::CurrentPasswordInvalid,
             Self::PasswordPolicyFailed => ApiErrorCode::PasswordPolicyFailed,
         }
@@ -317,6 +338,14 @@ impl GuardError {
             Self::CeilingExceeded { .. } => "نمی‌توانید امتیازی بالاتر از دسترسی خودتان اعطا کنید.".to_string(),
             Self::AdminReserved => "این عملیات روی نقش مدیر کل فقط برای مدیر کل مجاز است.".to_string(),
             Self::ReservedName { .. } => "این نام رزرو شده و حذف یا تغییرنام آن مجاز نیست.".to_string(),
+            Self::CrossReservedName {
+                name,
+                is_permission_name: true,
+            } => format!("نام «{name}» نام یک مجوز موجود است و نمی‌توان نقشی با این نام ساخت."),
+            Self::CrossReservedName {
+                name,
+                is_permission_name: false,
+            } => format!("نام «{name}» نام یک نقش موجود است و نمی‌توان مجوزی با این نام ساخت."),
             Self::PermissionAdminOnly => "ساخت، حذف یا تغییرنام مجوز فقط برای مدیر کل مجاز است.".to_string(),
             Self::SelfEdit => "نمی‌توانید دسترسی خودتان را ویرایش کنید.".to_string(),
             Self::LastAdmin => "آخرین مدیر کل فعال باید باقی بماند.".to_string(),
@@ -2568,8 +2597,61 @@ async fn name_taken_inner(table: &str, name: &str, except_id: Option<i64>) -> la
     Ok(ids.iter().any(|id| Some(*id) != except_id))
 }
 
+/// Advisory-lock key serializing role/permission name writes
+/// (upstream-sync task 4 of 6). Arbitrary and fixed, distinct
+/// from the unit-hierarchy key in `support::access`: the
+/// cross-name check below reads the *other* table, so row locks
+/// on the edited row cannot stop a concurrent role-create and
+/// permission-create with the same new name from both passing;
+/// serializing the four name mutations (rare admin operations)
+/// makes check-then-write atomic.
+const NAME_NAMESPACE_LOCK_KEY: i64 = 8_229_238_597;
+
+/// Take the name-namespace advisory lock. Must run inside
+/// `db::transaction`, first, before any row lock, in all four
+/// name mutations, so their lock order cannot cycle.
+fn lock_name_namespace() -> BoxFuture<'static, laravel::Result<()>> {
+    Box::pin(lock_name_namespace_inner())
+}
+
+async fn lock_name_namespace_inner() -> laravel::Result<()> {
+    let key = NAME_NAMESPACE_LOCK_KEY;
+    boxed(db::query!("SELECT pg_advisory_xact_lock({key}) AS locked").select()).await?;
+    Ok(())
+}
+
+/// Refuse `name` when the other name space already uses it
+/// (upstream-sync task 4 of 6, h-dashboard #2318): creating or
+/// renaming a role to an existing permission's name
+/// (`other_table = "permissions"`), or a permission to an
+/// existing role's name (`other_table = "roles"`). Compared
+/// trimmed and case-insensitively against the live table —
+/// `Organization` as a role name is the same confusion as
+/// `organization` — while a merely similar name stays allowed.
+/// Caller must hold the name-namespace lock inside the
+/// mutation transaction.
+fn ensure_name_not_cross_reserved<'a>(other_table: &'a str, name: &'a str) -> BoxFuture<'a, laravel::Result<()>> {
+    Box::pin(ensure_name_not_cross_reserved_inner(other_table, name))
+}
+
+async fn ensure_name_not_cross_reserved_inner(other_table: &str, name: &str) -> laravel::Result<()> {
+    let existing: Vec<String> = boxed(db::table(other_table).filter(col("guard_name").eq(GUARD)).pluck("name")).await?;
+    let candidate = name.trim();
+    if let Some(conflict) = existing
+        .iter()
+        .find(|existing| existing.trim().eq_ignore_ascii_case(candidate))
+    {
+        return refuse(GuardError::CrossReservedName {
+            name: conflict.clone(),
+            is_permission_name: other_table == "permissions",
+        });
+    }
+    Ok(())
+}
+
 /// Create a role with its permission set. Needs `manage_roles`;
-/// a non-admin may not use the name `admin`, and every included
+/// a non-admin may not use the name `admin`, nobody may use an
+/// existing permission's name (#2318), and every included
 /// permission must pass the ceiling (all of them are additions
 /// against an empty current set). One `role.created` row; no
 /// holders exist yet, so nothing is revoked.
@@ -2594,6 +2676,7 @@ async fn create_role_inner(
         // see the module docs. Early `return`s in either
         // phase return from this transaction closure.
         let (name, label, permissions) = Box::pin(async move {
+            lock_name_namespace().await?;
             lock_rows("users", &[actor_id]).await?;
             let (_actor, access) = actor_access(actor_id).await?;
             if let Err(error) = access.require("manage_roles") {
@@ -2611,6 +2694,7 @@ async fn create_role_inner(
                     message: "نقشی با این نام از قبل وجود دارد.",
                 });
             }
+            ensure_name_not_cross_reserved("permissions", &name).await?;
             let permissions = resolve_permissions(&input.permission_ids).await?;
             let added: BTreeSet<String> = permissions.iter().map(|(_, name)| name.clone()).collect();
             if let Err(error) = check_permission_ceiling(&access, &added) {
@@ -2669,7 +2753,9 @@ async fn create_role_inner(
 
 /// Replace a role's name, label and permission set (full-sync).
 /// A non-admin may not edit the `admin` role at all; nobody may
-/// rename it or strip `manage_users`/`manage_roles` from it.
+/// rename it or strip `manage_users`/`manage_roles` from it,
+/// and renaming into an existing permission's name is refused
+/// (#2318; keeping the current name is grandfathered).
 /// Added permissions pass the ceiling delta, so removing or
 /// keeping permissions above the actor's ceiling is allowed.
 /// Only a permission-set change revokes holders' tokens; a
@@ -2706,6 +2792,7 @@ async fn update_role_inner(
             desired_permission_ids,
             permissions_changed,
         ) = Box::pin(async move {
+            lock_name_namespace().await?;
             lock_rows("users", &[actor_id]).await?;
             lock_rows("roles", &[role_id]).await?;
             let (_actor, access) = actor_access(actor_id).await?;
@@ -2736,6 +2823,13 @@ async fn update_role_inner(
                 return refuse(GuardError::Conflict {
                     message: "نقشی با این نام از قبل وجود دارد.",
                 });
+            }
+            if name != current_name {
+                // #2318: renaming into a permission's name is
+                // refused; keeping the current name (a neutral
+                // label/permission edit of a legacy colliding
+                // role) is grandfathered.
+                ensure_name_not_cross_reserved("permissions", &name).await?;
             }
             let label = normalize_label(input.label);
             if current_name == ADMIN_ROLE && label != current_label {
@@ -2982,7 +3076,9 @@ async fn delete_role_inner(actor: &User, context: &AuditContext, role_id: i64) -
 
 /// Create a permission. Admin-role only: a new permission is a
 /// new privilege definition, so `manage_roles` alone is not
-/// enough. One `permission.created` row; nobody holds it yet.
+/// enough; an existing role's name is refused (#2318,
+/// symmetric). One `permission.created` row; nobody holds it
+/// yet.
 pub fn create_permission<'a>(
     actor: &'a User,
     context: &'a AuditContext,
@@ -3004,6 +3100,7 @@ async fn create_permission_inner(
         // see the module docs. Early `return`s in either
         // phase return from this transaction closure.
         let (name, label) = Box::pin(async move {
+            lock_name_namespace().await?;
             lock_rows("users", &[actor_id]).await?;
             let (_actor, access) = actor_access(actor_id).await?;
             if !access.is_admin {
@@ -3018,6 +3115,7 @@ async fn create_permission_inner(
                     message: "مجوزی با این نام از قبل وجود دارد.",
                 });
             }
+            ensure_name_not_cross_reserved("roles", &name).await?;
             let label = normalize_label(input.label);
 
             Ok::<_, laravel::Error>((name, label))
@@ -3062,7 +3160,9 @@ async fn create_permission_inner(
 /// admin-role only and revokes every holder's tokens (the
 /// ability projection names permissions); a label-only edit
 /// needs `manage_roles` and revokes nothing. Reserved
-/// permissions are unrenamable by anyone. One
+/// permissions are unrenamable by anyone, and renaming into
+/// an existing role's name is refused (#2318, symmetric; a
+/// label-only edit keeping the name is grandfathered). One
 /// `permission.updated` row.
 pub fn update_permission<'a>(
     actor: &'a User,
@@ -3087,6 +3187,7 @@ async fn update_permission_inner(
         // see the module docs. Early `return`s in either
         // phase return from this transaction closure.
         let (current_name, current_label, name, label, renamed) = Box::pin(async move {
+            lock_name_namespace().await?;
             lock_rows("users", &[actor_id]).await?;
             lock_rows("permissions", &[permission_id]).await?;
             let (_actor, access) = actor_access(actor_id).await?;
@@ -3113,6 +3214,7 @@ async fn update_permission_inner(
                         message: "مجوزی با این نام از قبل وجود دارد.",
                     });
                 }
+                ensure_name_not_cross_reserved("roles", &name).await?;
             } else if let Err(error) = access.require("manage_roles") {
                 return refuse(error);
             }

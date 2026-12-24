@@ -1122,3 +1122,74 @@ async fn role_creation_idempotency_replays_and_conflicts(app: Application) -> la
 
     Ok(())
 }
+
+#[laravel::test]
+async fn permission_names_are_reserved_as_role_names_on_the_api(app: Application) -> laravel::Result<()> {
+    // Upstream-sync task 4 of 6 (#2318), API surface: the
+    // shared service refusal is the 422 VALIDATION_FAILED
+    // envelope naming the conflicting permission.
+    let (_caller, token) = manager().await?;
+    let (_admin, admin_token) = admin().await?;
+
+    for name in ["organization", "manage_personnel", "manage_users", "manage_roles"] {
+        let response = app
+            .post("/api/v1/roles")
+            .token(&token)
+            .json(json!({ "name": name, "label": "نام مجوز" }))
+            .await;
+        assert_validation(&response, "body");
+        assert!(
+            response.json()["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(name)),
+            "message names the conflict: {}",
+            response.json()
+        );
+    }
+    assert_eq!(audit_count("role.created").await?, 0);
+
+    // Similar-not-equal creates; renaming it into a permission
+    // name is 422 and changes nothing.
+    let response = app
+        .post("/api/v1/roles")
+        .token(&token)
+        .json(json!({ "name": "organization_team", "label": "تیم ساختار" }))
+        .await;
+    response.assert_status(201);
+    let team = response.json()["data"]["id"].as_i64().expect("created role id");
+    assert_validation(
+        &app.patch(format!("/api/v1/roles/{team}"))
+            .token(&token)
+            .json(json!({ "name": "organization" }))
+            .await,
+        "body",
+    );
+    let response = app.get(format!("/api/v1/roles/{team}")).token(&token).await;
+    assert_eq!(response.json()["data"]["name"], "organization_team");
+
+    // Reverse direction: a permission named like an existing
+    // role is 422 on create and on rename (admin actor).
+    assert_validation(
+        &app.post("/api/v1/permissions")
+            .token(&admin_token)
+            .json(json!({ "name": "expert", "label": "کارشناس" }))
+            .await,
+        "body",
+    );
+    let response = app
+        .post("/api/v1/permissions")
+        .token(&admin_token)
+        .json(json!({ "name": "expert_reports", "label": "گزارش کارشناس" }))
+        .await;
+    response.assert_status(201);
+    let created = response.json()["data"]["id"].as_i64().expect("created permission id");
+    assert_validation(
+        &app.patch(format!("/api/v1/permissions/{created}"))
+            .token(&admin_token)
+            .json(json!({ "name": "unit_manager" }))
+            .await,
+        "body",
+    );
+
+    Ok(())
+}

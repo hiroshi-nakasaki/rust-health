@@ -75,9 +75,11 @@ fn validate_label(label: &str) -> laravel::Result<String> {
     Ok(label.to_string())
 }
 
-/// A service refusal as the web answer: a duplicate name and a
-/// missing referenced permission are clear field errors (the
-/// web form of the API's 409 / `PERMISSION_NOT_FOUND`), a
+/// A service refusal as the web answer: a duplicate name, a
+/// name reserved by the other name space (#2318: a role named
+/// like a permission or vice versa) and a missing referenced
+/// permission are clear field errors (the web form of the
+/// API's 409 / 422 `VALIDATION_FAILED` / `PERMISSION_NOT_FOUND`), a
 /// missing role/permission target is the identical 404, and
 /// guard refusals (ceiling, admin reservation, reserved name,
 /// permission admin-only, self-edit, last admin) keep the
@@ -91,7 +93,9 @@ fn map_guard_error(error: laravel::Error) -> laravel::Result<Redirect> {
             GuardError::PermissionNotFound => {
                 invalid!(permission_ids => "مجوز انتخاب‌شده یافت نشد.")
             }
-            GuardError::Validation { .. } => invalid!(name => "{message}"),
+            GuardError::Validation { .. } | GuardError::CrossReservedName { .. } => {
+                invalid!(name => "{message}")
+            }
             GuardError::RoleNotFound => {
                 return Err(laravel::abort(404));
             }

@@ -1641,3 +1641,38 @@ store/update with no partial change, happy paths incl.
 duplicate-code field error and unit-less destroy; 347 total),
 clippy and fmt clean. Tickets stay paused; no tickets files in
 this commit.
+
+Task 4 of 6 done: permission names reserved as role names
+(h-dashboard #2318), symmetric. The shared service
+(`src/support/user_role_management.rs`, the one mutation path
+for web `/admin/roles|permissions` and API
+`/api/v1/roles|permissions`) now refuses creating or renaming
+a role to an existing permission's name and, since permission
+create/rename paths exist (admin-role only, not seed-only),
+creating or renaming a permission to an existing role's name.
+Comparison is trimmed + ASCII case-insensitive against the
+live other table (guard `web`), inside the mutation
+transaction under a shared advisory lock
+(`pg_advisory_xact_lock(8229238597)`, taken first in all four
+name mutations) so a concurrent role-create and
+permission-create with the same new name cannot both pass;
+a merely similar name stays allowed. Refusal is the new
+`GuardError::CrossReservedName` (Persian message naming the
+conflicting stored name): web renders it as a form error on
+`name`, API as 422 `VALIDATION_FAILED` — the existing
+`admin`/`manage_users`/`manage_roles` reservations are
+unchanged (`manage_*` as role names now refuse via this
+check). Renaming *into* a collision is refused; a neutral
+edit keeping a legacy colliding name is grandfathered
+(no seeded role collides: admin/unit_manager/expert/user vs
+the 18 permissions). No migration — validation-layer rule,
+like the duplicate-name check. Contract position: no
+reserved-name rule in access-control v1.0 /
+users-persons-organization v0.9 (unchanged since 2026-12-14,
+f4a3254) — recorded gap, behavior follows upstream #2318.
+Tests: service + web + API (3 new: create incl. `manage_*`,
+rename, case/whitespace variants at service level,
+similar-not-equal, reserved still refused, reverse
+permission direction, happy paths; 350 total), clippy and
+fmt clean. Tickets stay paused; no tickets files in this
+commit.

@@ -1118,3 +1118,252 @@ async fn actor_permission_gates_are_enforced_by_the_service(_app: Application) -
 
     Ok(())
 }
+
+// Upstream-sync task 4 of 6 (h-dashboard #2318): permission
+// names are reserved as role names, and symmetrically role
+// names as permission names, in the shared service — so the
+// web panel and the roles API are both covered.
+
+fn cross_reserved_role_create_phase<'a>(manager: &'a User) -> BoxFuture<'a, laravel::Result<()>> {
+    Box::pin(async move {
+        // A role named like an existing permission is refused,
+        // for a plain permission and for a `manage_*` one, and
+        // the refusal names the conflicting permission.
+        for permission_name in ["organization", "manage_personnel"] {
+            let refused = service::create_role(
+                manager,
+                &context(),
+                RoleInput {
+                    name: permission_name.to_string(),
+                    label: None,
+                    permission_ids: vec![],
+                },
+            )
+            .await;
+            assert_eq!(
+                guard_error(refused),
+                GuardError::CrossReservedName {
+                    name: permission_name.to_string(),
+                    is_permission_name: true,
+                },
+                "role named {permission_name} refused"
+            );
+        }
+        assert_eq!(audit_rows(AuditEvent::RoleCreated).await?.len(), 0);
+
+        // Case and surrounding-whitespace variants are the same
+        // name (the handlers' machine-name rule rejects some of
+        // these earlier; the service is the shared backstop).
+        for variant in ["Organization", "  organization  ", "MANAGE_PERSONNEL"] {
+            let refused = service::create_role(
+                manager,
+                &context(),
+                RoleInput {
+                    name: variant.to_string(),
+                    label: None,
+                    permission_ids: vec![],
+                },
+            )
+            .await;
+            assert!(
+                matches!(guard_error(refused), GuardError::CrossReservedName { .. }),
+                "variant {variant:?} refused"
+            );
+        }
+
+        // The previously reserved names stay reserved: `admin`
+        // for a non-admin, and `manage_users`/`manage_roles` as
+        // role names (now via the permission reservation).
+        let refused = service::create_role(
+            manager,
+            &context(),
+            RoleInput {
+                name: "admin".to_string(),
+                label: None,
+                permission_ids: vec![],
+            },
+        )
+        .await;
+        assert_eq!(guard_error(refused), GuardError::AdminReserved);
+        for reserved in ["manage_users", "manage_roles"] {
+            let refused = service::create_role(
+                manager,
+                &context(),
+                RoleInput {
+                    name: reserved.to_string(),
+                    label: None,
+                    permission_ids: vec![],
+                },
+            )
+            .await;
+            assert_eq!(
+                guard_error(refused),
+                GuardError::CrossReservedName {
+                    name: reserved.to_string(),
+                    is_permission_name: true,
+                }
+            );
+        }
+
+        // Merely similar is allowed, and the happy path is
+        // unchanged.
+        let created = service::create_role(
+            manager,
+            &context(),
+            RoleInput {
+                name: "organization_team".to_string(),
+                label: Some("تیم ساختار".to_string()),
+                permission_ids: vec![],
+            },
+        )
+        .await?;
+        assert!(created.changed);
+        assert_eq!(audit_rows(AuditEvent::RoleCreated).await?.len(), 1);
+
+        Ok(())
+    })
+}
+
+fn cross_reserved_role_rename_phase<'a>(manager: &'a User) -> BoxFuture<'a, laravel::Result<()>> {
+    Box::pin(async move {
+        let team = role_id("organization_team").await?;
+
+        // Renaming into a permission name (exact or case
+        // variant) is refused and changes nothing.
+        for variant in ["organization", "Organization", " manage_personnel "] {
+            let refused = service::update_role(
+                manager,
+                &context(),
+                team,
+                RoleInput {
+                    name: variant.to_string(),
+                    label: Some("تیم ساختار".to_string()),
+                    permission_ids: vec![],
+                },
+            )
+            .await;
+            assert!(
+                matches!(guard_error(refused), GuardError::CrossReservedName { .. }),
+                "rename to {variant:?} refused"
+            );
+        }
+        assert_eq!(role_id("organization_team").await?, team);
+
+        // A similar-not-equal rename and a neutral relabel
+        // keeping the name both still work.
+        let outcome = service::update_role(
+            manager,
+            &context(),
+            team,
+            RoleInput {
+                name: "organization_unit".to_string(),
+                label: Some("واحد ساختار".to_string()),
+                permission_ids: vec![],
+            },
+        )
+        .await?;
+        assert!(outcome.changed);
+        let outcome = service::update_role(
+            manager,
+            &context(),
+            team,
+            RoleInput {
+                name: "organization_unit".to_string(),
+                label: Some("واحد ساختار سازمانی".to_string()),
+                permission_ids: vec![],
+            },
+        )
+        .await?;
+        assert!(outcome.changed);
+
+        Ok(())
+    })
+}
+
+fn cross_reserved_permission_phase<'a>(admin: &'a User) -> BoxFuture<'a, laravel::Result<()>> {
+    Box::pin(async move {
+        // Reverse direction: a permission named like an
+        // existing role is refused on create (incl. `admin`
+        // and a case variant) ...
+        for role_name in ["expert", "admin", "Expert"] {
+            let refused = service::create_permission(
+                admin,
+                &context(),
+                PermissionInput {
+                    name: role_name.to_string(),
+                    label: None,
+                },
+            )
+            .await;
+            assert!(
+                matches!(
+                    guard_error(refused),
+                    GuardError::CrossReservedName {
+                        is_permission_name: false,
+                        ..
+                    }
+                ),
+                "permission named {role_name} refused"
+            );
+        }
+        assert_eq!(audit_rows(AuditEvent::PermissionCreated).await?.len(), 0);
+
+        // ... a similar-not-equal permission is allowed ...
+        let created = service::create_permission(
+            admin,
+            &context(),
+            PermissionInput {
+                name: "expert_reports".to_string(),
+                label: Some("گزارش کارشناس".to_string()),
+            },
+        )
+        .await?;
+        assert!(created.changed);
+
+        // ... renaming it into a role name is refused and
+        // changes nothing, while a label edit keeping the name
+        // still works.
+        let refused = service::update_permission(
+            admin,
+            &context(),
+            created.value.id,
+            PermissionInput {
+                name: "unit_manager".to_string(),
+                label: Some("گزارش کارشناس".to_string()),
+            },
+        )
+        .await;
+        assert_eq!(
+            guard_error(refused),
+            GuardError::CrossReservedName {
+                name: "unit_manager".to_string(),
+                is_permission_name: false,
+            }
+        );
+        let outcome = service::update_permission(
+            admin,
+            &context(),
+            created.value.id,
+            PermissionInput {
+                name: "expert_reports".to_string(),
+                label: Some("گزارش‌های کارشناس".to_string()),
+            },
+        )
+        .await?;
+        assert!(outcome.changed);
+
+        Ok(())
+    })
+}
+
+#[laravel::test]
+async fn permission_names_are_reserved_as_role_names_and_vice_versa(_app: Application) -> laravel::Result<()> {
+    let manager = make_manager().await?;
+    let admin = make_admin().await?;
+
+    cross_reserved_role_create_phase(&manager).await?;
+    cross_reserved_role_rename_phase(&manager).await?;
+    cross_reserved_permission_phase(&admin).await?;
+
+    Ok(())
+}
