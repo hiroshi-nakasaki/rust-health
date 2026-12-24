@@ -1906,3 +1906,268 @@ async fn store_with_a_unit_but_no_account_creates_no_user_unit(app: Application)
 
     Ok(())
 }
+
+// Upstream-sync task 3 of 6 (h-dashboard #2400, web equivalent):
+// store/update/destroy run in one locked transaction and re-judge
+// scope on fresh rows. True concurrency is not testable in this
+// harness (same limitation as task 2 of 6), so the tests below
+// change the state after the form would have been rendered —
+// membership removed, person moved out of scope, target unit's
+// membership removed — and pin that every write path refuses and
+// changes nothing. The permission re-check and the reference
+// re-check inside the transaction cannot be isolated here: a
+// permission revoked or a reference deleted before the request
+// is already refused by the route middleware / form validation
+// with the same status, so those paths stay covered by the
+// existing gate and bad-reference tests.
+
+#[laravel::test]
+async fn locked_writes_recheck_scope_after_membership_removed(app: Application) -> laravel::Result<()> {
+    let user = write_user().await?;
+    let (tahsil, estekhdam, semat, radif) = create_reference_rows().await?;
+    let unit = make_unit("مرکز بهداشت").await?;
+    let code = national_code::with_check_digit(123_456_789);
+    let person = create_person(
+        &code,
+        "سارا",
+        "احمدی",
+        Some(tahsil.id),
+        Some(estekhdam.id),
+        Some(semat.id),
+        Some(radif.id),
+    )
+    .await?;
+    set_person_unit(person.id, unit.id).await?;
+    attach_to(&user, unit.id).await?;
+
+    // The membership that put the unit (and the person in it) in
+    // scope is gone by the time the writes arrive.
+    db::table("user_units")
+        .filter(col("user_id").eq(user.id))
+        .delete()
+        .await?;
+
+    // store into the now out-of-scope unit.
+    let new_code = national_code::with_check_digit(234_567_890);
+    let mut form = person_form(&new_code, tahsil.id, estekhdam.id, semat.id, radif.id);
+    form.push(("u_id".to_string(), unit.id.to_string()));
+    app.post("/kargozini/persons")
+        .acting_as(&user)
+        .from("/kargozini/persons/create")
+        .form(form)
+        .await
+        .assert_forbidden();
+    assert!(
+        Person::query()
+            .filter(Person::n_code.eq(new_code))
+            .first()
+            .await?
+            .is_none()
+    );
+
+    // update and destroy on the person in that unit.
+    let mut form = person_form(&code, tahsil.id, estekhdam.id, semat.id, radif.id);
+    set_field(&mut form, "f_name", "نگار");
+    form.push(("u_id".to_string(), unit.id.to_string()));
+    app.put(format!("/kargozini/persons/{}", person.id))
+        .acting_as(&user)
+        .from(&format!("/kargozini/persons/{}/edit", person.id))
+        .form(form)
+        .await
+        .assert_forbidden();
+    app.delete(format!("/kargozini/persons/{}", person.id))
+        .acting_as(&user)
+        .await
+        .assert_forbidden();
+
+    let reloaded = Person::query().find_or_fail(person.id).await?;
+    assert_eq!(reloaded.f_name, "سارا");
+    assert_eq!(reloaded.u_id, Some(unit.id));
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn locked_update_and_destroy_refuse_person_moved_out_of_scope(app: Application) -> laravel::Result<()> {
+    let user = write_user().await?;
+    let (tahsil, estekhdam, semat, radif) = create_reference_rows().await?;
+    let unit_a = make_unit("مرکز بهداشت").await?;
+    let unit_b = make_unit("بیمارستان").await?;
+    let code = national_code::with_check_digit(123_456_789);
+    let person = create_person(
+        &code,
+        "سارا",
+        "احمدی",
+        Some(tahsil.id),
+        Some(estekhdam.id),
+        Some(semat.id),
+        Some(radif.id),
+    )
+    .await?;
+    set_person_unit(person.id, unit_a.id).await?;
+    attach_to(&user, unit_a.id).await?;
+
+    // Another actor moves the person out of this actor's scope
+    // after the edit form was rendered.
+    set_person_unit(person.id, unit_b.id).await?;
+
+    // Even submitting an in-scope unit back is refused: the
+    // stored unit is judged fresh, not as rendered.
+    let mut form = person_form(&code, tahsil.id, estekhdam.id, semat.id, radif.id);
+    set_field(&mut form, "f_name", "نگار");
+    form.push(("u_id".to_string(), unit_a.id.to_string()));
+    app.put(format!("/kargozini/persons/{}", person.id))
+        .acting_as(&user)
+        .from(&format!("/kargozini/persons/{}/edit", person.id))
+        .form(form)
+        .await
+        .assert_forbidden();
+    app.delete(format!("/kargozini/persons/{}", person.id))
+        .acting_as(&user)
+        .await
+        .assert_forbidden();
+
+    let reloaded = Person::query().find_or_fail(person.id).await?;
+    assert_eq!(reloaded.f_name, "سارا");
+    assert_eq!(reloaded.u_id, Some(unit_b.id));
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn locked_store_and_update_refuse_target_unit_taken_out_of_scope(app: Application) -> laravel::Result<()> {
+    let user = write_user().await?;
+    let (tahsil, estekhdam, semat, radif) = create_reference_rows().await?;
+    let unit_a = make_unit("مرکز بهداشت").await?;
+    let unit_b = make_unit("بیمارستان").await?;
+    let code = national_code::with_check_digit(123_456_789);
+    let person = create_person(
+        &code,
+        "سارا",
+        "احمدی",
+        Some(tahsil.id),
+        Some(estekhdam.id),
+        Some(semat.id),
+        Some(radif.id),
+    )
+    .await?;
+    set_person_unit(person.id, unit_a.id).await?;
+    attach_to(&user, unit_a.id).await?;
+    attach_to(&user, unit_b.id).await?;
+
+    // The target unit leaves the actor's scope (its membership is
+    // removed) between form render and submit; the stored unit
+    // stays in scope, so only the submitted-unit check can bite.
+    db::table("user_units")
+        .filter(col("user_id").eq(user.id))
+        .filter(col("unit_id").eq(unit_b.id))
+        .delete()
+        .await?;
+
+    let new_code = national_code::with_check_digit(234_567_890);
+    let mut form = person_form(&new_code, tahsil.id, estekhdam.id, semat.id, radif.id);
+    form.push(("u_id".to_string(), unit_b.id.to_string()));
+    app.post("/kargozini/persons")
+        .acting_as(&user)
+        .from("/kargozini/persons/create")
+        .form(form)
+        .await
+        .assert_forbidden();
+    assert!(
+        Person::query()
+            .filter(Person::n_code.eq(new_code))
+            .first()
+            .await?
+            .is_none()
+    );
+
+    // The transfer is refused whole: no partial rename either.
+    let mut form = person_form(&code, tahsil.id, estekhdam.id, semat.id, radif.id);
+    set_field(&mut form, "f_name", "نگار");
+    form.push(("u_id".to_string(), unit_b.id.to_string()));
+    app.put(format!("/kargozini/persons/{}", person.id))
+        .acting_as(&user)
+        .from(&format!("/kargozini/persons/{}/edit", person.id))
+        .form(form)
+        .await
+        .assert_forbidden();
+
+    let reloaded = Person::query().find_or_fail(person.id).await?;
+    assert_eq!(reloaded.f_name, "سارا");
+    assert_eq!(reloaded.u_id, Some(unit_a.id));
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn locked_writes_happy_paths_unchanged(app: Application) -> laravel::Result<()> {
+    let user = write_user().await?;
+    let (tahsil, estekhdam, semat, radif) = create_reference_rows().await?;
+    let unit_a = make_unit("مرکز بهداشت").await?;
+    let unit_b = make_unit("بیمارستان").await?;
+    attach_to(&user, unit_a.id).await?;
+    attach_to(&user, unit_b.id).await?;
+
+    // store into an in-scope unit.
+    let code = national_code::with_check_digit(123_456_789);
+    let mut form = person_form(&code, tahsil.id, estekhdam.id, semat.id, radif.id);
+    form.push(("u_id".to_string(), unit_a.id.to_string()));
+    app.post("/kargozini/persons")
+        .acting_as(&user)
+        .form(form)
+        .await
+        .assert_redirect_to("/kargozini/persons");
+    let person = Person::query()
+        .filter(Person::n_code.eq(code.clone()))
+        .first()
+        .await?
+        .expect("the person was stored");
+    assert_eq!(person.u_id, Some(unit_a.id));
+
+    // A duplicate national code is still the field validation
+    // error, now judged inside the locked transaction.
+    let form = person_form(&code, tahsil.id, estekhdam.id, semat.id, radif.id);
+    app.post("/kargozini/persons")
+        .acting_as(&user)
+        .from("/kargozini/persons/create")
+        .form(form)
+        .await
+        .assert_redirect_back_with_errors(&["n_code"]);
+
+    // update moving the person between two in-scope units.
+    let mut form = person_form(&code, tahsil.id, estekhdam.id, semat.id, radif.id);
+    form.push(("u_id".to_string(), unit_b.id.to_string()));
+    app.put(format!("/kargozini/persons/{}", person.id))
+        .acting_as(&user)
+        .form(form)
+        .await
+        .assert_redirect_to("/kargozini/persons");
+    assert_eq!(Person::query().find_or_fail(person.id).await?.u_id, Some(unit_b.id));
+
+    // destroy of an in-scope person, and of a unit-less person
+    // (the `None` rule shared with edit/update).
+    app.delete(format!("/kargozini/persons/{}", person.id))
+        .acting_as(&user)
+        .await
+        .assert_redirect_to("/kargozini/persons");
+    assert!(Person::query().find(person.id).await?.is_none());
+
+    let unitless = create_person(
+        &national_code::with_check_digit(234_567_890),
+        "علی",
+        "رضایی",
+        Some(tahsil.id),
+        Some(estekhdam.id),
+        Some(semat.id),
+        Some(radif.id),
+    )
+    .await?;
+    assert_eq!(unitless.u_id, None);
+    app.delete(format!("/kargozini/persons/{}", unitless.id))
+        .acting_as(&user)
+        .await
+        .assert_redirect_to("/kargozini/persons");
+    assert!(Person::query().find(unitless.id).await?.is_none());
+
+    Ok(())
+}

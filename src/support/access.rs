@@ -30,8 +30,58 @@
 //! to "all units": `is_in` on an empty list matches no rows, so
 //! the list handlers fail closed for users without memberships.
 
+use laravel::db::{self, col};
+
 use crate::models::{Region, Unit, User};
 use crate::support::authorization;
+
+/// The advisory-lock key serializing writes that judge
+/// organizational scope. Arbitrary and fixed; namespaced by value
+/// so no other feature picks it. One shared key for unit web
+/// writes (upstream-sync task 2 of 6) and personnel web writes
+/// (task 3 of 6): a personnel scope check reads the hierarchy
+/// (descendants of the actor's memberships), so it must serialize
+/// with the unit writes that move, deactivate or delete units —
+/// otherwise a reparent could land between the personnel scope
+/// re-check and its commit and the write would land outside the
+/// actor's current scope.
+const UNIT_HIERARCHY_LOCK_KEY: i64 = 8_229_238_596;
+
+/// Take the locks every scope-judging web write needs first, in
+/// one fixed order, and return nothing — the caller then locks
+/// the rows it touches (unit rows, the person row) and re-judges
+/// scope on fresh state. Must run inside `db::transaction`;
+/// every lock here is released by commit/rollback.
+///
+/// Order: (1) the hierarchy advisory lock, (2) the actor's
+/// `users` row, (3) the actor's `user_units` rows in id order,
+/// all `FOR UPDATE` where they are rows. The actor rows pin the
+/// scope inputs: a membership removal waits on the locked
+/// `user_units` rows instead of landing between the scope check
+/// and the write (a membership *insert* only widens scope, so it
+/// needs no lock), and the `users` row first matches the lock
+/// order of `User::set_primary_unit` and user/role management,
+/// so no deadlock cycle forms with them (they never take the
+/// advisory lock).
+pub async fn lock_scope_write(user: &User) -> laravel::Result<()> {
+    let key = UNIT_HIERARCHY_LOCK_KEY;
+    db::query!("SELECT pg_advisory_xact_lock({key}) AS locked")
+        .select()
+        .await?;
+
+    let _locked_user: Option<i64> = db::table("users")
+        .filter(col("id").eq(user.id))
+        .lock_for_update()
+        .value("id")
+        .await?;
+    let _locked_memberships: Vec<i64> = db::table("user_units")
+        .filter(col("user_id").eq(user.id))
+        .order_by("id")
+        .lock_for_update()
+        .pluck("id")
+        .await?;
+    Ok(())
+}
 
 /// The unit ids the user may see and act on: their `user_units`
 /// memberships plus every descendant of those units. Empty when the

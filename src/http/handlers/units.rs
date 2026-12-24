@@ -424,10 +424,6 @@ async fn check_server_rules(
     Ok(())
 }
 
-/// The advisory-lock key serializing unit web writes. Arbitrary
-/// and fixed; namespaced by value so no other feature picks it.
-const UNIT_HIERARCHY_LOCK_KEY: i64 = 8_229_238_596;
-
 /// Take every lock a unit web write needs, in one fixed order, and
 /// return the ids of the unit rows actually locked (a missing id
 /// locks nothing — the caller re-reads and answers 404 / a field
@@ -435,8 +431,11 @@ const UNIT_HIERARCHY_LOCK_KEY: i64 = 8_229_238_596;
 /// released by commit/rollback.
 ///
 /// Order: (1) the hierarchy advisory lock, (2) the actor's `users`
-/// row, (3) the actor's `user_units` rows in id order, (4) the
-/// touched `units` rows in id order, `FOR UPDATE`.
+/// row, (3) the actor's `user_units` rows in id order — steps
+/// 1–3 are `access::lock_scope_write`, shared with the personnel
+/// web writes (upstream-sync task 3 of 6) so both serialize on
+/// the same key — then (4) the touched `units` rows in id
+/// order, `FOR UPDATE`.
 ///
 /// Why an advisory lock on top of row locks (upstream-sync task
 /// 2 of 6, h-dashboard #2296 / #2292 / #2385 — not yet in the
@@ -466,22 +465,7 @@ const UNIT_HIERARCHY_LOCK_KEY: i64 = 8_229_238_596;
 /// conflicts with `FOR UPDATE` — so the delete impact count and
 /// the delete itself are atomic (#2292).
 async fn lock_unit_write(user: &User, unit_ids: &[i64]) -> laravel::Result<Vec<i64>> {
-    let key = UNIT_HIERARCHY_LOCK_KEY;
-    db::query!("SELECT pg_advisory_xact_lock({key}) AS locked")
-        .select()
-        .await?;
-
-    let _locked_user: Option<i64> = db::table("users")
-        .filter(col("id").eq(user.id))
-        .lock_for_update()
-        .value("id")
-        .await?;
-    let _locked_memberships: Vec<i64> = db::table("user_units")
-        .filter(col("user_id").eq(user.id))
-        .order_by("id")
-        .lock_for_update()
-        .pluck("id")
-        .await?;
+    access::lock_scope_write(user).await?;
 
     let mut ids = unit_ids.to_vec();
     ids.sort_unstable();

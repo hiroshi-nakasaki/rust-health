@@ -15,6 +15,17 @@
 //! accessible set (h-dashboard's `->accessible('u_id')`), the unit
 //! picker only offers accessible units, and the form refuses a
 //! stored or submitted unit outside that set with 403.
+//!
+//! Upstream-sync task 3 of 6 (h-dashboard #2400, web equivalent):
+//! the three writes (`store`/`update`/`destroy`) each run in one
+//! locked transaction (`lock_personnel_write` below) and re-judge
+//! the permission gate, the scope and the mutable-state
+//! validation on fresh rows inside it, so a concurrent change —
+//! person moved, membership removed, unit reparented, reference
+//! deleted, national code registered — cannot let a write land
+//! outside the actor's current scope or past validation. The
+//! personnel API is read-only today; a future personnel write API
+//! must carry this same pattern from day one.
 
 use laravel::auth::Authenticated;
 use laravel::db::{self, Order, col};
@@ -26,7 +37,7 @@ use laravel::validation::invalid;
 use serde::Serialize;
 
 use crate::http::handlers::auth::NationalCode;
-use crate::models::{Estekhdam, Person, Radif, Semat, Tahsil, Unit, User};
+use crate::models::{Estekhdam, Person, PersonPolicy, Radif, Semat, Tahsil, Unit, User};
 use crate::support::access;
 use crate::support::national_code;
 
@@ -432,6 +443,101 @@ pub async fn create(Authenticated(user): Authenticated<User>) -> laravel::Result
     ))
 }
 
+/// Take every lock a personnel web write needs, in one fixed
+/// order (upstream-sync task 3 of 6, h-dashboard #2400's web
+/// equivalent — not yet in the contracts, which are unchanged
+/// since 2026-12-14; implemented per upstream behaviour, gap
+/// recorded in the task output). Must run inside
+/// `db::transaction`; every lock is released by commit/rollback.
+///
+/// Order: (1) the hierarchy advisory lock, (2) the actor's
+/// `users` row, (3) the actor's `user_units` rows in id order —
+/// steps 1–3 are `access::lock_scope_write`, the same start as
+/// the unit web writes (task 2 of 6), because personnel scope
+/// reads the hierarchy: a concurrent unit reparent, deactivate
+/// or delete, or a membership removal, waits instead of landing
+/// between the scope re-check and the commit — then (4) the
+/// person row `FOR UPDATE` when there is one (`update`/`destroy`;
+/// `store` has no person row yet, so it locks what exists: the
+/// actor and their memberships). The submitted unit and
+/// reference rows are then pinned with `lock_submitted_references`
+/// before scope is judged. Same order in all three writes, and
+/// `User::set_primary_unit` (users row, then `user_units` in id
+/// order, never the advisory lock) runs after commit, so no
+/// deadlock cycle forms with it or with the unit writes.
+async fn lock_personnel_write(user: &User, person_id: Option<i64>) -> laravel::Result<()> {
+    access::lock_scope_write(user).await?;
+    if let Some(person_id) = person_id {
+        let _locked_person: Option<i64> = db::table("persons")
+            .filter(col("id").eq(person_id))
+            .lock_for_update()
+            .value("id")
+            .await?;
+    }
+    Ok(())
+}
+
+/// Re-check the write gate on fresh state inside the locked
+/// transaction. The route middleware already checked
+/// `manage_personnel` for this request; this narrows the window
+/// in which a revocation could land between that check and the
+/// write. (The Spatie pivot rows themselves are not locked — no
+/// existing write path locks them.)
+async fn require_manage_personnel(user: &User) -> laravel::Result<()> {
+    if !PersonPolicy::manage_personnel(user).await? {
+        laravel::abort!(403, "شما مجوز مدیریت پرسنل را ندارید.");
+    }
+    Ok(())
+}
+
+/// Pin the submitted foreign keys inside the transaction: each
+/// reference row (and the submitted unit, when given) is locked
+/// `FOR SHARE` in a fixed table order, so a concurrent delete
+/// cannot turn the form's `exists` validation into a foreign-key
+/// 500 — or, for `u_id` (`ON DELETE SET NULL`), silently store
+/// the person unit-less. A row already gone is the same field
+/// validation error the form would have produced. The shared
+/// locks are taken after the person row (see
+/// `lock_personnel_write`) and released at commit; reference
+/// deletes wait, then the restrict FK refuses them.
+async fn lock_submitted_references(
+    t_id: i64,
+    e_id: i64,
+    s_id: i64,
+    r_id: i64,
+    u_id: Option<i64>,
+) -> laravel::Result<()> {
+    if !lock_reference_row("tahsils", t_id).await? {
+        invalid!(t_id => "مقدار انتخاب‌شده معتبر نیست.");
+    }
+    if !lock_reference_row("estekhdams", e_id).await? {
+        invalid!(e_id => "مقدار انتخاب‌شده معتبر نیست.");
+    }
+    if !lock_reference_row("semats", s_id).await? {
+        invalid!(s_id => "مقدار انتخاب‌شده معتبر نیست.");
+    }
+    if !lock_reference_row("radifs", r_id).await? {
+        invalid!(r_id => "مقدار انتخاب‌شده معتبر نیست.");
+    }
+    if let Some(u_id) = u_id
+        && !lock_reference_row("units", u_id).await?
+    {
+        invalid!(u_id => "مقدار انتخاب‌شده معتبر نیست.");
+    }
+    Ok(())
+}
+
+/// Lock one reference row `FOR SHARE`; `false` when it no longer
+/// exists. Must run inside `db::transaction`.
+async fn lock_reference_row(table: &str, id: i64) -> laravel::Result<bool> {
+    let locked: Option<i64> = db::table(table)
+        .filter(col("id").eq(id))
+        .shared_lock()
+        .value("id")
+        .await?;
+    Ok(locked.is_some())
+}
+
 /// Store a new person (step 6 of 10). Units section, step 7 of 11:
 /// after the save, the person's unit becomes the primary unit of
 /// their login account (see `sync_primary_unit`). Units section,
@@ -439,6 +545,12 @@ pub async fn create(Authenticated(user): Authenticated<User>) -> laravel::Result
 /// accessible set (h-dashboard's create check in `savePerson()`) —
 /// outside it, a 403, not a validation error. No unit (`None`) is
 /// allowed — `u_id` is nullable here, unlike PHP.
+///
+/// Upstream-sync task 3 of 6: uniqueness, the submitted references
+/// and the scope are all re-judged inside one locked transaction
+/// (see `lock_personnel_write`), and a unique/foreign-key
+/// violation from a writer that raced past those checks maps to
+/// the same field validation error, never a 500.
 pub async fn store(
     Authenticated(user): Authenticated<User>,
     Valid(mut form): Valid<StorePerson>,
@@ -449,21 +561,43 @@ pub async fn store(
     // submitted value — so uniqueness is checked here, after
     // normalization, and a duplicate is a validation error, not a 500
     // from the database's unique index.
-    let n_code = national_code::normalize_national_code(&form.n_code);
-    if Person::query()
-        .filter(Person::n_code.eq(n_code.clone()))
-        .first()
-        .await?
-        .is_some()
-    {
-        invalid!(n_code => "این کد ملی قبلاً ثبت شده است.");
-    }
-    form.n_code = n_code;
+    form.n_code = national_code::normalize_national_code(&form.n_code);
 
-    access::require_optional_unit_in_scope(&user, form.u_id, "شما مجاز به ثبت پرسنل در این واحد نیستید.").await?;
+    let created = db::transaction(async |_| {
+        lock_personnel_write(&user, None).await?;
+        require_manage_personnel(&user).await?;
 
-    let person = create!(Person { ..form }).await?;
-    sync_primary_unit(&person.n_code, person.u_id).await?;
+        if Person::query()
+            .filter(Person::n_code.eq(form.n_code.clone()))
+            .first()
+            .await?
+            .is_some()
+        {
+            invalid!(n_code => "این کد ملی قبلاً ثبت شده است.");
+        }
+        lock_submitted_references(form.t_id, form.e_id, form.s_id, form.r_id, form.u_id).await?;
+        access::require_optional_unit_in_scope(&user, form.u_id, "شما مجاز به ثبت پرسنل در این واحد نیستید.").await?;
+
+        let person = create!(Person { ..form }).await?;
+        Ok((person.n_code, person.u_id))
+    })
+    .await;
+
+    let (n_code, unit_id) = match created {
+        Ok(created) => created,
+        // A concurrent registration of the same code committed
+        // between the in-transaction uniqueness check and the
+        // insert: the unique index is the backstop, and the
+        // answer is the same validation error as the check.
+        Err(error) if db::is_unique_violation(&error) => {
+            invalid!(n_code => "این کد ملی قبلاً ثبت شده است.");
+        }
+        Err(error) if db::is_foreign_key_violation(&error) => {
+            invalid!(form => "مقدار انتخاب‌شده معتبر نیست.");
+        }
+        Err(error) => return Err(error),
+    };
+    sync_primary_unit(&n_code, unit_id).await?;
 
     inertia::flash("status", "شخص جدید با موفقیت ایجاد شد.")?;
     Ok(Redirect::to("/kargozini/persons"))
@@ -513,20 +647,49 @@ pub async fn edit(Params(id): Params<i64>, Authenticated(user): Authenticated<Us
 /// with the transfer message. `None` on either side is allowed:
 /// a person with no unit stays editable, and clearing the unit is
 /// not a transfer to a unit outside the set.
+///
+/// Upstream-sync task 3 of 6: the person is re-read fresh under
+/// the row lock and both scope checks judge that row and the
+/// memberships/hierarchy as they are at write time (see
+/// `lock_personnel_write`) — a person moved out of scope, or a
+/// membership removed, since the form was rendered refuses the
+/// whole update, with no partial change. `n_code` immutability
+/// is structural (not a form field) and the fresh row's code is
+/// what `sync_primary_unit` keys on, never a submitted value.
 pub async fn update(
     Params(id): Params<i64>,
     Authenticated(user): Authenticated<User>,
     Valid(form): Valid<UpdatePerson>,
 ) -> laravel::Result<Redirect> {
-    let mut person = Person::query().find_or_fail(id).await?;
-    access::require_optional_unit_in_scope(&user, person.u_id, "شما مجاز به انتقال این پرسنل به این واحد نیستید.")
-        .await?;
-    access::require_optional_unit_in_scope(&user, form.u_id, "شما مجاز به انتقال این پرسنل به این واحد نیستید.")
-        .await?;
-    // `update!` moves the form, so read the unit first.
-    let unit_id = form.u_id;
-    update!(person { ..form }).await?;
-    sync_primary_unit(&person.n_code, unit_id).await?;
+    let updated = db::transaction(async |_| {
+        lock_personnel_write(&user, Some(id)).await?;
+
+        let mut person = Person::query().find_or_fail(id).await?;
+        require_manage_personnel(&user).await?;
+        lock_submitted_references(form.t_id, form.e_id, form.s_id, form.r_id, form.u_id).await?;
+        access::require_optional_unit_in_scope(&user, person.u_id, "شما مجاز به انتقال این پرسنل به این واحد نیستید.")
+            .await?;
+        access::require_optional_unit_in_scope(&user, form.u_id, "شما مجاز به انتقال این پرسنل به این واحد نیستید.")
+            .await?;
+        // `update!` moves the form, so read the unit first.
+        let unit_id = form.u_id;
+        update!(person { ..form }).await?;
+        Ok((person.n_code, unit_id))
+    })
+    .await;
+
+    let (n_code, unit_id) = match updated {
+        Ok(updated) => updated,
+        // Backstop only: the shared reference locks make a
+        // foreign-key violation unreachable through the web
+        // paths, but a lock-free writer must still not turn it
+        // into a 500.
+        Err(error) if db::is_foreign_key_violation(&error) => {
+            invalid!(form => "مقدار انتخاب‌شده معتبر نیست.");
+        }
+        Err(error) => return Err(error),
+    };
+    sync_primary_unit(&n_code, unit_id).await?;
 
     inertia::flash("status", "تغییرات شخص با موفقیت ذخیره شد.")?;
     Ok(Redirect::to("/kargozini/persons"))
@@ -542,6 +705,18 @@ pub async fn update(
 /// user row for the national code) gets nothing and no error, and a
 /// soft-deleted account is not touched either — login already rejects
 /// it, so it must not gain a primary unit.
+///
+/// Upstream-sync task 3 of 6: this runs *after* the personnel
+/// write transaction commits, deliberately. Scope was already
+/// judged and committed inside that transaction;
+/// `set_primary_unit` opens its own transaction with a bounded
+/// retry on unique violation (its sole-writer guarantee for
+/// `is_primary`), and nesting that retry inside the outer
+/// transaction would retry against a state the outer transaction
+/// has not committed. After commit there is no lock overlap at
+/// all: the personnel locks are released, then
+/// `set_primary_unit` takes its own (users row, then
+/// `user_units` in id order).
 async fn sync_primary_unit(n_code: &str, unit_id: Option<i64>) -> laravel::Result<()> {
     let Some(unit_id) = unit_id else {
         return Ok(());
@@ -562,50 +737,101 @@ async fn sync_primary_unit(n_code: &str, unit_id: Option<i64>) -> laravel::Resul
 /// (h-dashboard issue #936). The route already gates on
 /// `manage_personnel` (like `store`/`update`); a `kargozini`-only user
 /// never reaches here.
-pub async fn destroy(Params(id): Params<i64>) -> laravel::Result<Redirect> {
-    let person = Person::query().find_or_fail(id).await?;
-
-    // A person with an active login account cannot be deleted: FK
-    // `users.n_code` is `restrict` (h-dashboard issue #959). The check
-    // must be explicit about `deleted_at IS NULL` — laravel-rust 0.1.4
-    // has no automatic soft-delete filtering, so a soft-deleted account
-    // must not block the delete (the login handler already checks the
-    // same way, `auth.rs`).
-    let has_active_account = User::query()
-        .filter(User::n_code.eq(person.n_code.clone()))
-        .filter(User::deleted_at.is_null())
-        .first()
-        .await?
-        .is_some();
-    if has_active_account {
-        inertia::flash("error", "امکان حذف وجود ندارد زیرا این شخص حساب کاربری دارد.")?;
-        return Ok(Redirect::to("/kargozini/persons"));
+///
+/// Upstream-sync task 3 of 6: the delete runs in the same locked
+/// transaction as the other personnel writes (see
+/// `lock_personnel_write`) and the stored unit is scope-checked
+/// on the fresh row — destroy previously had no scope check at
+/// all, so a person moved out of the actor's scope (or a
+/// membership removed) since the list was rendered could still
+/// be deleted; now that is a 403 and nothing is deleted. A
+/// person with no unit (`None`) stays deletable, the same rule
+/// as `edit`/`update`. The account check, the soft-deleted
+/// account cleanup and the delete itself are atomic under the
+/// person and account row locks; the outcome travels out of the
+/// transaction so the flash is set after commit, and a
+/// foreign-key violation rolls everything back and maps to the
+/// same friendly error as before.
+pub async fn destroy(Params(id): Params<i64>, Authenticated(user): Authenticated<User>) -> laravel::Result<Redirect> {
+    enum DestroyOutcome {
+        Deleted(String),
+        Refused(String),
     }
 
-    // A soft-deleted account is already gone from the app's point of
-    // view (login rejects it), but its row still references the person,
-    // so the FK would block the delete anyway. Remove those rows first
-    // — the audit trail survives (`activity_logs.user_id` is ON DELETE
-    // SET NULL) — so a soft-deleted account never blocks the delete.
-    User::query()
-        .filter(User::n_code.eq(person.n_code.clone()))
-        .filter(User::deleted_at.is_not_null())
-        .delete()
-        .await?;
+    let outcome = db::transaction(async |_| {
+        lock_personnel_write(&user, Some(id)).await?;
 
-    // The FK is the backstop for the race between the check above and
-    // the delete (and for any other table referencing the person): a
-    // violation surfaces as a friendly error, not a 500, mirroring
-    // h-dashboard's catch-all in `Person::delete()`.
-    let name = person.full_name();
-    if let Err(error) = person.delete().await {
-        if db::is_foreign_key_violation(&error) {
-            inertia::flash("error", "امکان حذف وجود ندارد زیرا در جدول دیگری استفاده شده است.")?;
-            return Ok(Redirect::to("/kargozini/persons"));
+        let person = Person::query().find_or_fail(id).await?;
+        require_manage_personnel(&user).await?;
+        access::require_optional_unit_in_scope(&user, person.u_id, "شما مجاز به حذف این پرسنل نیستید.").await?;
+
+        // Pin the account rows for this national code (id order,
+        // after the person row) so an account created or
+        // restored concurrently cannot slip between the check
+        // below and the delete.
+        let _locked_accounts: Vec<i64> = db::table("users")
+            .filter(col("n_code").eq(person.n_code.clone()))
+            .order_by("id")
+            .lock_for_update()
+            .pluck("id")
+            .await?;
+
+        // A person with an active login account cannot be deleted: FK
+        // `users.n_code` is `restrict` (h-dashboard issue #959). The check
+        // must be explicit about `deleted_at IS NULL` — laravel-rust 0.1.4
+        // has no automatic soft-delete filtering, so a soft-deleted account
+        // must not block the delete (the login handler already checks the
+        // same way, `auth.rs`).
+        let has_active_account = User::query()
+            .filter(User::n_code.eq(person.n_code.clone()))
+            .filter(User::deleted_at.is_null())
+            .first()
+            .await?
+            .is_some();
+        if has_active_account {
+            return Ok(DestroyOutcome::Refused(
+                "امکان حذف وجود ندارد زیرا این شخص حساب کاربری دارد.".to_string(),
+            ));
         }
-        return Err(error);
-    }
 
-    inertia::flash("status", format!("{name} حذف شد."))?;
+        // A soft-deleted account is already gone from the app's point of
+        // view (login rejects it), but its row still references the person,
+        // so the FK would block the delete anyway. Remove those rows first
+        // — the audit trail survives (`activity_logs.user_id` is ON DELETE
+        // SET NULL) — so a soft-deleted account never blocks the delete.
+        User::query()
+            .filter(User::n_code.eq(person.n_code.clone()))
+            .filter(User::deleted_at.is_not_null())
+            .delete()
+            .await?;
+
+        let name = person.full_name();
+        person.delete().await?;
+        Ok(DestroyOutcome::Deleted(name))
+    })
+    .await;
+
+    // The FK is the backstop for any other table referencing the
+    // person (and for a lock-free writer): a violation surfaces
+    // as a friendly error, not a 500, mirroring h-dashboard's
+    // catch-all in `Person::delete()`. The transaction has
+    // already rolled back, so a refused delete changes nothing —
+    // including the soft-deleted account cleanup above.
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(error) if db::is_foreign_key_violation(&error) => {
+            DestroyOutcome::Refused("امکان حذف وجود ندارد زیرا در جدول دیگری استفاده شده است.".to_string())
+        }
+        Err(error) => return Err(error),
+    };
+
+    match outcome {
+        DestroyOutcome::Deleted(name) => {
+            inertia::flash("status", format!("{name} حذف شد."))?;
+        }
+        DestroyOutcome::Refused(message) => {
+            inertia::flash("error", message)?;
+        }
+    }
     Ok(Redirect::to("/kargozini/persons"))
 }

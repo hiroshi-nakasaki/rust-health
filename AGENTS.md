@@ -1601,3 +1601,43 @@ parent-out-of-scope + cycle rollback with no partial rename,
 destroy refusal leaves dependents untouched; 343 total),
 clippy and fmt clean. Tickets stay paused; no tickets files in
 this commit.
+
+Task 3 of 6 done: personnel web writes re-check scope under row
+lock (h-dashboard #2400, web equivalent). `store`, `update` and
+`destroy` in `src/http/handlers/personnel.rs` each run one
+`db::transaction` starting with `lock_personnel_write`: fixed
+order hierarchy advisory lock, actor `users` row, actor
+`user_units` rows in id order (steps 1–3 are the shared
+`access::lock_scope_write` in `src/support/access.rs`, which
+`lock_unit_write` now also calls — one advisory key, so
+personnel scope checks serialize with unit reparents), then
+the person row `FOR UPDATE` (`store` locks actor + memberships
+only), then the submitted unit/reference rows `FOR SHARE` in
+fixed table order. Inside, on fresh rows: `manage_personnel`
+re-checked, scope recomputed (`accessible_unit_ids`,
+fail-closed, no admin shortcut; `None` u_id passes as before)
+for the stored and submitted units with the existing Persian
+403 messages, `n_code` uniqueness re-judged on store, FK
+existence pinned by the shared locks (a vanished reference is
+the same field validation error; unique/FK violations from a
+racing writer map to field errors, never a 500). `destroy`
+gained the scope check it never had (403
+«شما مجاز به حذف این پرسنل نیستید.», unit-less persons stay
+deletable) and its account check + soft-deleted-account
+cleanup + delete are atomic under the person/account row
+locks, FK violation rolling back to the existing flash
+message. `sync_primary_unit` stays after commit on purpose:
+scope was judged and committed in the personnel transaction,
+and `set_primary_unit`'s own transaction + bounded unique
+retry must not nest inside it. The personnel API is read-only;
+a future personnel write API must carry this pattern from day
+one. Contract position: #2400 hardening is not in the
+contracts yet (unchanged since 2026-12-14, f4a3254) — recorded
+gap, behavior follows upstream. Tests in `tests/personnel.rs`
+(4 new: scope re-check after membership removal across all
+three writes, person moved out of scope refused on
+update/destroy, target unit taken out of scope refused on
+store/update with no partial change, happy paths incl.
+duplicate-code field error and unit-less destroy; 347 total),
+clippy and fmt clean. Tickets stay paused; no tickets files in
+this commit.
