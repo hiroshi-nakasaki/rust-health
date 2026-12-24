@@ -129,22 +129,6 @@ fn readiness_response(database_ok: bool) -> Response {
     }
 }
 
-#[cfg(test)]
-mod readiness_tests {
-    use super::readiness_response;
-    use laravel::prelude::StatusCode;
-
-    #[test]
-    fn readiness_is_200_only_when_the_database_answers() {
-        assert_eq!(readiness_response(true).status(), StatusCode::OK);
-        assert_eq!(
-            readiness_response(false).status(),
-            StatusCode::SERVICE_UNAVAILABLE,
-            "a failed or timed-out database check is a 503, never a 200 or a 500"
-        );
-    }
-}
-
 #[laravel::input]
 #[validate(anyone)]
 pub struct ApiLogin {
@@ -3202,5 +3186,21 @@ async fn check_login_limit(key: &str, ip: IpAddr, account_limited: bool) -> lara
             }
             Err(ApiError::rate_limited(retry_after_secs).into_error())
         }
+    }
+}
+
+#[cfg(test)]
+mod readiness_tests {
+    use super::readiness_response;
+    use laravel::prelude::StatusCode;
+
+    #[test]
+    fn readiness_is_200_only_when_the_database_answers() {
+        assert_eq!(readiness_response(true).status(), StatusCode::OK);
+        assert_eq!(
+            readiness_response(false).status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "a failed or timed-out database check is a 503, never a 200 or a 500"
+        );
     }
 }

@@ -49,33 +49,6 @@ pub fn ensure_sample_seeding_allowed(seeder: &str) -> laravel::Result<()> {
     }
 }
 
-#[cfg(test)]
-mod sample_seeder_guard_tests {
-    use super::sample_seeding_allowed;
-    use laravel::config::app::Environment;
-
-    #[test]
-    fn sample_seeding_is_refused_only_in_production() {
-        assert!(!sample_seeding_allowed(&Environment::Production));
-        assert!(
-            !sample_seeding_allowed(&Environment::Other("Production".to_string())),
-            "a capitalised APP_ENV=Production is still production"
-        );
-        assert!(
-            !sample_seeding_allowed(&Environment::default()),
-            "the framework default environment is production, so an unset APP_ENV fails closed"
-        );
-        for env in [
-            Environment::Local,
-            Environment::Testing,
-            Environment::Staging,
-            Environment::Other("preview".to_string()),
-        ] {
-            assert!(sample_seeding_allowed(&env), "{env} may seed sample data");
-        }
-    }
-}
-
 #[seeder(default, without_events)]
 pub async fn database() -> laravel::Result<()> {
     // Roles/permissions first, like PHP's DatabaseSeeder: the test user
@@ -113,4 +86,31 @@ pub async fn database() -> laravel::Result<()> {
     user_units().await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod sample_seeder_guard_tests {
+    use super::sample_seeding_allowed;
+    use laravel::config::app::Environment;
+
+    #[test]
+    fn sample_seeding_is_refused_only_in_production() {
+        assert!(!sample_seeding_allowed(&Environment::Production));
+        assert!(
+            !sample_seeding_allowed(&Environment::Other("Production".to_string())),
+            "a capitalised APP_ENV=Production is still production"
+        );
+        assert!(
+            !sample_seeding_allowed(&Environment::default()),
+            "the framework default environment is production, so an unset APP_ENV fails closed"
+        );
+        for env in [
+            Environment::Local,
+            Environment::Testing,
+            Environment::Staging,
+            Environment::Other("preview".to_string()),
+        ] {
+            assert!(sample_seeding_allowed(&env), "{env} may seed sample data");
+        }
+    }
 }
