@@ -95,6 +95,7 @@ export default function Chart({ tree, expanded, search, selected }: Props) {
                             <span className="mb-1 block text-xs font-medium text-zinc-500">جستجو</span>
                             <input
                                 type="search"
+                                autoComplete="off"
                                 name="search"
                                 defaultValue={search ?? ''}
                                 placeholder="نام واحد"

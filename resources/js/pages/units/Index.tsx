@@ -134,6 +134,7 @@ export default function Index({ units, filters, unit_types, regions, parents, ca
                             <span className="mb-1 block text-xs font-medium text-zinc-500">جستجو</span>
                             <input
                                 type="search"
+                                autoComplete="off"
                                 name="search"
                                 defaultValue={filters.search ?? ''}
                                 placeholder="نام واحد"

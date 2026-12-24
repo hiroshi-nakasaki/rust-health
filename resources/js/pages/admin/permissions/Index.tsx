@@ -83,6 +83,7 @@ export default function Index({ permissions, filters, is_admin }: Props) {
                             <span className={labelClass}>جستجو</span>
                             <input
                                 type="search"
+                                autoComplete="off"
                                 name="search"
                                 defaultValue={filters.search ?? ''}
                                 placeholder="نام یا برچسب مجوز"

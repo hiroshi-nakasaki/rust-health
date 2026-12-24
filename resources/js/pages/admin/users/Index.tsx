@@ -126,6 +126,7 @@ export default function Index({ users, filters, roles, units, can_manage_roles, 
                             <span className={labelClass}>جستجو</span>
                             <input
                                 type="search"
+                                autoComplete="off"
                                 name="search"
                                 defaultValue={filters.search ?? ''}
                                 placeholder="نام یا کد ملی"

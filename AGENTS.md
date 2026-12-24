@@ -1676,3 +1676,27 @@ similar-not-equal, reserved still refused, reverse
 permission direction, happy paths; 350 total), clippy and
 fmt clean. Tickets stay paused; no tickets files in this
 commit.
+
+Task 5 of 6 done: `autoComplete="off"` on admin search/filter
+inputs (h-dashboard #2409). All 7 `type="search"` inputs
+(admin users/roles/permissions lists, person-candidate picker
+on admin user create, personnel list, units list + chart) and
+all 4 activity-log filter inputs (subject_id, actor_user_id,
+from, to) carry `autoComplete="off"` — attribute-only, no
+behavior/query-param/styling change. Ordinary form fields
+keep browser defaults. Credential fields were already correct
+and untouched: login n_code `username` + password
+`current-password`, change-password `current-password` /
+`new-password` x2, admin user create + password reset
+`new-password`, step-up `current-password`. No combobox or
+select component exposes a text input (native selects only),
+so no recorded remainder. The upstream root cause (always-
+rendered step-up modal) does not exist here (modal renders on
+action) and was not chased. No backend/API/OpenAPI/migration
+change, no frontend test pattern exists for this, so grep
+verification (11 inputs) is the record. Contract position:
+contracts (unchanged since 2026-12-14, f4a3254) say nothing
+about HTML autocomplete attributes — recorded gap, hardening
+follows upstream #2409. Frontend check/types, full 350 tests,
+clippy and fmt clean. Tickets stay paused; no tickets files
+in this commit.

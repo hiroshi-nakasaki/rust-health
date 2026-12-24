@@ -146,6 +146,7 @@ export default function Index({ persons, filters, tahsils, estekhdams, semats, r
                             <span className="mb-1 block text-xs font-medium text-zinc-500">جستجو</span>
                             <input
                                 type="search"
+                                autoComplete="off"
                                 name="search"
                                 defaultValue={filters.search ?? ''}
                                 placeholder="کد ملی، نام، نام خانوادگی یا نام واحد"

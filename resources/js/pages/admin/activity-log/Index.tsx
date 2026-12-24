@@ -118,6 +118,7 @@ export default function Index({ entries, filters, type_options }: Props) {
                             <span className={labelClass}>شناسه موضوع</span>
                             <input
                                 type="number"
+                                autoComplete="off"
                                 min={1}
                                 name="subject_id"
                                 defaultValue={filters.subject_id ?? ''}
@@ -128,6 +129,7 @@ export default function Index({ entries, filters, type_options }: Props) {
                             <span className={labelClass}>شناسه انجام‌دهنده</span>
                             <input
                                 type="number"
+                                autoComplete="off"
                                 min={1}
                                 name="actor_user_id"
                                 defaultValue={filters.actor_user_id ?? ''}
@@ -138,6 +140,7 @@ export default function Index({ entries, filters, type_options }: Props) {
                             <span className={labelClass}>از تاریخ (UTC)</span>
                             <input
                                 type="datetime-local"
+                                autoComplete="off"
                                 name="from"
                                 defaultValue={filters.from ?? ''}
                                 className={inputClass}
@@ -147,6 +150,7 @@ export default function Index({ entries, filters, type_options }: Props) {
                             <span className={labelClass}>تا تاریخ (UTC)</span>
                             <input
                                 type="datetime-local"
+                                autoComplete="off"
                                 name="to"
                                 defaultValue={filters.to ?? ''}
                                 className={inputClass}

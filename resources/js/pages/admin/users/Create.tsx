@@ -66,6 +66,7 @@ export default function Create({ candidates, candidate_search, candidate_unit_id
                             <span className={labelClass}>جستجوی شخص</span>
                             <input
                                 type="search"
+                                autoComplete="off"
                                 name="candidate_search"
                                 defaultValue={candidate_search ?? ''}
                                 placeholder="نام یا کد ملی"
