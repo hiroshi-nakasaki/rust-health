@@ -161,12 +161,18 @@ pub const SAMPLE_PERSONS: [SamplePerson; 6] = [
 
 /// Seed the six sample people (`SAMPLE_PERSONS`).
 ///
-/// Reference rows first — a sample person points at them by name —
-/// then one `first_or_create` per `n_code`, so re-running the seeder
-/// leaves the same six rows. Run with
-/// `laravel db:seed --seeder=sample_persons`.
+/// Sample/demo data, so the production guard runs first — before
+/// even the reference rows — and a production run is refused with
+/// an explicit error and creates nothing (upstream sync task 6
+/// of 6, h-dashboard #2353; see `super::ensure_sample_seeding_allowed`).
+/// Outside production: reference rows first — a sample person
+/// points at them by name — then one `first_or_create` per
+/// `n_code`, so re-running the seeder leaves the same six rows.
+/// Run with `laravel db:seed --seeder=sample_persons`.
 #[seeder]
 pub async fn sample_persons() -> laravel::Result<()> {
+    super::ensure_sample_seeding_allowed("sample_persons")?;
+
     personnel().await?;
 
     for sample in SAMPLE_PERSONS {

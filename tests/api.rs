@@ -25,6 +25,20 @@ async fn the_v1_health_route_answers_without_auth(app: Application) {
         .assert_json(json!({ "status": "ok" }));
 }
 
+#[laravel::test]
+async fn the_v1_readiness_route_checks_the_database_without_auth(app: Application) {
+    // Readiness (upstream sync task 6 of 6, #2279): separate from
+    // liveness, public like it, and `200 {status: ok}` while the
+    // database answers. The `503 {status: unavailable}` failure
+    // shape is unit-tested beside the handler
+    // (`readiness_response`), since this suite runs against a
+    // live database it must not take down.
+    app.get("/api/v1/health/ready")
+        .await
+        .assert_ok()
+        .assert_json(json!({ "status": "ok" }));
+}
+
 /// Assert the exact envelope: status, `code`, a non-empty Persian
 /// `message`, and no keys beyond `{message, code}`.
 fn assert_envelope(response: &TestResponse, status: u16, code: &str) {

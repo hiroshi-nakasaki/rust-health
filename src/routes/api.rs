@@ -72,6 +72,10 @@ pub fn routes(route: &mut Router) {
     // is the same `AUTH_UNAUTHENTICATED`.
     route.prefix("/v1").group(|route| {
         route.get("/health", api::health);
+        // Readiness beside liveness (upstream sync task 6 of 6):
+        // public and rate-limit-exempt like health, but it checks
+        // the database and answers 503 while it is unreachable.
+        route.get("/health/ready", api::health_ready);
         route.post("/login", api::login);
 
         route.middleware(Authenticate::via::<ApiTokenGuard>()).group(|route| {

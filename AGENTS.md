@@ -1700,3 +1700,41 @@ about HTML autocomplete attributes — recorded gap, hardening
 follows upstream #2409. Frontend check/types, full 350 tests,
 clippy and fmt clean. Tickets stay paused; no tickets files
 in this commit.
+
+Task 6 of 6 core done, one decision open: readiness separate
+from liveness + production sample-seeder guard (h-dashboard
+#2279/#2353). `GET /api/v1/health` stays dependency-free
+liveness; `GET /api/v1/health/ready` beside it is public,
+unauthenticated, rate-limit-exempt, and runs `SELECT 1` under
+a 2-second `laravel::task::timeout` — 200 `{status: ok}` when
+the database answers, 503 `{status: unavailable}` (minimal, no
+connection/internal detail) on failure or timeout. The failure
+shape is the pure `readiness_response(bool)` beside the
+handler, unit-tested; the live 200 is in `tests/api.rs`.
+Documented in `contracts/openapi.yaml` (HealthResponse +
+ReadinessUnavailableResponse), contract test keeps 100% v1
+coverage, PLANNED 0. `sample_persons` calls
+`seeders::ensure_sample_seeding_allowed` first, before any
+row: production (incl. unset APP_ENV, the framework default,
+and capitalised `Production`) is refused with an explicit
+error and creates nothing; other environments unchanged;
+reference seeders never call the guard and stay runnable in
+production. Guard predicate `sample_seeding_allowed` is
+unit-tested in `database/seeders/mod.rs`; the non-production
+path stays covered by the existing sample_persons tests.
+`ops:check`/log rotation (#2366/#2283) recorded out of scope:
+logs go to stderr, rotation is the Docker log driver's job on
+the server, readiness is the ops probe, no new infrastructure.
+Contract position: contracts unchanged since 2026-12-14
+(f4a3254) say nothing about readiness probes or seeder
+environment guards — recorded gap, behavior follows upstream.
+OPEN DECISION: `sample_tickets` has no guard yet because
+adding one requires editing `database/seeders/tickets.rs`
+(no central seeder hook exists in laravel-rust 0.1.4) and
+tickets are paused with no tickets files allowed in unrelated
+commits; per the task instruction this was stopped and
+reported to Hiroshi instead of silently including or dropping
+it. Section 9 closes when he chooses: allow the one-line
+guard in the tickets seeder, or accept the exclusion.
+3 new tests, 353 total, clippy and fmt clean. No tickets files
+in this commit.

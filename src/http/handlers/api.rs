@@ -86,9 +86,63 @@ const DUMMY_PASSWORD_HASH: &str = "$2y$12$L6Bc/AlTQHyd9liGgGEZyOFLPHNgyxeEPfgYfB
 /// Default token name when the client sends no `device_name`.
 const DEFAULT_TOKEN_NAME: &str = "api";
 
-/// `GET /api/v1/health` — public, no auth.
+/// `GET /api/v1/health` — public, no auth. Liveness only: it
+/// proves the process answers and deliberately checks no
+/// dependency, so it stays `ok` even while the database is down
+/// (upstream sync task 6 of 6, h-dashboard #2279).
 pub async fn health() -> Json<serde_json::Value> {
     Json(json!({ "status": "ok" }))
+}
+
+/// How long the readiness database check may take before the
+/// probe answers `503` instead of hanging a load balancer.
+const READINESS_TIMEOUT_SECS: i64 = 2;
+
+/// `GET /api/v1/health/ready` — public, no auth, like liveness.
+/// Readiness, separate from liveness (upstream sync task 6 of 6,
+/// h-dashboard #2279): a light `SELECT 1` against the database
+/// with a short timeout. A healthy database answers `200`
+/// `{status: ok}`; an unreachable, failing or too-slow database
+/// answers `503` with the minimal `{status: unavailable}` body —
+/// no connection detail, driver error or internal message ever
+/// leaves through this route. The shared contracts (unchanged
+/// since 2026-12-14) are silent on readiness probes, so this is a
+/// recorded rust-health local addition, documented in
+/// `contracts/openapi.yaml` beside liveness.
+pub async fn health_ready() -> Response {
+    let check = laravel::task::timeout(READINESS_TIMEOUT_SECS.seconds(), db::query!("SELECT 1").scalar::<i32>()).await;
+    readiness_response(matches!(check, Ok(Ok(Some(1)))))
+}
+
+/// The readiness answer for a finished database check: `200`
+/// when the check proved the database answers, `503` otherwise.
+/// Split out so the failure shape is unit-tested without taking
+/// a database down.
+fn readiness_response(database_ok: bool) -> Response {
+    if database_ok {
+        Response::new(Json(json!({ "status": "ok" })))
+    } else {
+        Response::new((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "status": "unavailable" })),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod readiness_tests {
+    use super::readiness_response;
+    use laravel::prelude::StatusCode;
+
+    #[test]
+    fn readiness_is_200_only_when_the_database_answers() {
+        assert_eq!(readiness_response(true).status(), StatusCode::OK);
+        assert_eq!(
+            readiness_response(false).status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "a failed or timed-out database check is a 503, never a 200 or a 500"
+        );
+    }
 }
 
 #[laravel::input]

@@ -100,6 +100,32 @@ paths:
                         application/json:
                             schema:
                                 $ref: '#/components/schemas/HealthResponse'
+    /api/v1/health/ready:
+        get:
+            tags:
+                - system
+            operationId: getHealthReady
+            summary: Readiness check
+            description: Public, exempt from every rate limit, like liveness. Unlike liveness it checks the database
+                (a light `SELECT 1` with a short timeout) — `200` while the database answers, `503` with the
+                minimal unavailable-status body while it is unreachable, failing or too slow — no
+                connection detail or internal error is ever included. A rust-health local addition (upstream
+                sync task 6 of 6, h-dashboard #2279); the shared contracts are silent on readiness probes.
+            x-access: public
+            security: []
+            responses:
+                '200':
+                    description: The API and its database are ready.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/HealthResponse'
+                '503':
+                    description: The database does not answer; the body carries no internal detail.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ReadinessUnavailableResponse'
     /api/v1/login:
         post:
             tags:
@@ -3414,6 +3440,16 @@ components:
                     type: string
                     enum:
                         - ok
+        ReadinessUnavailableResponse:
+            type: object
+            additionalProperties: false
+            required:
+                - status
+            properties:
+                status:
+                    type: string
+                    enum:
+                        - unavailable
         LoginRequest:
             type: object
             required:

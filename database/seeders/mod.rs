@@ -1,3 +1,4 @@
+use laravel::config::app::Environment;
 use laravel::db::seeder;
 use laravel::model::create;
 
@@ -17,6 +18,63 @@ pub use units::{
     unit_types, units,
 };
 pub use user_units::user_units;
+
+/// Whether sample/demo seeding may run in `env`: everywhere except
+/// production. `APP_ENV` defaults to production in the framework
+/// config, so an unset or misspelled-to-`production` environment
+/// fails closed; only an explicit non-production name (`local`,
+/// `testing`, `staging`, …) allows sample data.
+pub fn sample_seeding_allowed(env: &Environment) -> bool {
+    // `Environment` parsing is case-sensitive, so `APP_ENV=Production`
+    // lands in `Other` — treat any case spelling of the name as
+    // production too, never as an allow.
+    !env.is_production() && !env.as_str().eq_ignore_ascii_case("production")
+}
+
+/// Fail-closed guard for the sample/demo seeders (upstream sync
+/// task 6 of 6, h-dashboard #2353): call it first, before any row
+/// is created, so a refused run creates nothing. Reference
+/// seeders (`permissions`, `personnel`, `units`, …) never call
+/// it and stay runnable in production, where they belong. The
+/// shared contracts (unchanged since 2026-12-14) are silent on
+/// seeder environment guards — a recorded gap, no silent
+/// divergence.
+pub fn ensure_sample_seeding_allowed(seeder: &str) -> laravel::Result<()> {
+    if sample_seeding_allowed(&laravel::config().app.env) {
+        Ok(())
+    } else {
+        Err(laravel::Error::msg(format!(
+            "seeder `{seeder}` seeds sample/demo data and refuses to run in production (APP_ENV=production)"
+        )))
+    }
+}
+
+#[cfg(test)]
+mod sample_seeder_guard_tests {
+    use super::sample_seeding_allowed;
+    use laravel::config::app::Environment;
+
+    #[test]
+    fn sample_seeding_is_refused_only_in_production() {
+        assert!(!sample_seeding_allowed(&Environment::Production));
+        assert!(
+            !sample_seeding_allowed(&Environment::Other("Production".to_string())),
+            "a capitalised APP_ENV=Production is still production"
+        );
+        assert!(
+            !sample_seeding_allowed(&Environment::default()),
+            "the framework default environment is production, so an unset APP_ENV fails closed"
+        );
+        for env in [
+            Environment::Local,
+            Environment::Testing,
+            Environment::Staging,
+            Environment::Other("preview".to_string()),
+        ] {
+            assert!(sample_seeding_allowed(&env), "{env} may seed sample data");
+        }
+    }
+}
 
 #[seeder(default, without_events)]
 pub async fn database() -> laravel::Result<()> {

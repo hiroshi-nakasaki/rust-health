@@ -229,6 +229,10 @@ fn the_spec_covers_exactly_the_production_v1_routes() {
         "health is permanent and public, so it is in the spec"
     );
     assert!(
+        documented.contains(&("get".to_string(), "/api/v1/health/ready".to_string())),
+        "readiness is permanent and public beside liveness, so it is in the spec"
+    );
+    assert!(
         !documented.iter().any(|(_, path)| path == "/api/version"),
         "/api/version is outside v1 and outside the contract"
     );
