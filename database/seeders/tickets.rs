@@ -102,8 +102,18 @@ async fn sample_user(code_prefix: u32, f_name: &str, l_name: &str) -> laravel::R
 
 /// Seed the five `SAMPLE_TICKETS` with a `created` activity each
 /// and one sample comment on the first ticket.
+///
+/// Sample/demo data, so the production guard runs first — before
+/// any row or flag is touched — and a production run is refused
+/// with an explicit error and creates nothing (upstream sync task
+/// 6 of 6, h-dashboard #2353; see
+/// `super::ensure_sample_seeding_allowed`). Hiroshi approved this
+/// one-line guard in the paused tickets seeder on 2026-12-25; no
+/// ticket behavior changes, and tickets stay paused.
 #[seeder]
 pub async fn sample_tickets() -> laravel::Result<()> {
+    super::ensure_sample_seeding_allowed("sample_tickets")?;
+
     // Destination units: active units that can receive tickets.
     let mut units = Unit::query()
         .filter(Unit::is_active.eq(true) & Unit::can_receive_tickets.eq(true))

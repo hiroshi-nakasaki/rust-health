@@ -1701,7 +1701,7 @@ follows upstream #2409. Frontend check/types, full 350 tests,
 clippy and fmt clean. Tickets stay paused; no tickets files
 in this commit.
 
-Task 6 of 6 core done, one decision open: readiness separate
+Task 6 of 6 done — section 9 complete (6 of 6): readiness separate
 from liveness + production sample-seeder guard (h-dashboard
 #2279/#2353). `GET /api/v1/health` stays dependency-free
 liveness; `GET /api/v1/health/ready` beside it is public,
@@ -1713,7 +1713,7 @@ shape is the pure `readiness_response(bool)` beside the
 handler, unit-tested; the live 200 is in `tests/api.rs`.
 Documented in `contracts/openapi.yaml` (HealthResponse +
 ReadinessUnavailableResponse), contract test keeps 100% v1
-coverage, PLANNED 0. `sample_persons` calls
+coverage, PLANNED 0. `sample_persons` and `sample_tickets` call
 `seeders::ensure_sample_seeding_allowed` first, before any
 row: production (incl. unset APP_ENV, the framework default,
 and capitalised `Production`) is refused with an explicit
@@ -1728,13 +1728,10 @@ the server, readiness is the ops probe, no new infrastructure.
 Contract position: contracts unchanged since 2026-12-14
 (f4a3254) say nothing about readiness probes or seeder
 environment guards — recorded gap, behavior follows upstream.
-OPEN DECISION: `sample_tickets` has no guard yet because
-adding one requires editing `database/seeders/tickets.rs`
-(no central seeder hook exists in laravel-rust 0.1.4) and
-tickets are paused with no tickets files allowed in unrelated
-commits; per the task instruction this was stopped and
-reported to Hiroshi instead of silently including or dropping
-it. Section 9 closes when he chooses: allow the one-line
-guard in the tickets seeder, or accept the exclusion.
-3 new tests, 353 total, clippy and fmt clean. No tickets files
-in this commit.
+`sample_tickets` initially had no guard because adding one
+requires editing `database/seeders/tickets.rs` (no central
+seeder hook exists in laravel-rust 0.1.4) and tickets are
+paused; Hiroshi approved the one-line guard on 2026-12-25
+(option 1), so it was added with no ticket behavior change
+and tickets stay paused. Section 9 (upstream sync) is closed.
+3 new tests, 353 total, clippy and fmt clean.
