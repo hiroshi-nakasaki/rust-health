@@ -643,9 +643,11 @@ session/remember cookies and no DOM storage holds session data.
 Implemented as the `clear_site_data_on_logout` middleware
 (`src/http/middleware/clear_site_data.rs`, `Response::with_header`)
 mounted only on that route in `src/routes/web.rs`; ordinary
-responses and `POST /api/v1/logout` carry no such header (the native
-client has no browser site data to clear), and the redirect/session
-behavior is unchanged. Directives are quoted strings per spec;
+responses carry no such header, and the redirect/session
+behavior is unchanged. `POST /api/v1/logout` sends the same
+header only on its session-cookie branch (follow-up #2448,
+below); the Bearer branch carries none (the native client has
+no browser site data to clear). Directives are quoted strings per spec;
 browsers honour the header only in secure contexts (HTTPS). Tests:
 `web_logout_sends_clear_site_data_cache_only` in `tests/auth.rs`
 (header present with exact value on web logout, absent on login page
@@ -1735,3 +1737,52 @@ paused; Hiroshi approved the one-line guard on 2026-12-25
 (option 1), so it was added with no ticket behavior change
 and tickets stay paused. Section 9 (upstream sync) is closed.
 3 new tests, 353 total, clippy and fmt clean.
+
+Follow-up #2448 done (after section 9 closed): session-cookie
+branch on `POST /api/v1/logout` (h-dashboard #2448, upstream
+commit c6a8d009). Logout moved out of the token-guard group into
+its own stack — `EncryptCookies -> StartSession ->
+authenticate_api_logout -> require_api_logout_csrf ->
+require_api_rate_limit -> handler` (`src/routes/api.rs`,
+`src/http/middleware/api_logout.rs`) — the only v1 route with a
+session stack; no other route becomes cookie-authenticatable.
+The dual-auth middleware is custom, not `Authenticate::via`, so
+`Auth<User>` stays the session guard and `auth.logout()` keeps
+exact web-logout semantics for the session account; the resolved
+branch rides hidden request context
+(`api_tokens::ApiLogoutContext`: token_user_id +
+session_user_id) and the handler fails closed (401) without it.
+A presented Bearer is judged first and alone: invalid/malformed
+is the generic 401 `AUTH_UNAUTHENTICATED`, no cookie fallback,
+session untouched. No Bearer: the session user (session or
+remember cookie, as web logout) closes the session; a
+soft-deleted session user does not authenticate (explicit
+`deleted_at` check) and the invalid session is left untouched;
+the branch also requires a `Cookie` header so the testing
+`acting_as` bypass keeps failing closed. Both credentials
+together — even from different accounts — revoke the family AND
+close the session. CSRF (`require_api_logout_csrf` delegating to
+the framework `PreventRequestForgery`) is required whenever a
+session will be closed, combined case included; failure is 419
+in the ADR-2 envelope with the new closed-list code
+`CSRF_TOKEN_MISMATCH` (adding a code is allowed; existing
+meanings unchanged), and neither credential is touched.
+Bearer-only requests skip CSRF and carry no `Clear-Site-Data`;
+the header (`"cache"`, shared `CLEAR_SITE_DATA_CACHE` constant)
+is sent exactly when a session was closed. Both branches keep
+our `200 {message}` shape — upstream answers 204, deliberately
+not adopted. One `logout` activity row per terminated account
+(same account both branches = 1, two accounts = 2). The cookie
+branch counts in the same 60/min per-user rate-limit budget
+(`require_api_rate_limit` keys on the logout context), and
+logout stays outside `require_password_changed`, so flagged
+users can log out on both branches. Contract position: the
+shared contracts at f4a3254 (2026-12-14),
+identity-authentication-and-sessions v0.8, document only Bearer
+logout — no cookie branch, no `Clear-Site-Data` — recorded gap,
+behavior follows upstream #2448; `contracts/openapi.yaml`
+documents both branches, the header and the 419, and the
+contract test pins them (PLANNED stays 0). Tests in
+`tests/api_auth.rs`, `tests/api_must_change_password.rs`,
+`tests/api_contract.rs` (7 new, 360 total), clippy and fmt
+clean. Tickets stay paused; no tickets files touched.

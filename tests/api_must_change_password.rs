@@ -513,3 +513,23 @@ async fn web_logout_works_while_flagged_and_unflagged_users_see_no_change(app: A
 
     Ok(())
 }
+
+#[laravel::test]
+async fn a_flagged_user_can_cookie_log_out_of_the_api(app: Application) -> laravel::Result<()> {
+    // The cookie branch of POST /api/v1/logout (#2448) is exempt
+    // from must-change enforcement like the Bearer branch: a
+    // flagged session can always log out.
+    let flagged = make_user(true).await?;
+    let session = web_login(&app, &flagged).await;
+
+    let response = app.post("/api/v1/logout").with_cookies_from(&session).await;
+    response.assert_status(200);
+    response.assert_header("clear-site-data", "\"cache\"");
+    assert_eq!(response.json(), json!({ "message": "با موفقیت خارج شدید." }));
+    app.get("/")
+        .with_cookies_from(&response)
+        .await
+        .assert_redirect_to("/login");
+
+    Ok(())
+}

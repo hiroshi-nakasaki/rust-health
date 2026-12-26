@@ -19,8 +19,10 @@ info:
         per request. By default any one named permission satisfies the permission half; an operation with `x-required-permissions-mode:
         all` requires every named ability and every named permission (privilege assignment needs `users:write` + `roles:write`
         and `manage_users` + `manage_roles` together). `x-access: public` routes need no token; `x-access: self` routes need
-        a valid token but no ability. Authenticated routes share a general limit of 60 requests a minute per user; login keeps
-        its own throttle of 5 failed attempts a minute per IP and per account, and health is exempt.
+        a valid token but no ability — except `POST /api/v1/logout`, which also accepts the web session cookie (h-dashboard
+        #2448, a recorded gap against the shared contracts) and is the only v1 operation a cookie authenticates.
+        Authenticated routes share a general limit of 60 requests a minute per user (a cookie logout counts in the same
+        budget); login keeps its own throttle of 5 failed attempts a minute per IP and per account, and health is exempt.
 
 
         `must_change_password` enforcement (user/role management task 9 of 12): an account an admin created or reset by hand
@@ -41,7 +43,8 @@ info:
         scope is the same 404 `RESOURCE_NOT_FOUND` as a missing one, so existence never leaks; `SCOPE_OUT_OF_AUTHORITY` is
         only for a granted scope reaching beyond the caller's authority, never for an out-of-scope target. `STEP_UP_REQUIRED`
         and `PASSWORD_CHANGE_REQUIRED` are rust-health local additions, not yet in the shared contracts, while
-        `CURRENT_PASSWORD_INVALID` and `PASSWORD_POLICY_FAILED` are the shared identity contract's codes (v0.8 section 13); the shared contract's
+        `CURRENT_PASSWORD_INVALID` and `PASSWORD_POLICY_FAILED` are the shared identity contract's codes (v0.8 section 13);
+        `CSRF_TOKEN_MISMATCH` (419, the logout cookie branch) is likewise a local addition; the shared contract's
         `ACCESS_DENIED` maps to `AUTH_FORBIDDEN` here and its delegation codes are deferred with general delegation.
 
 
@@ -187,26 +190,52 @@ paths:
             tags:
                 - auth
             operationId: logout
-            summary: Revoke the current token family
-            description:
-                "Self-scoped: any valid token, no ability gate. The whole token family of the token presented with
+            summary: Revoke the token family and/or close the web session
+            description: 'Self-scoped: any valid token and/or the web session cookie, no ability gate; reachable while
+                `must_change_password` is set. Bearer branch: the whole token family of the token presented with
                 this request is revoked, so a successor minted by a concurrent refresh in the same family does not
-                survive logout (h-dashboard PR #2399); the user's other families (other logins/devices) keep
-                working. Reachable while `must_change_password` is set."
+                survive logout (h-dashboard PR #2399); the user''s other families (other logins/devices) keep
+                working, and no `Clear-Site-Data` header is sent. Cookie branch (h-dashboard #2448): with only the
+                web session cookie, the server-side session is closed exactly like the web logout (session cleared,
+                session ID and CSRF token regenerated, remember-me cookies invalidated) and the answer carries
+                `Clear-Site-Data: "cache"`. Both credentials together revoke the family and close the session,
+                header included, even when they belong to different accounts. Closing a session is a state-changing
+                cookie request, so it requires CSRF proof — a same-origin `Sec-Fetch-Site`, or the session CSRF token
+                in a `_token` field or an `X-CSRF-TOKEN` / `X-XSRF-TOKEN` header — in the combined case too; a
+                Bearer-only request is never CSRF-checked. A presented-but-invalid Bearer token is refused with the
+                generic 401 and never falls back to the cookie, and the session is not closed. The shared contracts
+                (identity v0.8) document only Bearer logout, with no cookie branch and no `Clear-Site-Data` — a
+                recorded gap; the behavior follows upstream #2448, keeping this API''s `200 {message}` shape on both
+                branches where upstream answers 204. This is the only v1 operation the session cookie authenticates.'
             x-access: self
             security:
                 - bearerAuth: []
+                - sessionCookie: []
             responses:
                 '200':
-                    description: The current token family is revoked.
+                    description:
+                        Logged out. The `Clear-Site-Data` header is present exactly when a web session was closed
+                        (cookie branch, or both credentials), and absent on a Bearer-only logout.
+                    headers:
+                        Clear-Site-Data:
+                            $ref: '#/components/headers/ClearSiteData'
                     content:
                         application/json:
                             schema:
                                 $ref: '#/components/schemas/LogoutResponse'
                 '401':
                     description:
-                        No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause
-                        is never distinguished.
+                        No credential, or a presented token/session that is invalid, expired, revoked or soft-deleted
+                        (`AUTH_UNAUTHENTICATED`); the cause is never distinguished, and no credential is terminated.
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '419':
+                    description:
+                        'A session would have been closed but CSRF proof failed (`CSRF_TOKEN_MISMATCH`): the request
+                        was not same-origin and carried no valid CSRF token. Nothing is revoked and the session stays
+                        alive.'
                     content:
                         application/json:
                             schema:
@@ -3396,6 +3425,15 @@ components:
             description:
                 'The opaque token issued by `POST /api/v1/login` or `POST /api/v1/token/refresh`, sent as `Authorization:
                 Bearer <token>`. Only its SHA-256 hash is stored server-side.'
+        sessionCookie:
+            type: apiKey
+            in: cookie
+            name: laravel_session
+            description:
+                'The web session cookie, accepted only by `POST /api/v1/logout` (h-dashboard #2448). The cookie name
+                follows `SESSION_COOKIE` / `APP_NAME`; `laravel_session` is the shipped default. A request that closes
+                a session also needs CSRF proof (same-origin `Sec-Fetch-Site`, or the session CSRF token in a `_token`
+                field or an `X-CSRF-TOKEN` / `X-XSRF-TOKEN` header), or it answers 419 `CSRF_TOKEN_MISMATCH`.'
     headers:
         RetryAfter:
             description: Seconds to wait before retrying.
@@ -3408,6 +3446,15 @@ components:
                 unchanged; a stale value answers 412 `PRECONDITION_FAILED`.
             schema:
                 type: string
+        ClearSiteData:
+            description:
+                'Sent as `Clear-Site-Data: "cache"` exactly when a logout closed a web session (the web `POST /logout`
+                and the cookie branch of `POST /api/v1/logout`, h-dashboard #2074/#2448), so the browser drops its HTTP
+                cache; absent on a Bearer-only API logout. Cache only, never `"cookies"` or `"storage"`.'
+            schema:
+                type: string
+                enum:
+                    - '"cache"'
     parameters:
         IdempotencyKey:
             name: Idempotency-Key
@@ -4927,7 +4974,8 @@ components:
                 closed: a new code may be added, an existing code's meaning never changes. `STEP_UP_REQUIRED` and
                 `PASSWORD_CHANGE_REQUIRED` are rust-health local additions (the shared contracts are silent on the
                 must-change flag); `CURRENT_PASSWORD_INVALID` and `PASSWORD_POLICY_FAILED` are the shared identity
-                contract's codes (v0.8 section 13); 500 `SERVER_ERROR` exposes no internal detail."
+                contract's codes (v0.8 section 13); `CSRF_TOKEN_MISMATCH` (419) is a rust-health local addition for the
+                session-closing branch of `POST /api/v1/logout` (#2448); 500 `SERVER_ERROR` exposes no internal detail."
             required:
                 - message
                 - code
@@ -4958,6 +5006,7 @@ components:
                         - SCOPE_OUT_OF_AUTHORITY
                         - CURRENT_PASSWORD_INVALID
                         - PASSWORD_POLICY_FAILED
+                        - CSRF_TOKEN_MISMATCH
                 errors:
                     type: object
                     description: Field errors, present only on 422.

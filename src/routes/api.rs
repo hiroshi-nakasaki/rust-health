@@ -1,9 +1,14 @@
 use laravel::auth::Authenticate;
+use laravel::cookie::EncryptCookies;
 use laravel::prelude::*;
+use laravel::session::StartSession;
 use serde_json::json;
 
 use crate::http::handlers::{api, api_roles};
-use crate::http::middleware::{require_api_access, require_api_rate_limit, require_password_changed};
+use crate::http::middleware::{
+    authenticate_api_logout, require_api_access, require_api_logout_csrf, require_api_rate_limit,
+    require_password_changed,
+};
 use crate::support::api_tokens::{
     ApiTokenGuard, PERSONS_READ, ROLES_READ, ROLES_WRITE, TICKETS_WRITE, UNITS_READ, USERS_READ, USERS_WRITE,
 };
@@ -16,11 +21,21 @@ pub fn routes(route: &mut Router) {
     // every v1 route lives under this prefix from day one.
     // Public: health and login (issues a token) — both exempt
     // from the general rate limit, login keeping its own
-    // throttle. Behind the token guard, the self-scoped
-    // logout/me/token-refresh need a valid token but no ability
-    // — and the guard's resolve is also where a replayed rotated
-    // token is caught as reuse and its family revoked (task 6),
-    // on any of these routes. Inside the guard, the general
+    // throttle. Logout sits in its own stack beside the guard
+    // group (upstream-sync follow-up, h-dashboard #2448): the
+    // web session stack (`EncryptCookies` -> `StartSession`,
+    // this route only), the dual-auth middleware (Bearer and/or
+    // session cookie, fail-closed on a presented-but-invalid
+    // Bearer), CSRF protection whenever a session will be
+    // closed, then the same general rate limit — self-scoped,
+    // no ability, and outside the must-change middleware below
+    // so a flagged caller can always log out. Behind the token
+    // guard, the self-scoped me/token-refresh need a valid
+    // token but no ability — and the guard's resolve is also
+    // where a replayed rotated token is caught as reuse and its
+    // family revoked (task 6), on any of these routes (the
+    // logout dual-auth resolves through the same function, so
+    // reuse is caught there too). Inside the guard, the general
     // 60-a-minute per-user rate limit (task 7) wraps everything,
     // and the ability gate sits inside it, so the order is
     // auth -> rate limit -> ability and a gated 403 still counts.
@@ -78,12 +93,28 @@ pub fn routes(route: &mut Router) {
         route.get("/health/ready", api::health_ready);
         route.post("/login", api::login);
 
+        // Logout (h-dashboard #2448): nested groups run
+        // outer-first, so the order is EncryptCookies ->
+        // StartSession -> dual-auth -> conditional CSRF -> rate
+        // limit -> handler. This is the only v1 route with a
+        // session stack; no other route becomes
+        // cookie-authenticatable.
+        route.middleware(EncryptCookies::default()).group(|route| {
+            route.middleware(StartSession).group(|route| {
+                route.middleware(authenticate_api_logout).group(|route| {
+                    route.middleware(require_api_logout_csrf).group(|route| {
+                        route.post("/logout", api::logout).middleware(require_api_rate_limit);
+                    });
+                });
+            });
+        });
+
         route.middleware(Authenticate::via::<ApiTokenGuard>()).group(|route| {
             route.middleware(require_api_rate_limit).group(|route| {
                 // Task 9 of 12: the exempt self-scoped trio a
                 // flagged (`must_change_password`) caller may still
-                // reach — profile, the change itself, logout.
-                route.post("/logout", api::logout);
+                // reach — profile, the change itself, and logout
+                // (in its own stack above).
                 route.get("/me", api::me);
                 route.post("/auth/password/change", api::change_password);
                 // Everything else authenticated — refresh and

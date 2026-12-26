@@ -95,6 +95,13 @@ pub enum ApiErrorCode {
     /// (identity v0.8 sections 8 and 13; task 9 of 12). The
     /// `errors` map names `new_password`.
     PasswordPolicyFailed,
+    /// 419 — a state-changing cookie request failed CSRF
+    /// protection (`PreventRequestForgery`): only the
+    /// session-closing branch of `POST /api/v1/logout`
+    /// (h-dashboard #2448) can answer it. A rust-health local
+    /// addition; the shared contracts document no cookie branch
+    /// yet (recorded gap).
+    CsrfTokenMismatch,
 }
 
 impl ApiErrorCode {
@@ -120,10 +127,11 @@ impl ApiErrorCode {
             Self::ScopeOutOfAuthority => "SCOPE_OUT_OF_AUTHORITY",
             Self::CurrentPasswordInvalid => "CURRENT_PASSWORD_INVALID",
             Self::PasswordPolicyFailed => "PASSWORD_POLICY_FAILED",
+            Self::CsrfTokenMismatch => "CSRF_TOKEN_MISMATCH",
         }
     }
 
-    pub const fn status(self) -> StatusCode {
+    pub fn status(self) -> StatusCode {
         match self {
             Self::AuthInvalidCredentials | Self::AuthUnauthenticated => StatusCode::UNAUTHORIZED,
             Self::AuthForbidden => StatusCode::FORBIDDEN,
@@ -139,6 +147,9 @@ impl ApiErrorCode {
             Self::RoleAssignmentConflict => StatusCode::CONFLICT,
             Self::ScopeRequired | Self::ScopeInvalid => StatusCode::UNPROCESSABLE_ENTITY,
             Self::CurrentPasswordInvalid | Self::PasswordPolicyFailed => StatusCode::UNPROCESSABLE_ENTITY,
+            // 419 (Laravel's "page expired") has no named
+            // `StatusCode` constant.
+            Self::CsrfTokenMismatch => StatusCode::from_u16(419).expect("419 is a valid status code"),
         }
     }
 
@@ -166,6 +177,7 @@ impl ApiErrorCode {
             Self::ScopeOutOfAuthority => "محدوده درخواستی از اختیار شما فراتر است.",
             Self::CurrentPasswordInvalid => "رمز عبور فعلی اشتباه است.",
             Self::PasswordPolicyFailed => "رمز عبور جدید سیاست رمز عبور را رعایت نمی‌کند.",
+            Self::CsrfTokenMismatch => "توکن امنیتی معتبر نیست. صفحه را تازه‌سازی و دوباره تلاش کنید.",
         }
     }
 
@@ -180,6 +192,10 @@ impl ApiErrorCode {
             StatusCode::FORBIDDEN => Self::AuthForbidden,
             StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED => Self::ResourceNotFound,
             StatusCode::UNPROCESSABLE_ENTITY => Self::ValidationFailed,
+            // `PreventRequestForgery`'s 419 (the logout cookie
+            // branch) keeps its own code instead of rendering as
+            // a validation failure.
+            status if status.as_u16() == 419 => Self::CsrfTokenMismatch,
             StatusCode::TOO_MANY_REQUESTS => Self::RateLimited,
             StatusCode::BAD_REQUEST => Self::TokenRefreshTooEarly,
             StatusCode::CONFLICT => Self::Conflict,
@@ -455,6 +471,7 @@ mod tests {
             (ApiErrorCode::ScopeOutOfAuthority, 403, "SCOPE_OUT_OF_AUTHORITY"),
             (ApiErrorCode::CurrentPasswordInvalid, 422, "CURRENT_PASSWORD_INVALID"),
             (ApiErrorCode::PasswordPolicyFailed, 422, "PASSWORD_POLICY_FAILED"),
+            (ApiErrorCode::CsrfTokenMismatch, 419, "CSRF_TOKEN_MISMATCH"),
         ];
         for (code, status, name) in cases {
             assert_eq!(code.status().as_u16(), status, "{name}");
@@ -476,6 +493,10 @@ mod tests {
         assert_eq!(
             ApiErrorCode::for_status(StatusCode::SERVICE_UNAVAILABLE),
             ApiErrorCode::ServerError
+        );
+        assert_eq!(
+            ApiErrorCode::for_status(StatusCode::from_u16(419).expect("419 is a valid status code")),
+            ApiErrorCode::CsrfTokenMismatch
         );
     }
 

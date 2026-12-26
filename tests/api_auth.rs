@@ -56,6 +56,27 @@ async fn login(app: &Application, n_code: &str, password: &str) -> TestResponse 
         .await
 }
 
+/// A real web login, for the cookie branch of the API logout
+/// (#2448): the response carries the session (and XSRF) cookies
+/// a browser would send back.
+async fn web_login(app: &Application, n_code: &str) -> TestResponse {
+    let response = app
+        .post("/login")
+        .form([("n_code", n_code), ("password", "password")])
+        .await;
+    response.assert_redirect_to("/");
+    response
+}
+
+/// How many activity rows of one type exist for a user.
+async fn activity_count(user_id: i64, activity_type: &str) -> laravel::Result<u64> {
+    db::table("activity_logs")
+        .filter(col("user_id").eq(user_id))
+        .filter(col("type").eq(activity_type))
+        .count()
+        .await
+}
+
 fn token_of(response: &TestResponse) -> String {
     response.assert_status(200);
     response.json()["token"]
@@ -334,8 +355,10 @@ async fn logout_revokes_the_current_family_but_not_other_families(app: Applicati
 
     let response = app.post("/api/v1/logout").token(&first).await;
     response.assert_status(200);
-    // Clear-Site-Data is web-logout only; the native API client has
-    // no browser site data to clear.
+    // Clear-Site-Data is for the web logout and the API cookie
+    // branch (#2448) only; a Bearer-only logout sends none,
+    // because the native API client has no browser site data to
+    // clear.
     response.assert_header_missing("clear-site-data");
     assert_eq!(response.json(), json!({ "message": "با موفقیت خارج شدید." }));
 
@@ -394,6 +417,220 @@ async fn logout_kills_a_live_refresh_successor_in_the_same_family(app: Applicati
     // The other family of the same user still works.
     app.get("/api/v1/me").token(&other_family).await.assert_ok();
     assert!(stored_token(&other_family).await?.revoked_at.is_none());
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn cookie_logout_closes_the_web_session(app: Application) -> laravel::Result<()> {
+    // Upstream-sync follow-up (#2448): with only the web session
+    // cookie, POST /api/v1/logout runs the web logout sequence
+    // and answers our usual 200 {message} plus
+    // Clear-Site-Data: "cache" (upstream answers 204; the shape
+    // is kept deliberately). The test client marks requests
+    // same-origin, so CSRF passes.
+    let user = seed_user().await?;
+    let session = web_login(&app, "0012345679").await;
+    app.get("/").with_cookies_from(&session).await.assert_ok();
+
+    let response = app.post("/api/v1/logout").with_cookies_from(&session).await;
+    response.assert_status(200);
+    response.assert_header("clear-site-data", "\"cache\"");
+    // The cookie branch counts in the same 60-a-minute per-user
+    // budget as the Bearer branch.
+    response.assert_header("x-ratelimit-limit", "60");
+    assert_eq!(response.json(), json!({ "message": "با موفقیت خارج شدید." }));
+
+    // The session is really closed server-side: the cookies the
+    // logout response set no longer sign anyone in, and neither
+    // does replaying the pre-logout session cookie.
+    app.get("/")
+        .with_cookies_from(&response)
+        .await
+        .assert_redirect_to("/login");
+    app.get("/")
+        .with_cookies_from(&session)
+        .await
+        .assert_redirect_to("/login");
+    app.get("/login")
+        .with_cookies_from(&response)
+        .await
+        .assert_ok()
+        .assert_inertia()
+        .component("auth/Login");
+
+    // Exactly one logout activity row for the account.
+    assert_eq!(activity_count(user.id, "logout").await?, 1);
+
+    // The cookie does not authenticate any other v1 route: the
+    // session stack is mounted on logout only.
+    let session = web_login(&app, "0012345679").await;
+    let me = app.get("/api/v1/me").with_cookies_from(&session).await;
+    assert_envelope(&me, 401, "AUTH_UNAUTHENTICATED");
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn cookie_logout_requires_csrf_proof(app: Application) -> laravel::Result<()> {
+    // A cross-site cookie logout with no CSRF token is a 419 in
+    // the ADR-2 envelope and the session stays alive; the same
+    // cross-site request carrying the session's CSRF token (the
+    // decrypted XSRF-TOKEN cookie value, sent as X-CSRF-TOKEN)
+    // succeeds.
+    let user = seed_user().await?;
+    let session = web_login(&app, "0012345679").await;
+
+    let refused = app
+        .post("/api/v1/logout")
+        .with_cookies_from(&session)
+        .header("sec-fetch-site", "cross-site")
+        .await;
+    assert_envelope(&refused, 419, "CSRF_TOKEN_MISMATCH");
+    refused.assert_header_missing("clear-site-data");
+
+    // Still signed in, and no logout was logged.
+    app.get("/").with_cookies_from(&session).await.assert_ok();
+    assert_eq!(activity_count(user.id, "logout").await?, 0);
+
+    let csrf_token = session
+        .cookie("XSRF-TOKEN")
+        .expect("the web login sets the XSRF-TOKEN cookie");
+    let response = app
+        .post("/api/v1/logout")
+        .with_cookies_from(&session)
+        .header("sec-fetch-site", "cross-site")
+        .header("x-csrf-token", csrf_token)
+        .await;
+    response.assert_status(200);
+    response.assert_header("clear-site-data", "\"cache\"");
+    app.get("/")
+        .with_cookies_from(&response)
+        .await
+        .assert_redirect_to("/login");
+    assert_eq!(activity_count(user.id, "logout").await?, 1);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn bearer_and_cookie_logout_closes_both(app: Application) -> laravel::Result<()> {
+    // Combined: a valid Bearer takes precedence for the token
+    // family and the web session is closed too, header included,
+    // with one activity row for the (single) account. Because a
+    // session will be closed, CSRF proof is required even with a
+    // valid Bearer: a cross-site attempt is a 419 that revokes
+    // nothing and leaves the session alive.
+    let user = seed_user().await?;
+    let token = token_of(&login(&app, "0012345679", "password").await);
+    let other_family = token_of(&login(&app, "0012345679", "password").await);
+    let session = web_login(&app, "0012345679").await;
+
+    let refused = app
+        .post("/api/v1/logout")
+        .token(&token)
+        .with_cookies_from(&session)
+        .header("sec-fetch-site", "cross-site")
+        .await;
+    assert_envelope(&refused, 419, "CSRF_TOKEN_MISMATCH");
+    app.get("/api/v1/me").token(&token).await.assert_ok();
+    app.get("/").with_cookies_from(&session).await.assert_ok();
+
+    let response = app
+        .post("/api/v1/logout")
+        .token(&token)
+        .with_cookies_from(&session)
+        .await;
+    response.assert_status(200);
+    response.assert_header("clear-site-data", "\"cache\"");
+    assert_eq!(response.json(), json!({ "message": "با موفقیت خارج شدید." }));
+
+    // Family revoked, other family untouched, session closed.
+    let me = app.get("/api/v1/me").token(&token).await;
+    assert_envelope(&me, 401, "AUTH_UNAUTHENTICATED");
+    app.get("/api/v1/me").token(&other_family).await.assert_ok();
+    app.get("/")
+        .with_cookies_from(&response)
+        .await
+        .assert_redirect_to("/login");
+    assert_eq!(activity_count(user.id, "logout").await?, 1);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn bearer_and_cookie_of_different_accounts_both_close(app: Application) -> laravel::Result<()> {
+    // The Bearer and the session may belong to different
+    // accounts: both credentials are terminated and each
+    // account gets its own logout activity row, so neither
+    // termination is unattributed.
+    let token_user = seed_user().await?;
+    let session_user = make_user().await?;
+    let token = token_of(&login(&app, "0012345679", "password").await);
+    let session = web_login(&app, &session_user.n_code).await;
+
+    let response = app
+        .post("/api/v1/logout")
+        .token(&token)
+        .with_cookies_from(&session)
+        .await;
+    response.assert_status(200);
+    response.assert_header("clear-site-data", "\"cache\"");
+
+    let me = app.get("/api/v1/me").token(&token).await;
+    assert_envelope(&me, 401, "AUTH_UNAUTHENTICATED");
+    app.get("/")
+        .with_cookies_from(&response)
+        .await
+        .assert_redirect_to("/login");
+    assert_eq!(activity_count(token_user.id, "logout").await?, 1);
+    assert_eq!(activity_count(session_user.id, "logout").await?, 1);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn logout_without_a_valid_credential_is_the_generic_401(app: Application) -> laravel::Result<()> {
+    // No credential, an invalid session cookie, and a
+    // soft-deleted session user are the same generic 401 with
+    // no Clear-Site-Data; an invalid Bearer beside a valid
+    // session is also a 401 and does NOT close the session
+    // (credential confusion fails closed).
+    let user = seed_user().await?;
+
+    let response = app.post("/api/v1/logout").await;
+    assert_envelope(&response, 401, "AUTH_UNAUTHENTICATED");
+    response.assert_header_missing("clear-site-data");
+
+    let response = app
+        .post("/api/v1/logout")
+        .cookie("laravel_session", "not-a-real-session")
+        .await;
+    assert_envelope(&response, 401, "AUTH_UNAUTHENTICATED");
+    response.assert_header_missing("clear-site-data");
+
+    let session = web_login(&app, "0012345679").await;
+    let response = app
+        .post("/api/v1/logout")
+        .token("no-such-token")
+        .with_cookies_from(&session)
+        .await;
+    assert_envelope(&response, 401, "AUTH_UNAUTHENTICATED");
+    response.assert_header_missing("clear-site-data");
+    // The session was not closed by the failed Bearer.
+    app.get("/").with_cookies_from(&session).await.assert_ok();
+    assert_eq!(activity_count(user.id, "logout").await?, 0);
+
+    // Soft-deleted after login: the session no longer
+    // authenticates the cookie branch.
+    db::table("users")
+        .filter(col("id").eq(user.id))
+        .update(values! { deleted_at: laravel::now() })
+        .await?;
+    let response = app.post("/api/v1/logout").with_cookies_from(&session).await;
+    assert_envelope(&response, 401, "AUTH_UNAUTHENTICATED");
+    response.assert_header_missing("clear-site-data");
+    assert_eq!(activity_count(user.id, "logout").await?, 0);
 
     Ok(())
 }

@@ -40,7 +40,11 @@
 //! flagged caller's restricted token may still reach (the
 //! middleware in `src/http/middleware/must_change_password.rs`
 //! refuses refresh and every gated route with 403
-//! `PASSWORD_CHANGE_REQUIRED`).
+//! `PASSWORD_CHANGE_REQUIRED`). The upstream-sync follow-up
+//! (h-dashboard #2448) gives `POST /logout` a session-cookie
+//! branch beside the Bearer one — the dual-auth and CSRF
+//! middleware live in `src/http/middleware/api_logout.rs`, and
+//! logout is the only v1 route with a session stack.
 //!
 //! Every error here is raised as `ApiError` (or mapped by
 //! `support::api_error::respond`) so it renders the ADR-2
@@ -49,7 +53,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
-use laravel::auth::Authenticated;
+use laravel::auth::{Auth, Authenticated};
 use laravel::db::{self, Order, col, values};
 use laravel::hash::{self, Password};
 use laravel::model::create;
@@ -62,6 +66,7 @@ use sha2::{Digest, Sha256};
 
 use crate::events::{LoginLockout, UserLoggedIn, UserLoggedOut};
 use crate::http::handlers::auth::{NationalCode, change_password_limit, change_password_throttle_key};
+use crate::http::middleware::CLEAR_SITE_DATA_CACHE;
 use crate::models::{IdempotencyKey, Person, Ticket, Unit, User};
 use crate::support::access;
 use crate::support::api_error::{ApiError, ApiErrorCode};
@@ -257,38 +262,110 @@ fn token_response(issued: api_tokens::IssuedApiToken, must_change_password: bool
     }))
 }
 
-/// `POST /api/v1/logout` — self-scoped, behind the token guard,
-/// no ability gate. Revokes the current token's whole family
-/// (`revoked_at` on every still-active row of its `family_id`,
-/// upstream-sync task 1 of 6 / h-dashboard PR #2399), so a
-/// successor minted by a concurrent refresh does not survive
-/// logout; the user's other families (other logins/devices)
-/// keep working. Answers `200 {message}`. No token at all never
-/// reaches here (the guard's 401); a request authenticated
-/// without a token (the testing `acting_as` bypass) fails closed
-/// with the same 401, because there is no token to revoke.
-pub async fn logout(
-    Authenticated(user): Authenticated<User>,
-    request: Request,
-) -> laravel::Result<Json<serde_json::Value>> {
-    let Some(current) = api_tokens::current() else {
+/// `POST /api/v1/logout` — self-scoped, no ability gate, and
+/// reachable while `must_change_password` is set. Two branches,
+/// resolved by the dual-auth middleware
+/// (`http::middleware::api_logout`), which records them in
+/// `api_tokens::logout_context()`:
+///
+/// - Bearer: revokes the current token's whole family
+///   (`revoked_at` on every still-active row of its `family_id`,
+///   upstream-sync task 1 of 6 / h-dashboard PR #2399), so a
+///   successor minted by a concurrent refresh does not survive
+///   logout; the user's other families (other logins/devices)
+///   keep working. No `Clear-Site-Data` — the native client has
+///   no browser site data to clear.
+/// - Session cookie (upstream-sync follow-up, h-dashboard
+///   #2448): the web logout sequence — `auth.logout()` clears
+///   the session, regenerates the session ID and CSRF token and
+///   invalidates the remember-me cookies — and the response
+///   carries `Clear-Site-Data: "cache"`, like the web logout.
+///   CSRF protection for this branch ran in middleware before
+///   the handler, so reaching here means it passed.
+/// - Both: the family is revoked and the session is closed,
+///   header included, even when the two credentials belong to
+///   different accounts — no live credential of either kind
+///   remains.
+///
+/// Both branches answer the same `200 {message}` (upstream
+/// answers 204; our shape is kept deliberately). The activity
+/// log gets exactly one `logout` row per account whose
+/// credential was terminated: one row when both branches are
+/// the same account, one each when they differ. A request with
+/// neither credential never reaches here (the middleware's
+/// 401); a missing context (route miswiring) fails closed with
+/// the same 401 and terminates nothing.
+pub async fn logout(auth: Auth<User>, request: Request) -> laravel::Result<Response> {
+    let Some(context) = api_tokens::logout_context() else {
         return Err(ApiError::unauthenticated().into_error());
     };
-
-    if api_tokens::revoke_family_on_logout(&user, current.id).await?.is_none() {
+    if context.token_user_id.is_none() && context.session_user_id.is_none() {
         return Err(ApiError::unauthenticated().into_error());
     }
 
-    let logged_out = UserLoggedOut {
-        user_id: user.id,
-        ip: request.ip(),
-        user_agent: request.header("user-agent").map(str::to_string),
-    };
-    if let Err(error) = logged_out.dispatch().await {
-        laravel::report(error);
+    // The recorded session id is re-checked against the guard's
+    // user before anything is terminated, so a context that
+    // disagrees with the session answers the generic 401 with
+    // both credentials untouched.
+    if let Some(session_user_id) = context.session_user_id {
+        let session_user = auth.user().await?;
+        if session_user.is_none_or(|user| user.id != session_user_id || user.deleted_at.is_some()) {
+            return Err(ApiError::unauthenticated().into_error());
+        }
     }
 
-    Ok(Json(json!({ "message": "با موفقیت خارج شدید." })))
+    // Bearer half next, so a family that cannot be revoked
+    // (the token stopped being the caller's) answers the
+    // generic 401 with the session still untouched.
+    if let Some(token_user_id) = context.token_user_id {
+        let Some(current) = api_tokens::current() else {
+            return Err(ApiError::unauthenticated().into_error());
+        };
+        let Some(token_user) = User::query().filter(User::id.eq(token_user_id)).first().await? else {
+            return Err(ApiError::unauthenticated().into_error());
+        };
+        if api_tokens::revoke_family_on_logout(&token_user, current.id)
+            .await?
+            .is_none()
+        {
+            return Err(ApiError::unauthenticated().into_error());
+        }
+    }
+
+    // Session half: `auth` is the session guard (the dual-auth
+    // middleware installs no preset user), so this is the web
+    // logout itself, remember-token rotation included.
+    let closes_session = context.session_user_id.is_some();
+    if closes_session {
+        auth.logout().await?;
+    }
+
+    // One activity row per terminated account, deduplicated
+    // when both branches are the same account; a failing
+    // listener must not turn a completed logout into a 500.
+    let mut logged_out_ids: Vec<i64> = Vec::new();
+    for user_id in [context.token_user_id, context.session_user_id].into_iter().flatten() {
+        if !logged_out_ids.contains(&user_id) {
+            logged_out_ids.push(user_id);
+        }
+    }
+    for user_id in logged_out_ids {
+        let logged_out = UserLoggedOut {
+            user_id,
+            ip: request.ip(),
+            user_agent: request.header("user-agent").map(str::to_string),
+        };
+        if let Err(error) = logged_out.dispatch().await {
+            laravel::report(error);
+        }
+    }
+
+    let response = Response::new(Json(json!({ "message": "با موفقیت خارج شدید." })));
+    Ok(if closes_session {
+        response.with_header("clear-site-data", CLEAR_SITE_DATA_CACHE)
+    } else {
+        response
+    })
 }
 
 /// `POST /api/v1/token/refresh` — self-scoped, behind the token

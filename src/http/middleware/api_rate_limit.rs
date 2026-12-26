@@ -28,6 +28,15 @@
 //! The framework's `Throttle` middleware cannot express that:
 //! it keys by the authenticated user however they authenticated,
 //! so it would count (and eventually 429) token-less requests.
+//!
+//! The one exception is `POST /api/v1/logout` (h-dashboard
+//! #2448): its cookie branch has no token, so the dual-auth
+//! middleware records an `ApiLogoutContext` and this middleware
+//! keys the same 60-a-minute budget on it (Bearer user first,
+//! else the session user) — a cookie logout counts against the
+//! same per-user budget instead of escaping it, and a Bearer
+//! logout counts exactly as before. No other route sets that
+//! context, so nothing else changes.
 
 use laravel::auth::Auth;
 use laravel::http::{Next, middleware};
@@ -43,14 +52,21 @@ pub const API_V1_LIMIT_PER_MINUTE: u32 = 60;
 
 #[middleware]
 pub async fn require_api_rate_limit(auth: Auth<User>, request: Request, next: Next) -> laravel::Result<Response> {
-    if api_tokens::current().is_none() {
-        return Ok(next.run(request).await);
-    }
-    let Some(user) = auth.user().await? else {
+    // Logout (h-dashboard #2448) keys on its recorded branch:
+    // the Bearer user, else the session user, so the cookie
+    // branch shares this budget. Everywhere else the current
+    // token decides, and no token (the `acting_as` bypass)
+    // passes through uncounted, as before.
+    let user_id = match api_tokens::logout_context() {
+        Some(context) => context.rate_limit_user_id(),
+        None if api_tokens::current().is_some() => auth.user().await?.map(|user| user.id),
+        None => None,
+    };
+    let Some(user_id) = user_id else {
         return Ok(next.run(request).await);
     };
 
-    let key = format!("api-v1:user:{}", user.id);
+    let key = format!("api-v1:user:{user_id}");
     let quota = match rate_limit::attempt(&key, Limit::per_minute(API_V1_LIMIT_PER_MINUTE)).await? {
         Ok(quota) => quota,
         // `TooManyAttempts` renders 429 with `Retry-After` and

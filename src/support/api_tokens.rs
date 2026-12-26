@@ -42,6 +42,16 @@
 //! helper), so on such a request [`current`] is `None`. The
 //! ability gate (task 4) fails closed on `None` rather than
 //! treating "authenticated, no token" as allowed.
+//!
+//! `POST /api/v1/logout` is the one v1 route that also accepts the
+//! web session cookie (upstream-sync follow-up, h-dashboard
+//! #2448), so it does not sit behind [`ApiTokenGuard`]: the
+//! dual-auth middleware in `http::middleware::api_logout` resolves
+//! the Bearer token through [`resolve`] here and/or the session
+//! user through the session guard, and records which credentials
+//! were presented as an [`ApiLogoutContext`] in the same hidden
+//! context channel. No other v1 route reads it, and no other v1
+//! route becomes cookie-authenticatable.
 
 use laravel::auth::RequestGuard;
 use laravel::container::singleton;
@@ -83,6 +93,10 @@ pub const REFRESH_WINDOW_MINUTES: i64 = 60;
 /// Hidden context key for the current token. Hidden values stay
 /// out of log lines, unlike `context::add`.
 const CURRENT_TOKEN_KEY: &str = "api.current_token";
+
+/// Hidden context key for the logout branch record
+/// ([`ApiLogoutContext`]), set only on `POST /api/v1/logout`.
+const LOGOUT_CONTEXT_KEY: &str = "api.logout_context";
 
 /// The v1 read ability for the units endpoints (task 8).
 pub const UNITS_READ: &str = "units:read";
@@ -676,6 +690,53 @@ pub fn current() -> Option<CurrentApiToken> {
     laravel::context::get_hidden(CURRENT_TOKEN_KEY)
 }
 
+/// Store the token that authenticated the current request for
+/// [`current`]. Called by [`ApiTokenGuard`] and by the logout
+/// dual-auth middleware (`http::middleware::api_logout`), which
+/// resolves the Bearer half itself instead of running the guard.
+pub fn set_current(current: &CurrentApiToken) {
+    laravel::context::add_hidden(CURRENT_TOKEN_KEY, current);
+}
+
+/// Which credentials authenticated a `POST /api/v1/logout`
+/// request (h-dashboard #2448): the Bearer token's user, the web
+/// session's user, or both — the two may be different accounts.
+/// At least one is set on a request that reaches the handler;
+/// both `None` is the testing `acting_as` bypass (a preset user
+/// with neither credential), which the handler and the rate
+/// limit keep failing closed on, exactly as before the cookie
+/// branch existed. Ids only, never a token or a cookie value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiLogoutContext {
+    pub token_user_id: Option<i64>,
+    pub session_user_id: Option<i64>,
+}
+
+impl ApiLogoutContext {
+    /// The user whose 60-a-minute budget this logout counts
+    /// against: the Bearer user when a token was presented (the
+    /// Bearer branch keeps counting exactly as before), else the
+    /// session user, so a cookie logout shares the same per-user
+    /// budget instead of escaping it.
+    pub fn rate_limit_user_id(&self) -> Option<i64> {
+        self.token_user_id.or(self.session_user_id)
+    }
+}
+
+/// Record the logout branch for [`logout_context`]. Called only
+/// by the logout dual-auth middleware.
+pub fn set_logout_context(context: &ApiLogoutContext) {
+    laravel::context::add_hidden(LOGOUT_CONTEXT_KEY, context);
+}
+
+/// The logout branch recorded for the current request, or `None`
+/// on every route except `POST /api/v1/logout` (and there only
+/// when the dual-auth middleware ran). Call only inside a
+/// request context.
+pub fn logout_context() -> Option<ApiLogoutContext> {
+    laravel::context::get_hidden(LOGOUT_CONTEXT_KEY)
+}
+
 /// The bearer-token request guard for `/api/v1`, mounted with
 /// `Authenticate::via::<ApiTokenGuard>()`. A missing, malformed,
 /// unknown, expired or revoked token — or one whose user is
@@ -699,7 +760,7 @@ impl RequestGuard for ApiTokenGuard {
             return Ok(None);
         };
 
-        laravel::context::add_hidden(CURRENT_TOKEN_KEY, &resolved.current);
+        set_current(&resolved.current);
 
         Ok(Some(resolved.user))
     }

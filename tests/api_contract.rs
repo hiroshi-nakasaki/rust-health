@@ -374,11 +374,28 @@ fn every_operation_declares_its_access() {
                     abilities.is_none() && permissions.is_none(),
                     "{method} {path} is self-scoped but names abilities/permissions"
                 );
-                assert_eq!(security.len(), 1, "{method} {path} needs the bearer token");
-                assert!(
-                    get(&security[0], "bearerAuth").is_some(),
-                    "{method} {path} uses bearerAuth"
-                );
+                if (method.as_str(), path.as_str()) == ("post", "/api/v1/logout") {
+                    // Logout (#2448) is the one self-scoped
+                    // operation with a second credential: Bearer
+                    // or the web session cookie, never both
+                    // required (each alternative is its own
+                    // security requirement object).
+                    assert_eq!(security.len(), 2, "{method} {path} names both credentials");
+                    assert!(
+                        get(&security[0], "bearerAuth").is_some(),
+                        "{method} {path} uses bearerAuth"
+                    );
+                    assert!(
+                        get(&security[1], "sessionCookie").is_some(),
+                        "{method} {path} uses sessionCookie"
+                    );
+                } else {
+                    assert_eq!(security.len(), 1, "{method} {path} needs the bearer token");
+                    assert!(
+                        get(&security[0], "bearerAuth").is_some(),
+                        "{method} {path} uses bearerAuth"
+                    );
+                }
             }
             Some(other) => panic!("{method} {path} has unknown x-access {other}"),
             None => {
@@ -580,7 +597,8 @@ fn the_error_code_enum_is_the_closed_list() {
     // — not in the shared contracts yet), the six access-
     // control section-10 codes and the two identity section-13
     // codes (CURRENT_PASSWORD_INVALID, PASSWORD_POLICY_FAILED,
-    // task 9 of 12). The shared contract's
+    // task 9 of 12) and CSRF_TOKEN_MISMATCH (419, the logout
+    // cookie branch, #2448). The shared contract's
     // ACCESS_DENIED is deliberately not a separate code here (it
     // maps to AUTH_FORBIDDEN) and DELEGATION_NOT_ALLOWED /
     // DELEGATION_EXPIRED are deferred with general delegation, so
@@ -606,6 +624,7 @@ fn the_error_code_enum_is_the_closed_list() {
         "SCOPE_OUT_OF_AUTHORITY",
         "CURRENT_PASSWORD_INVALID",
         "PASSWORD_POLICY_FAILED",
+        "CSRF_TOKEN_MISMATCH",
     ]
     .iter()
     .map(|code| code.to_string())
@@ -636,6 +655,7 @@ fn the_error_code_enum_is_the_closed_list() {
         ApiErrorCode::ScopeOutOfAuthority,
         ApiErrorCode::CurrentPasswordInvalid,
         ApiErrorCode::PasswordPolicyFailed,
+        ApiErrorCode::CsrfTokenMismatch,
     ]
     .iter()
     .map(|code| code.as_str().to_string())
@@ -656,6 +676,7 @@ fn the_error_code_enum_is_the_closed_list() {
         (ApiErrorCode::ScopeOutOfAuthority, 403),
         (ApiErrorCode::CurrentPasswordInvalid, 422),
         (ApiErrorCode::PasswordPolicyFailed, 422),
+        (ApiErrorCode::CsrfTokenMismatch, 419),
     ] {
         assert_eq!(code.status().as_u16(), status, "{}", code.as_str());
     }
@@ -834,6 +855,38 @@ fn every_429_documents_retry_after() {
             assert!(
                 get(headers, "Retry-After").is_some(),
                 "{method} {path} 429 carries Retry-After"
+            );
+        }
+    }
+}
+
+#[test]
+fn logout_documents_the_cookie_branch() {
+    // #2448: logout is the one operation with a 419 (CSRF on the
+    // session-closing branch) and a Clear-Site-Data response
+    // header, and the sessionCookie scheme exists beside
+    // bearerAuth. No other operation may grow either.
+    let spec = spec();
+    let schemes = required(required(&spec, "components"), "securitySchemes");
+    assert!(get(schemes, "bearerAuth").is_some(), "bearerAuth scheme");
+    let session_cookie = required(schemes, "sessionCookie");
+    assert_eq!(required(session_cookie, "type").as_str(), Some("apiKey"));
+    assert_eq!(required(session_cookie, "in").as_str(), Some("cookie"));
+
+    for (method, path, operation) in operations(&spec) {
+        let responses = required(&operation, "responses");
+        let is_logout = (method.as_str(), path.as_str()) == ("post", "/api/v1/logout");
+        assert_eq!(
+            get(responses, "419").is_some(),
+            is_logout,
+            "{method} {path} documents 419 iff it is logout"
+        );
+        if is_logout {
+            let ok = required(responses, "200");
+            let headers = required(ok, "headers");
+            assert!(
+                get(headers, "Clear-Site-Data").is_some(),
+                "logout 200 documents Clear-Site-Data"
             );
         }
     }
