@@ -1,4 +1,4 @@
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 
 // Units section, step 3 of 11: link persons to their unit.
 //
@@ -8,7 +8,7 @@ use laravel::db::AnyTransaction;
 // is built that way from the start — nullable `u_id` with the FK —
 // so no backfill or second migration is needed (units plan,
 // decision 2). Forward-only: the earlier migrations are untouched.
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.schema()
         .alter("persons", |table| {
             table

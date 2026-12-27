@@ -73,7 +73,7 @@
 //! both branches where upstream answers 204.
 
 use laravel::auth::Auth;
-use laravel::http::middleware::PreventRequestForgery;
+use laravel::http::middleware::{PreventRequestForgery, TokenMismatch};
 use laravel::http::{Next, middleware};
 use laravel::prelude::*;
 
@@ -136,11 +136,23 @@ pub async fn authenticate_api_logout(auth: Auth<User>, request: Request, next: N
 /// (cookie-only and combined), and passes Bearer-only requests
 /// through untouched. A 419 here means nothing was revoked and
 /// the session is still alive.
+///
+/// Since laravel-rust 0.3 the framework raises a 403
+/// `TokenMismatch` (with an `X-CSRF-Error` header) instead of
+/// 419. The published v1 contract pins 419
+/// `CSRF_TOKEN_MISMATCH` for this branch, so the framework
+/// error is translated here — at the one place it can arise
+/// under `/api/v1` — and the envelope, status and OpenAPI stay
+/// exactly as before. Web (non-API) CSRF failures keep the
+/// framework's new 403.
 #[middleware]
 pub async fn require_api_logout_csrf(request: Request, next: Next) -> laravel::Result<Response> {
     let closes_session = api_tokens::logout_context().is_some_and(|context| context.session_user_id.is_some());
     if closes_session {
-        PreventRequestForgery::new().handle(request, next).await
+        match PreventRequestForgery::new().handle(request, next).await {
+            Err(error) if error.is::<TokenMismatch>() => Err(ApiError::csrf_token_mismatch().into_error()),
+            result => result,
+        }
     } else {
         Ok(next.run(request).await)
     }

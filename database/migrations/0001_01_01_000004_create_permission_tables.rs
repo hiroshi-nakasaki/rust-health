@@ -1,4 +1,4 @@
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 
 // Spatie roles/permissions tables (spatie/laravel-permission-rust).
 //
@@ -10,7 +10,7 @@ use laravel::db::AnyTransaction;
 // PHP's tables also carry a nullable `label` column that the Rust models
 // do not map, so it is added here for a shared database: PHP seeders
 // write it, and a Rust-only database simply leaves it NULL.
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     spatie_permission::migrate(tx).await?;
 
     tx.schema()

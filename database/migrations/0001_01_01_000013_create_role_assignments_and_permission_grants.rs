@@ -1,4 +1,4 @@
-use laravel::db::{AnyTransaction, Driver};
+use laravel::db::{Transaction, Driver};
 
 // User/role management, task 7 of 12: the event-sourced
 // assignment/grant records behind `POST
@@ -31,7 +31,7 @@ use laravel::db::{AnyTransaction, Driver};
 // falls back to a plain index and the service's locked checks
 // keep the invariant, like `user_units` (migration 000009).
 // Forward-only, like every migration here.
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.schema()
         .create("role_assignments", |table| {
             table.id();

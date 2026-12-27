@@ -1,4 +1,4 @@
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 
 // Units section, step 1 of 11: the four unit tables — `unit_types`,
 // `unit_type_relationships`, `regions`, and `units` — mirroring
@@ -12,7 +12,7 @@ use laravel::db::AnyTransaction;
 // (`is_active`, `parent_id`) index come from h-dashboard's 2026_07_29
 // migrations and are included here so the recursive-CTE descendant
 // queries use them from the start.
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.schema()
         .create("unit_types", |table| {
             table.id();

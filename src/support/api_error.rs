@@ -192,9 +192,10 @@ impl ApiErrorCode {
             StatusCode::FORBIDDEN => Self::AuthForbidden,
             StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED => Self::ResourceNotFound,
             StatusCode::UNPROCESSABLE_ENTITY => Self::ValidationFailed,
-            // `PreventRequestForgery`'s 419 (the logout cookie
-            // branch) keeps its own code instead of rendering as
-            // a validation failure.
+            // A 419 (the logout cookie branch's CSRF refusal,
+            // translated from the framework's 403 `TokenMismatch`
+            // since laravel-rust 0.3) keeps its own code instead
+            // of rendering as a validation failure.
             status if status.as_u16() == 419 => Self::CsrfTokenMismatch,
             StatusCode::TOO_MANY_REQUESTS => Self::RateLimited,
             StatusCode::BAD_REQUEST => Self::TokenRefreshTooEarly,
@@ -245,6 +246,16 @@ impl ApiError {
 
     pub fn token_refresh_too_early() -> Self {
         Self::new(ApiErrorCode::TokenRefreshTooEarly)
+    }
+
+    /// The 419 CSRF refusal for the session-closing branch of
+    /// `POST /api/v1/logout`. Since laravel-rust 0.3 the
+    /// framework's `PreventRequestForgery` raises a 403
+    /// `TokenMismatch`; the logout middleware translates it to
+    /// this error so the published v1 contract (419
+    /// `CSRF_TOKEN_MISMATCH`, OpenAPI) is unchanged.
+    pub fn csrf_token_mismatch() -> Self {
+        Self::new(ApiErrorCode::CsrfTokenMismatch)
     }
 
     pub fn conflict() -> Self {

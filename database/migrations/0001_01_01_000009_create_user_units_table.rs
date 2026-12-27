@@ -1,4 +1,4 @@
-use laravel::db::{AnyTransaction, Driver};
+use laravel::db::{Transaction, Driver};
 
 // Units section, step 7 of 11: the `user_units` pivot — which units
 // a user belongs to, and which one is their primary unit.
@@ -17,7 +17,7 @@ use laravel::db::{AnyTransaction, Driver};
 // MySQL/MariaDB, which have no partial indexes, it falls back to a
 // plain index and the `setPrimaryUnit` write path still keeps the
 // invariant. Forward-only: the earlier migrations are untouched.
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.schema()
         .create("user_units", |table| {
             table.id();

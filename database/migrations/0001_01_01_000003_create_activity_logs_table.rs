@@ -1,4 +1,4 @@
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 
 // Activity log for auth events (login, logout, password change),
 // mirroring h-dashboard's `activity_logs` table and
@@ -6,7 +6,7 @@ use laravel::db::AnyTransaction;
 // user agent. `user_id` is nullable with ON DELETE SET NULL so the
 // trail survives a deleted account, and no credentials or national
 // codes are ever stored here — only the action that happened.
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.schema()
         .create("activity_logs", |table| {
             table.id();

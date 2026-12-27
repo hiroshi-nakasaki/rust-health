@@ -1,4 +1,4 @@
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 
 // Authentication tables for rust-health.
 //
@@ -7,7 +7,7 @@ use laravel::db::AnyTransaction;
 // database yet, so the skeleton's placeholder users table (name/email)
 // is replaced here in place instead of a new forward migration.
 // `persons` is created first because `users.n_code` references it.
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.schema()
         .create("persons", |table| {
             table.id();

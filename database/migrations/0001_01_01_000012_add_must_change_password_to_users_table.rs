@@ -1,4 +1,4 @@
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 
 // User/role management, task 3 of 12: `users.must_change_password`.
 //
@@ -13,7 +13,7 @@ use laravel::db::AnyTransaction;
 // login behavior yet. Existing rows default to `false`: their
 // passwords were chosen by their owners, not handed over.
 // Forward-only, like every migration here.
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.schema()
         .alter("users", |table| {
             table.boolean("must_change_password").default(false);

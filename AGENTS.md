@@ -51,7 +51,7 @@ Status checklists in `README.md`.
 
 ## Post-auth phase: roles and permissions (done)
 
-Implemented with `spatie-laravel-permission` 0.1.2 (guard `web`, teams
+Implemented with `spatie-laravel-permission` 0.1.5 (0.1.2 until the Laravel Rust 0.3 step) (guard `web`, teams
 off), mapping h-dashboard's PHP seeders 1:1 — 18 permissions, 4 roles
 (`database/seeders/permissions.rs`, run with
 `laravel db:seed --seeder=permissions`). Helpers in
@@ -1813,3 +1813,54 @@ green, clippy/fmt/frontend clean, 14 migrations applied from
 scratch on local Postgres. Tickets stay paused; no tickets files
 in this commit. Next steps are separate tasks: 0.3 (sqlx removal,
 CSRF 403), 0.4 (validation syntax), 0.5 (localization, DB retry).
+
+## Laravel Rust stepwise upgrade, step 2 of 4 (0.3)
+
+Step 2 of 4 done 2026-12-27: `laravel-rust` `"0.2"` (0.2.0) ->
+`"0.3"` (0.3.0) in `Cargo.toml` + `Cargo.lock`, with Hiroshi's
+explicit approval after a security warning. Breaking changes
+applied: (1) sqlx removal / unified DB API — `AnyTransaction` ->
+`Transaction` in the 12 migration files that used it (000000,
+000003-000013; cache/jobs migrations were already clean),
+including the tickets migration 000011 as a mechanical rename
+only (no schema/behavior change; tickets stay paused, no other
+tickets file touched). No `AnyConnection`/`AnyRow`/`AnyQuery`,
+`db::sqlx`, `connection_for`/`default_connection_for`,
+`AssertSqlSafe` or `sqlx::Error` usage existed. (2) CSRF:
+`PreventRequestForgery` now raises 403 `TokenMismatch` with an
+`X-CSRF-Error: token-mismatch` header instead of 419. The
+published v1 contract pins 419 `CSRF_TOKEN_MISMATCH` for the
+cookie branch of `POST /api/v1/logout`, so
+`require_api_logout_csrf` (`src/http/middleware/api_logout.rs`)
+catches the framework `TokenMismatch` and translates it to
+`ApiError::csrf_token_mismatch()` — status, code, ADR-2
+envelope, OpenAPI and PLANNED=0 unchanged, and no
+`X-CSRF-Error` header on the API response. Web (non-API) CSRF
+failures now get the framework 403 + header: a forced
+framework change; the shared contracts (f4a3254) are silent on
+CSRF status, recorded as an explicit gap/decision.
+`spatie-laravel-permission` 0.1.2 does not compile on 0.3 (it
+imports the removed `AnyTransaction`; same for 0.1.3/0.1.4), so
+it moved to 0.1.5, the first 0.3-compatible release (requires
+laravel-rust >=0.3 and `spatie-laravel-package-tools` >=0.1.8;
+lock holds package-tools 0.1.8). Its 0.1.3/0.1.4 additions
+(`PermissionTo` ability, `PhpPermissionCache`, `HasRoles`
+trait) are opt-in and unused here. Same spatie guard as 0.2: a
+plain `cargo update -p laravel-rust` resolved a second,
+latest laravel-rust (0.6.0) for spatie — pinned back with
+`cargo update -p laravel-rust@0.6.0 --precise 0.3.0` so exactly
+one framework version (0.3.0) is in the tree. Lockfile: laravel
+family 0.2.0 -> 0.3.0, sqlx family removed, `tokio-postgres`
+0.7.19 in. 0.3 behavior notes checked: untyped Postgres
+parameters (no raw `concat('%', $n, '%')` pattern in the code;
+searches use the typed query builder `.contains()`, no casts
+needed, tests green), API JSON 404/405 (existing api fallback
+kept — it still takes precedence — and the envelope rewrite
+preserves `RESOURCE_NOT_FOUND` for unknown v1 routes and 405s;
+contract test green), fallbacks now GET/HEAD only (no
+`without_middleware` workaround existed to remove), idle
+connections closed after 75s and huge-JSON 413 (noted only, no
+contract change). 360 tests green, clippy/fmt/frontend clean,
+14 migrations applied from scratch on local Postgres (35
+tables). Next steps are separate tasks: 0.4 (validation
+syntax), 0.5 (localization, DB retry).

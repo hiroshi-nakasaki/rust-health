@@ -1,4 +1,4 @@
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 
 // API-first phase, task 2 of 12: the `api_tokens` table — the data
 // layer for the hand-built bearer-token system (Laravel Rust 0.1.4
@@ -18,7 +18,7 @@ use laravel::db::AnyTransaction;
 // and `revoked_at` start NULL. Deleting a user cascades to their
 // tokens. Forward-only, like every migration here — the framework
 // has no `down`/rollback; `migrate:fresh` is the local reset.
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.schema()
         .create("api_tokens", |table| {
             table.id();

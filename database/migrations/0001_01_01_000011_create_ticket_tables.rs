@@ -1,4 +1,4 @@
-use laravel::db::{AnyTransaction, col};
+use laravel::db::{Transaction, col};
 
 // Tickets section, task 1 of 14: the ticket data layer — `tickets`,
 // `task_activities`, `attachments`, `ticket_comments`,
@@ -32,7 +32,7 @@ use laravel::db::{AnyTransaction, col};
 //
 // Forward-only, like every migration here — the framework has no
 // `down`/rollback; `migrate:fresh` is the local reset.
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.schema()
         .create("tickets", |table| {
             table.id();

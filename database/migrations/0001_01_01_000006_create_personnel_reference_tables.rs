@@ -1,4 +1,4 @@
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 
 // Personnel section, step 2 of 10: the four small reference tables
 // h-dashboard keeps per person — tahsils (education), estekhdams
@@ -18,7 +18,7 @@ use laravel::db::AnyTransaction;
 // already match h-dashboard: restrict on delete, cascade on update.
 // Indexes on the four columns match h-dashboard's
 // 2026_08_06_000001_add_indexes_to_persons_foreign_keys.php.
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.schema()
         .create("tahsils", |table| {
             table.id();

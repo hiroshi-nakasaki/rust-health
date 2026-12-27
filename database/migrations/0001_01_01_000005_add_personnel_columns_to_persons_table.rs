@@ -1,4 +1,4 @@
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 
 // Personnel section, step 1 of 10: extend `persons` with the HR fields
 // h-dashboard keeps per person — phone (issue #738), birth/hire dates
@@ -8,7 +8,7 @@ use laravel::db::AnyTransaction;
 // later. Model and factory updates are step 3 of the plan, not this
 // migration. `status` has no DB CHECK, like h-dashboard — the values
 // (active | inactive | retired) are validated at the app layer.
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.schema()
         .alter("persons", |table| {
             table.string("phone").length(20).nullable();
