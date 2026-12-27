@@ -116,3 +116,73 @@ jobs:
                       !build/api-client-dart/tool/smoke
                   if-no-files-found: error
                   retention-days: 14
+
+    docker-smoke:
+        name: Docker smoke
+        runs-on: ubuntu-latest
+        timeout-minutes: 45
+        steps:
+            - uses: actions/checkout@v7
+
+            # Throwaway .env for this runner only: ci-only passwords,
+            # no real secret ever enters CI. APP_KEY is generated
+            # below, after the image build, exactly like the README
+            # install guide (step 4).
+            - name: Prepare throwaway .env
+              run: |
+                  cp .env.example .env
+                  sed -i "s|^DB_PASSWORD=.*|DB_PASSWORD=ci-smoke-only|" .env
+                  sed -i "s|^REDIS_PASSWORD=.*|REDIS_PASSWORD=ci-smoke-only|" .env
+
+            - name: Build the stack
+              run: docker compose build
+
+            - name: Generate APP_KEY into .env
+              run: |
+                  key="$(docker compose run --rm --no-deps app ./rust-health key:generate --show | grep -oE 'base64:[A-Za-z0-9+/=]+' | head -n 1)"
+                  test -n "$key"
+                  sed -i "s|^APP_KEY=.*|APP_KEY=$key|" .env
+                  grep -q '^APP_KEY=base64:' .env
+
+            - name: Start the stack
+              run: docker compose up -d
+
+            - name: Migrate and seed
+              run: |
+                  docker compose exec -T app ./rust-health migrate --force
+                  docker compose exec -T app ./rust-health db:seed --force
+
+            # Through nginx on 127.0.0.1:80, like a real install:
+            # a guest at / is redirected to /login (302) and the
+            # public API health endpoint answers.
+            - name: Smoke checks
+              run: |
+                  for i in $(seq 1 30); do
+                      if curl -sf http://127.0.0.1/api/v1/health; then
+                          break
+                      fi
+                      if [ "$i" = "30" ]; then
+                          echo "health endpoint did not come up"
+                          exit 1
+                      fi
+                      sleep 2
+                  done
+                  echo
+                  code="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1/)"
+                  location="$(curl -s -o /dev/null -w '%{redirect_url}' http://127.0.0.1/)"
+                  echo "GET / -> $code $location"
+                  test "$code" = "302"
+                  case "$location" in
+                      */login) ;;
+                      *) echo "expected redirect to /login"; exit 1 ;;
+                  esac
+
+            - name: Logs on failure
+              if: failure()
+              run: |
+                  docker compose ps -a
+                  docker compose logs --no-color
+
+            - name: Tear down
+              if: always()
+              run: docker compose down -v
