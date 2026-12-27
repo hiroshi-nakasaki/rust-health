@@ -28,12 +28,14 @@ FROM rust:1-bookworm AS builder
 WORKDIR /app
 
 COPY Cargo.toml Cargo.lock ./
-RUN cargo fetch --locked
-
+# src/ must be present before `cargo fetch`: Cargo.toml declares
+# [lib] name = "app", so cargo refuses to parse the manifest
+# without src/lib.rs (found by the CI Docker smoke job).
 COPY src ./src
 COPY database ./database
 COPY build.rs ./
 COPY .cargo ./.cargo
+RUN cargo fetch --locked
 RUN cargo build --release --locked
 
 # ---- Stage 3: runtime ----
