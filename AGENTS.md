@@ -1786,3 +1786,30 @@ contract test pins them (PLANNED stays 0). Tests in
 `tests/api_auth.rs`, `tests/api_must_change_password.rs`,
 `tests/api_contract.rs` (7 new, 360 total), clippy and fmt
 clean. Tickets stay paused; no tickets files touched.
+
+## Laravel Rust stepwise upgrade (backlog section 10, step 2)
+
+Step 1 of 4 done 2026-12-27: `laravel-rust` `"0.1"` (0.1.4) ->
+`"0.2"` (0.2.0) in `Cargo.toml` + `Cargo.lock`. The only 0.2
+breaking change is the `migrations!` macro moving to module level:
+`laravel::db::migrations!(fn migrations = "database/migrations");`
+at the top of `src/app.rs` and `.with_migrations(migrations())` in
+`configure()`; `schema!` unchanged, no other compile adaptation
+needed. Lockfile diff is only the laravel-rust family 0.1.4 ->
+0.2.0 plus `multer` 3.1.0 -> 4.0.0-rc.1 (required by 0.2).
+`spatie-laravel-permission` 0.1.2 allows `laravel-rust >=0.1.0,
+<1.0`, so a plain `cargo update -p laravel-rust` also resolves a
+second, latest laravel-rust for spatie — pin it back with
+`cargo update -p laravel-rust@<latest> --precise 0.2.0` so exactly
+one framework version is in the tree (same care on the 0.3/0.4/0.5
+steps). 0.2 behavior notes checked: sticky reads-after-write now
+default on (no read replicas configured here, no `DB_STICKY`
+override added), zero `Decimal` keeps scale (no Decimal columns or
+assertions in the app), JSON key budget scales with `LimitBody`
+(no contract surface change), `jobs (queue, id)` index is optional
+for existing apps and was not added. No external API/web behavior
+change; contracts unchanged at f4a3254, PLANNED stays 0. 360 tests
+green, clippy/fmt/frontend clean, 14 migrations applied from
+scratch on local Postgres. Tickets stay paused; no tickets files
+in this commit. Next steps are separate tasks: 0.3 (sqlx removal,
+CSRF 403), 0.4 (validation syntax), 0.5 (localization, DB retry).

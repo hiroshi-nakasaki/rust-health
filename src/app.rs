@@ -7,9 +7,11 @@ use crate::models::User;
 use crate::routes;
 use crate::support::api_error;
 
+laravel::db::migrations!(fn migrations = "database/migrations");
+
 pub fn configure() -> ApplicationBuilder {
     Application::configure()
-        .with_migrations(laravel::db::migrations!("database/migrations"))
+        .with_migrations(migrations())
         .with_schema(laravel::db::schema!("database/schema"))
         .with_providers(|providers| {
             // Spatie roles/permissions (guard `web`, teams off — like
