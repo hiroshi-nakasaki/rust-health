@@ -85,7 +85,7 @@ pub struct UserFilters {
     pub search: Option<String>,
     /// `active` | `inactive` | `all` (default `all`: soft-deleted
     /// accounts are listed, marked inactive).
-    #[validate(one_of("active", "inactive", "all"))]
+    #[validate(one_of(["active", "inactive", "all"]))]
     pub status: Option<String>,
     /// Exact-match filters on a held role and a unit membership.
     pub role_id: Option<i64>,
@@ -93,9 +93,9 @@ pub struct UserFilters {
     /// Sort column — the API allowlist (`n_code` is not one: the
     /// returned value is masked). Anything else falls back to
     /// `id`.
-    #[validate(one_of("id", "name", "created_at", "updated_at"))]
+    #[validate(one_of(["id", "name", "created_at", "updated_at"]))]
     pub sort: Option<String>,
-    #[validate(one_of("asc", "desc"))]
+    #[validate(one_of(["asc", "desc"]))]
     pub direction: Option<String>,
     /// Page size; only 10 / 20 / 50 are honored, anything else
     /// is 20, like personnel/units.
@@ -540,7 +540,7 @@ pub struct StoreUser {
     #[validate(distinct, each(min_value(1)))]
     pub unit_ids: Vec<i64>,
     #[serde(default)]
-    #[validate(each(one_of("responsible", "staff")))]
+    #[validate(each(one_of(["responsible", "staff"])))]
     pub unit_roles: Vec<String>,
     #[validate(min_value(1))]
     pub primary_unit_id: Option<i64>,
@@ -652,7 +652,7 @@ pub struct UpdateUser {
     #[validate(distinct, each(min_value(1)))]
     pub unit_ids: Vec<i64>,
     #[serde(default)]
-    #[validate(each(one_of("responsible", "staff")))]
+    #[validate(each(one_of(["responsible", "staff"])))]
     pub unit_roles: Vec<String>,
     #[validate(min_value(1))]
     pub primary_unit_id: Option<i64>,

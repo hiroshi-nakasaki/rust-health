@@ -751,7 +751,7 @@ pub struct ApiTokenGuard;
 impl RequestGuard for ApiTokenGuard {
     type User = User;
 
-    async fn user(&self, request: &Request) -> laravel::Result<Option<User>> {
+    async fn user(&self, request: &mut Request) -> laravel::Result<Option<User>> {
         let Some(plain_text_token) = request.bearer_token() else {
             return Ok(None);
         };

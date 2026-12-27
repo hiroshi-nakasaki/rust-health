@@ -64,7 +64,7 @@ pub struct PersonFilters {
     /// Sort column — the h-dashboard allowlist (issue #914),
     /// including `unit_name` since the units section added it.
     /// Anything else falls back to `id`.
-    #[validate(one_of(
+    #[validate(one_of([
         "id",
         "n_code",
         "f_name",
@@ -73,10 +73,10 @@ pub struct PersonFilters {
         "estekhdam_name",
         "semat_name",
         "radif_name",
-        "unit_name"
-    ))]
+        "unit_name",
+    ]))]
     pub sort: Option<String>,
-    #[validate(one_of("asc", "desc"))]
+    #[validate(one_of(["asc", "desc"]))]
     pub direction: Option<String>,
     /// Page size; only 10 / 20 / 50 are honored, anything else is 20.
     pub per_page: Option<u64>,
@@ -345,7 +345,7 @@ pub struct StorePerson {
     pub birth_date: Option<Date>,
     #[validate(date)]
     pub hire_date: Option<Date>,
-    #[validate(required, one_of("active", "inactive", "retired"))]
+    #[validate(required, one_of(["active", "inactive", "retired"]))]
     pub status: String,
 }
 
@@ -376,7 +376,7 @@ pub struct UpdatePerson {
     pub birth_date: Option<Date>,
     #[validate(date)]
     pub hire_date: Option<Date>,
-    #[validate(required, one_of("active", "inactive", "retired"))]
+    #[validate(required, one_of(["active", "inactive", "retired"]))]
     pub status: String,
 }
 

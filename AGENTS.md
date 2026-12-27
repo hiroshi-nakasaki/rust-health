@@ -1864,3 +1864,55 @@ contract change). 360 tests green, clippy/fmt/frontend clean,
 14 migrations applied from scratch on local Postgres (35
 tables). Next steps are separate tasks: 0.4 (validation
 syntax), 0.5 (localization, DB retry).
+
+## Laravel Rust stepwise upgrade, step 3 of 4 (0.4)
+
+Step 3 of 4 done 2026-12-28: `laravel-rust` `"0.3"` (0.3.0) ->
+`"0.4"` (0.4.0) in `Cargo.toml` + `Cargo.lock`. Breaking
+changes applied: (1) validation choice rules take an array —
+all 13 `one_of(...)` sites moved to `one_of([...])` in
+`src/http/handlers/admin.rs` (5), `personnel.rs` (4),
+`units.rs` (2) and `admin_roles.rs` (2), including the
+`each(one_of([...]))` forms in admin.rs; no
+`not_one_of`/`contains`/`doesnt_contain` validation rules and
+no `required_if` exist in the code, so the conditional-rule
+any-of array semantics change nothing here. (2)
+`RequestGuard::user` now takes `&mut Request` —
+`ApiTokenGuard` in `src/support/api_tokens.rs` updated, body
+unchanged. The rest of the 0.4 upgrade guide (crate
+`docs/upgrade.md` v0.4.0 + changelog, read in full) does not
+apply, grep-verified: no ULID usage (lowercase storage is a
+no-op), no `scope_bindings` or scoped nested route bindings
+(unrelated-child 500s cannot occur), no `S3Disk` struct
+literals (new `prefix` field) and no `TypesenseEngine` (new
+`embedding_api_key` field), no model field/method named
+`load_where`, `first_or_create`/`update_or_create` already
+pass lookup conditions everywhere, no `Decimal`, no
+`chunk_by_id`/`lazy_by_id`/`cursor_paginate`. Forced
+framework behavior change: remember-me cookies issued before
+0.4 stop working — 0.4 checks the expiration date inside the
+cookie and older cookies do not carry one, so a remembered
+user must sign in again once their session expires. The
+shared contracts (f4a3254) are silent on the remember-cookie
+format; recorded as an explicit gap/decision, no workaround
+adopted. New 0.4 features deliberately NOT enabled/adopted:
+auth events, built-in login throttling
+(`auth.attempt(...).throttle(...)` — our own rate limiting
+stays), unique jobs, Precognition, `remember_for` /
+`logout_current_device`, relationship `with_where` loaders.
+`spatie-laravel-permission` stays 0.1.5: unlike the 0.3 step
+it compiles on 0.4 unchanged (its laravel-rust range is
+`>=0.3.0, <1.0`), so no spatie bump was forced;
+`spatie-laravel-package-tools` stays 0.1.8. Same spatie guard
+as 0.2/0.3: a plain `cargo update -p laravel-rust` resolved a
+second, latest laravel-rust (0.6.0) for spatie — pinned back
+with `cargo update -p laravel-rust@0.6.0 --precise 0.4.0` so
+exactly one framework version (0.4.0, 21 laravel-rust-*
+subcrates at 0.4.0) is in the tree. No external API/web
+behavior change; contracts unchanged at f4a3254, OpenAPI
+unchanged, PLANNED stays 0. No tickets files touched at all
+this step (not even a mechanical migration rename); tickets
+stay paused. 360 tests green, clippy/fmt/frontend clean,
+14 migrations applied from scratch on local Postgres
+(35 tables). Next step is a separate task: 0.5
+(localization, DB retry).

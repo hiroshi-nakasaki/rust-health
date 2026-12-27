@@ -139,9 +139,9 @@ async fn named_row(table: &str, id: i64) -> laravel::Result<Option<NamedRow>> {
 pub struct NamedFilters {
     #[validate(max_length(100))]
     pub search: Option<String>,
-    #[validate(one_of("id", "name", "label", "created_at"))]
+    #[validate(one_of(["id", "name", "label", "created_at"]))]
     pub sort: Option<String>,
-    #[validate(one_of("asc", "desc"))]
+    #[validate(one_of(["asc", "desc"]))]
     pub direction: Option<String>,
     pub per_page: Option<u64>,
 }

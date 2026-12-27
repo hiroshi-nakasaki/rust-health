@@ -53,9 +53,9 @@ pub struct UnitFilters {
     pub filter_is_active: Option<String>,
     /// Sort column — the h-dashboard allowlist (`headers()` in the
     /// Livewire list). Anything else falls back to `id`.
-    #[validate(one_of("id", "name", "unit_type_name", "region_name", "parent_name"))]
+    #[validate(one_of(["id", "name", "unit_type_name", "region_name", "parent_name"]))]
     pub sort: Option<String>,
-    #[validate(one_of("asc", "desc"))]
+    #[validate(one_of(["asc", "desc"]))]
     pub direction: Option<String>,
     /// Page size; only 10 / 20 / 50 are honored, anything else is 20.
     pub per_page: Option<u64>,
