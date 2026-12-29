@@ -171,8 +171,10 @@ pub async fn login(form: ValidRequest<ApiLogin>) -> laravel::Result<Json<serde_j
     let ip = form.request().ip();
 
     // The limiter hashes each key before it reaches the cache,
-    // so the raw national code is never stored.
-    let ip_key = format!("api-login:ip:{ip}");
+    // so the raw national code is never stored. The address budget
+    // is per client network (IPv4 address, or IPv6 /64 since
+    // Laravel Rust 0.5).
+    let ip_key = format!("api-login:ip:{}", form.request().ip_network());
     let account_key = format!("api-login:account:{n_code}");
 
     check_login_limit(&ip_key, ip, false).await?;

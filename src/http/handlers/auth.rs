@@ -71,11 +71,12 @@ pub async fn login(auth: Auth<User>, form: ValidRequest<Login>) -> laravel::Resu
     let n_code = national_code::normalize_national_code(&form.n_code);
     let ip = form.request().ip();
 
-    // Two independent budgets: one per client address, one per
-    // submitted account. The limiter SHA-256-hashes each key before it
-    // reaches the cache (laravel-rust-cache), so the raw national code
-    // is never stored.
-    let ip_key = format!("login:ip:{ip}");
+    // Two independent budgets: one per client network (the IPv4
+    // address, or the IPv6 /64 network since Laravel Rust 0.5), one
+    // per submitted account. The limiter SHA-256-hashes each key
+    // before it reaches the cache (laravel-rust-cache), so the raw
+    // national code is never stored.
+    let ip_key = format!("login:ip:{}", form.request().ip_network());
     let account_key = format!("login:account:{n_code}");
 
     check_login_limit(&ip_key, ip, false).await?;

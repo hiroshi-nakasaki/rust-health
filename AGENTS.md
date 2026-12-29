@@ -1916,3 +1916,70 @@ stay paused. 360 tests green, clippy/fmt/frontend clean,
 14 migrations applied from scratch on local Postgres
 (35 tables). Next step is a separate task: 0.5
 (localization, DB retry).
+
+## Laravel Rust stepwise upgrade, sub-step 4 of 6 (0.5)
+
+Sub-step 4 of 6 done 2026-12-29: `laravel-rust` `"0.4"` (0.4.0) ->
+`"0.5"` (0.5.0) in `Cargo.toml` + `Cargo.lock`, under Hiroshi's
+2026-12-29 decision to extend the stepwise upgrade to 0.7 and
+freeze there (1.0 separate, later). None of the three 0.5
+breaking changes apply, grep-verified against the crate
+`docs/upgrade.md` v0.5.0 + changelog (read in full): no
+`queue::dispatch`/`bulk`/`chain` or `JobId`/`ChainDispatched`
+anywhere (dispatch now returns `Option`), no
+`retry_on_lost_connection` call (removed), and no
+`config::app::App` struct literal (new `locale`/
+`fallback_locale` fields, from `APP_LOCALE`/
+`APP_FALLBACK_LOCALE`, both default `en`) — so no compile
+adaptation was needed. Built-in localization was deliberately
+NOT adopted: no `lang/` directory, no `APP_LOCALE` set, default
+locale stays `en`, and the Persian validation messages remain
+the existing literal strings (tests assert them unchanged); no
+translation files were added. Two framework behavior changes,
+both recorded as explicit contract gaps (shared contracts
+unchanged at f4a3254, silent on both): (1) lost-connection DB
+retry — a query whose connection drops is retried once on a new
+connection, writes included, but never inside a transaction or
+for cursors. Audit of must-not-repeat inserts: they are either
+inside transactions (personnel/unit store, the user/role
+service incl. its audit rows and `user_units` inserts, API
+token issue/refresh) or unique-index-backed (`persons`/`users`
+`n_code`, `api_tokens.token_hash`, `idempotency_keys`
+`(user_id, route, key)` with the violation handled,
+`user_units` `(user_id, unit_id)` plus the partial
+one-primary index, `role_assignments`/`permission_grants`
+partial one-active indexes, `tickets.ticket_code` and the
+reaction triple — tickets paused); no increment/decrement
+updates exist. The only non-unique outside-transaction inserts
+are the login/logout/password activity-log listener rows (a
+duplicate is an extra audit row, no domain state) and the
+seeder `first_or_create` reference names
+(tahsils/estekhdams/semats/radifs `name` has no unique index,
+matching h-dashboard's schema) — residual risk recorded, no
+schema change made in an upgrade step. (2) IPv6 rate limits:
+guest/login limits now count a `/64` network as one visitor;
+per the upgrade guide our own login keys moved from
+`request.ip()` to `request.ip_network()` — web login in
+`src/http/handlers/auth.rs`, API login in
+`src/http/handlers/api.rs` (IPv4 unchanged; the full address
+still goes to the audit log/events; the general API limit is
+per-user and unaffected). New 0.5 features deliberately NOT
+enabled/adopted: localization/JSON translations, the AI SDK
+(feature `ai` stays off), `Auth::validate` on session-less
+routes (API login keeps its manual credential check).
+`spatie-laravel-permission` stays 0.1.5: it compiles on 0.5
+unchanged (range `>=0.3.0, <1.0`, verified in its
+`Cargo.toml.orig`; the 0.1.9 release was not adopted since no
+bump was forced), `spatie-laravel-package-tools` stays 0.1.8.
+Same spatie guard as 0.2–0.4: a plain `cargo update -p
+laravel-rust` resolved a second, newer laravel-rust (0.6.0)
+for spatie — pinned back with `cargo update -p
+laravel-rust@0.6.0 --precise 0.5.0` so exactly one framework
+version (0.5.0, 23 laravel-rust-* subcrates at 0.5.0) is in
+the tree. No endpoint/error-code/envelope/scope/OpenAPI
+change, PLANNED stays 0. No tickets files touched at all this
+step; tickets stay paused. 360 tests green, clippy/fmt/
+frontend (types/check/build) clean, 14 migrations applied
+from scratch on local Postgres (35 tables). Next sub-steps
+are separate tasks: 0.6, then 0.7 (freeze there until
+Records + Audit planning ends).
