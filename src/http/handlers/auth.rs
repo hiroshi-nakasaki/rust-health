@@ -17,7 +17,7 @@ use std::net::IpAddr;
 
 use laravel::auth::{Auth, Authenticated};
 use laravel::db::{self, col, values};
-use laravel::hash::Password;
+use laravel::hash::{self, Password};
 use laravel::inertia::{self, Inertia, Page, props};
 use laravel::prelude::*;
 use laravel::rate_limit::{self, Limit};
@@ -31,6 +31,16 @@ use crate::support::{api_tokens, national_code};
 
 /// Five failed logins a minute, per IP and per account.
 const LOGIN_LIMIT: Limit = Limit::per_minute(5);
+
+/// A bcrypt hash (cost 12, the configured default) of a password
+/// nobody knows, checked when the submitted national code has no
+/// account, so an unknown account takes as long to refuse as a
+/// wrong password and response time does not reveal whether the
+/// account exists. It is not a credential and unlocks nothing:
+/// the check result is always discarded. Shared with the API
+/// login (`handlers::api`), which checks credentials the same
+/// manual way.
+pub(crate) const DUMMY_PASSWORD_HASH: &str = "$2y$12$L6Bc/AlTQHyd9liGgGEZyOFLPHNgyxeEPfgYfBCVxJ7JIlwxyVU3u";
 
 /// A national code must be exactly 10 digits with a valid check digit
 /// (see `crate::support::national_code`). Persian/Arabic digits are
@@ -82,16 +92,47 @@ pub async fn login(auth: Auth<User>, form: ValidRequest<Login>) -> laravel::Resu
     check_login_limit(&ip_key, ip, false).await?;
     check_login_limit(&account_key, ip, true).await?;
 
-    // `attempt` would sign a soft-deleted user in: laravel-rust 0.1.4 has
-    // no model-level soft-delete scoping, so check the credentials first
-    // and reject a deleted account with the same generic error as a
-    // wrong password — never reveal whether the account exists.
-    let user = auth.validate(&n_code, &form.password).await?;
-    let Some(user) = user.filter(|user| user.deleted_at.is_none()) else {
+    // Credentials are checked manually, exactly like the API login
+    // (`handlers::api::login`), not with `Auth::validate`/`attempt`:
+    // since Laravel Rust 0.6 those throttle by default (five
+    // attempts a minute per login + client network, counted before
+    // the password check) and `validate` has no way to configure
+    // or disable that limit, so calling it would double-throttle
+    // beside the two budgets above and could answer with the
+    // framework's own 429 message instead of this handler's. The
+    // budgets above stay the only login limiter, unchanged.
+    //
+    // `attempt` would also sign a soft-deleted user in: there is no
+    // model-level soft-delete scoping, so check the credentials
+    // first and reject a deleted account with the same generic
+    // error as a wrong password — never reveal whether the account
+    // exists. An unknown national code still pays a bcrypt check
+    // against the dummy hash, so timing does not distinguish them
+    // either.
+    let user = User::query().filter(User::n_code.eq(&n_code)).first().await?;
+    let password_matches = match &user {
+        Some(user) => hash::check(&form.password, &user.password).await,
+        None => {
+            let _ = hash::check(&form.password, DUMMY_PASSWORD_HASH).await;
+            false
+        }
+    };
+    let Some(user) = user.filter(|user| password_matches && user.deleted_at.is_none()) else {
         rate_limit::hit(&ip_key, LOGIN_LIMIT).await?;
         rate_limit::hit(&account_key, LOGIN_LIMIT).await?;
         invalid!(n_code => "نام کاربری یا رمز عبور اشتباه است.");
     };
+
+    // Parity with the old `Auth::validate` (and the API login): if
+    // the configured bcrypt cost rose since this hash was made,
+    // upgrade it now while the plaintext is at hand.
+    if hash::needs_rehash(&user.password) {
+        let rehashed = hash::make(&form.password).await?;
+        db::table("users")
+            .filter(col("id").eq(user.id))
+            .update(values! { password: String::from(rehashed) })
+            .await?;
+    }
 
     // A successful login clears the account's budget. The per-IP budget
     // is shared by everyone behind one address, so one user's success

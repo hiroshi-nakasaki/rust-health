@@ -65,7 +65,9 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::events::{LoginLockout, UserLoggedIn, UserLoggedOut};
-use crate::http::handlers::auth::{NationalCode, change_password_limit, change_password_throttle_key};
+use crate::http::handlers::auth::{
+    DUMMY_PASSWORD_HASH, NationalCode, change_password_limit, change_password_throttle_key,
+};
 use crate::http::middleware::CLEAR_SITE_DATA_CACHE;
 use crate::models::{IdempotencyKey, Person, Ticket, Unit, User};
 use crate::support::access;
@@ -79,14 +81,6 @@ use crate::support::{api_tokens, authorization, national_code, tickets};
 /// web login budget (`LOGIN_LIMIT` in `handlers::auth`), under
 /// its own keys so the two surfaces never share a budget.
 const API_LOGIN_LIMIT: Limit = Limit::per_minute(5);
-
-/// A bcrypt hash (cost 12, the configured default) of a password
-/// nobody knows, checked when the submitted national code has no
-/// account, so an unknown account takes as long to refuse as a
-/// wrong password and response time does not reveal whether the
-/// account exists. It is not a credential and unlocks nothing:
-/// the check result is always discarded.
-const DUMMY_PASSWORD_HASH: &str = "$2y$12$L6Bc/AlTQHyd9liGgGEZyOFLPHNgyxeEPfgYfBCVxJ7JIlwxyVU3u";
 
 /// Default token name when the client sends no `device_name`.
 const DEFAULT_TOKEN_NAME: &str = "api";
@@ -204,7 +198,7 @@ pub async fn login(form: ValidRequest<ApiLogin>) -> laravel::Result<Json<serde_j
 
     rate_limit::clear(&account_key).await?;
 
-    // Parity with the web login (`Auth::validate`): if the
+    // Parity with the web login: if the
     // configured bcrypt cost rose since this hash was made,
     // upgrade it now while the plaintext is at hand, so API-only
     // users are not stuck on the old cost.

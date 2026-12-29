@@ -1983,3 +1983,78 @@ frontend (types/check/build) clean, 14 migrations applied
 from scratch on local Postgres (35 tables). Next sub-steps
 are separate tasks: 0.6, then 0.7 (freeze there until
 Records + Audit planning ends).
+
+## Laravel Rust stepwise upgrade, sub-step 5 of 6 (0.6)
+
+Sub-step 5 of 6 done 2026-12-29: `laravel-rust` `"0.5"` (0.5.0) ->
+`"0.6"` (0.6.0) in `Cargo.toml` + `Cargo.lock`. Breaking changes
+in the crate `docs/upgrade.md` v0.6.0 + changelog (read in full)
+grep-verified: (1) new English inflection rules for default table
+names / resource route parameters / `plural`+`singular` helpers —
+every model names its table explicitly except `ActivityLog`
+(`#[model]` in `src/models/activity_log.rs`), whose regular
+plural `activity_logs` is unchanged under the new rules, and
+there is no `.constrained()`, `resource!`, `.plural()` or
+`.singular()` anywhere in `src/`/`database/`/`tests/`, so no
+explicit-table pin and no migration/table rename was needed.
+(2) No `isolation_lock_expires_at` (now `isolated_for`), no
+`RelationCount` (now `RelationAggregate<u64>`), no hand-written
+`fn token_can` clashing with the `Authenticatable` derive's new
+method, no `two_factor` field on `User`, no `S3Disk`/`Mail`/
+`Anthropic`/`Cloud` struct literals (new config fields), no AI
+SDK `Step`/`StepResponse`/`ProviderError`/`StreamStart` types
+(feature `ai` stays off). (3) `distinct` validation sits on
+`Vec` fields only (admin.rs/admin_roles.rs, with `each(...)`),
+so the list-only rule still compiles. Behavioral notes checked:
+`ip_address` columns are already `table.string(..).length(45)`
+in the users/activity_logs migrations, so the new PostgreSQL
+`inet` default for `table.ip_address(..)` does not apply and the
+`Option<String>` fields keep reading them; no `upsert` anywhere
+(MySQL note N/A); no `lang/` directory (zh_TW note N/A). The one
+real adaptation is login throttling, on by default in 0.6:
+`Auth::attempt`/`validate` allow five attempts per minute per
+login + client network, counted before the password check and
+cleared on success, answering 429 `InvalidInput` on the login
+field with an English message. Source check
+(laravel-rust-http-0.6.0 `auth/guard.rs`): `validate` hard-codes
+`LOGIN_LIMIT` and has no configurator — only `attempt()` has
+`.throttle(Limit)` — and `AuthConfig` has no throttle knob, so
+the framework limit cannot be configured or disabled on the
+`validate` path. The web login was the only `validate` call
+site (API login was already manual), so it now checks
+credentials manually exactly like `handlers::api::login`: user
+lookup by `n_code`, `hash::check`, dummy-hash bcrypt for unknown
+accounts (the shared `DUMMY_PASSWORD_HASH` moved to
+`handlers::auth` as `pub(crate)`), soft-deleted accounts refused
+with the same generic Persian error, rehash-on-success when the
+configured cost rose. Our own two budgets stay the only login
+limiter (5 failed/min per IP-network and per account, 429
+`TooManyAttempts` + `LoginLockout` event on web; `429
+RATE_LIMITED` + `Retry-After` envelope on API) — no
+double-throttle and no external behavior change, proven by the
+existing auth/API login tests. Recorded side differences: the
+framework `CredentialsValidated` event is no longer emitted (no
+listeners existed) and a soft-deleted account with the correct
+password no longer gets its hash upgraded (rehash only after
+acceptance, same as API login). New 0.6 features deliberately
+NOT adopted: personal access tokens (manual `api_tokens` stays,
+abilities/refresh/family revocation unchanged), two-factor
+authentication (no `two_factor` field or challenge),
+`RequirePassword`, `logout_other_devices`. `spatie-laravel-
+permission` stays 0.1.5: it compiles on 0.6 unchanged (range
+`>=0.3.0, <1.0`, verified in its `Cargo.toml.orig`),
+`spatie-laravel-package-tools` stays 0.1.8. Unlike 0.2–0.5, a
+plain `cargo update -p laravel-rust` resolved no second, newer
+laravel-rust for spatie (0.7.0 exists but was not taken), so no
+pin-back was needed; exactly one framework version (0.6.0, 24
+laravel-rust-* subcrates at 0.6.0 incl. the new
+laravel-rust-inflector; pluralizer dropped, qrcode + crc32fast
+added) is in the tree. Shared contracts unchanged at f4a3254 and
+silent on framework-internal login throttling; the manual-check
+decision is recorded explicitly, no endpoint/error-code/
+envelope/scope/OpenAPI change, PLANNED stays 0. No tickets
+files touched at all this step; tickets stay paused. 360 tests
+green, clippy/fmt/frontend (types/check/build) clean, 14
+migrations applied from scratch on local Postgres (35 tables).
+Next sub-step is a separate task: 0.7 (freeze there until
+Records + Audit planning ends).
