@@ -2058,3 +2058,73 @@ green, clippy/fmt/frontend (types/check/build) clean, 14
 migrations applied from scratch on local Postgres (35 tables).
 Next sub-step is a separate task: 0.7 (freeze there until
 Records + Audit planning ends).
+
+## Laravel Rust stepwise upgrade, sub-step 6 of 6 (0.7, freeze)
+
+Sub-step 6 of 6 done 2026-12-29: `laravel-rust` `"0.6"` (0.6.0) ->
+`"0.7"` (0.7.0) in `Cargo.toml` + `Cargo.lock`, freezing on 0.7
+until Records + Audit planning ends (Hiroshi's delegated ceiling
+decision 2026-12-29; 1.0 is a separate, later decision — do not
+upgrade past 0.7 without his word). The crate `docs/upgrade.md`
+v0.7.0 section + changelog were read in full and every item
+grep-verified. The only breaking change does not apply:
+`config::app::App` gained an `asset_url: Option<String>` field,
+but no `App {` struct literal exists in `src/`/`tests/`/
+`database/` (only `config::app::Environment` is imported, in the
+seeders), so no compile adaptation was needed and no code
+changed at all this step. Behavioral changes checked: (1)
+`ASSET_URL` now serves the built Vite assets from that URL —
+it is set nowhere here (absent from `.env.example`,
+`docker-compose.yml`, `Dockerfile`, `nginx.conf` and the code),
+so assets keep loading locally exactly as before; recorded
+explicitly that setting it in production would move asset
+loading to that URL and `public/build` would have to be
+uploaded there first. (2) `SQS_REGION` now wins over
+`AWS_DEFAULT_REGION` for the `sqs` connection — `SQS_REGION`
+appears nowhere in code/config/`.env.example` (only
+`SQS_PREFIX`/`SQS_QUEUE`/`SQS_SUFFIX` and
+`AWS_DEFAULT_REGION=us-east-1`), so region resolution is
+unchanged; the `sqs` feature stays enabled but no queue/SQS
+code runs. (3) AI conversation file references, files to
+OpenAI-compatible providers (`Attachment::from_url` erroring
+for non-images), web-search domain filters (Gemini erroring),
+Typesense/Meilisearch null-filter errors and the
+`workflow:recover` 15-minute wait do not apply: no AI/search/
+workflow code exists here (features stay
+`database-postgres,redis,sqs`, no `ai` feature; the tickets
+`Attachment` model is unrelated; `WORKFLOW_STORE=memory` in
+`src/testing.rs` is only a test env default). (4) The optional
+agent-skills refresh was deliberately NOT done: `.agents/skills`
+keeps its seven current skills and the Skills list above is
+unchanged. Changelog items also checked: `.env` is loaded into
+the process environment before the app is built (no direct
+`std::env::var` reads in `src/`, so nothing observes the
+earlier timing); the framework HTTP client gains HTTP/2 (no
+outbound HTTP client in the code); `json_contains` GIN,
+`PreventStaleDatabaseReads` for session API requests, database
+cache keys over 255 chars, large-SQS-payload retention and the
+filtered-`belongs_to_many` join-row fix change nothing on
+current paths (no `json_contains`/`PreventStaleDatabaseReads`/
+`Cache::` call sites; the two `belongs_to_many` relations,
+`User.units` and `UnitType.allowed_parent_types`, are not
+mutated through a filtered relation); MySQL/MariaDB and SQLite
+fixes are N/A (PostgreSQL only); translated-template `None`
+placeholders N/A (no `lang/` directory, no translation calls).
+New 0.7 features deliberately NOT adopted: CDN asset serving
+via `ASSET_URL`, `SQS_REGION`, AI file/tool/media features.
+`spatie-laravel-permission` stays 0.1.5: it compiles on 0.7
+unchanged (range `>=0.3.0, <1.0`, verified in its
+`Cargo.toml.orig`), `spatie-laravel-package-tools` stays 0.1.8.
+As on 0.6, a plain `cargo update -p laravel-rust` resolved
+exactly one framework version (0.7.0, 24 laravel-rust-*
+subcrates at 0.7.0; `laravel-vite-rust` 0.1.1 -> 0.1.2 rode
+along), so no pin-back was needed. Shared contracts unchanged
+at f4a3254 and silent on `ASSET_URL`/`SQS_REGION`/`.env` load
+timing; recorded explicitly as a gap/decision, no
+endpoint/error-code/envelope/scope/OpenAPI change, PLANNED
+stays 0. No tickets files touched at all this step; tickets
+stay paused. 360 tests green, clippy/fmt/frontend
+(types/check/build) clean, 14 migrations applied from scratch
+on local Postgres (35 tables). Freeze on 0.7 until Records +
+Audit planning ends; any move to 1.0 needs Hiroshi's separate
+decision.
