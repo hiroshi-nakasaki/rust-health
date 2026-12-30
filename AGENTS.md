@@ -2129,7 +2129,7 @@ on local Postgres (35 tables). Freeze on 0.7 until Records +
 Audit planning ends; any move to 1.0 needs Hiroshi's separate
 decision.
 
-## Records + Audit section (tasks 1-2 of 12 done; tickets paused)
+## Records + Audit section (tasks 1-3 of 12 done; tickets paused)
 
 Task 1 of 12 done 2026-12-30: contracts-first OpenAPI + vocabulary,
 no handler and no external behavior change beyond minting the new
@@ -2322,3 +2322,131 @@ in `tests/audit_schema.rs`), clippy/fmt/frontend clean. Next:
 3/12 single audit writer, 4/12 request id, 5/12 writer
 migration (interim `hidden` rows end there), then 6/12 onward
 as listed above. Tickets stay paused; no tickets files.
+
+Task 3 of 12 done 2026-12-30: the single Audit writer
+(`src/support/audit_writer.rs`, registered in
+`src/support/mod.rs`). No handler/endpoint, no migration of
+the current writers (task 5), no request-id middleware
+(task 4); current writers, DTO `ActivityLogEntry`,
+`scoped_page` and both read paths untouched, PLANNED stays
+exactly 11, Laravel Rust frozen at 0.7. The writer has no
+production caller yet (tests only), so external behavior is
+unchanged and interim rows from the current writers still
+get the DB-default `visibility='hidden'` until task 5.
+
+`AuditAction` is the one registry of allowed
+`activity_logs.type` codes. The 21 current codes extracted
+from the writers are preserved exactly: `login`, `logout`,
+`password_change` (auth listeners; the user/role service
+reuses `password_change`), `user.created`, `user.updated`,
+`user.password_reset`, `user.deactivated`, `user.restored`,
+`user.roles_changed`, `user.permissions_changed`,
+`user.units_changed`, `user.role_assignment_created`,
+`user.role_assignment_ended`,
+`user.permission_grant_created`,
+`user.permission_grant_ended`, `role.created`,
+`role.updated`, `role.deleted`, `permission.created`,
+`permission.updated`, `permission.deleted`. Eight new
+grouped dotted codes are defined in this task and emitted
+by no writer yet: `identity.login_failed` (task 5),
+`audit.read` (tasks 6-7), `record.created`,
+`record.updated`, `record.archived`, `record.restored`,
+`record.ownership_transferred`, `record.assigned` (tasks
+9-11; only `record.created` was named in the plan, the
+other five follow its operation list and are recorded here
+so those tasks use exactly these codes). There is no
+constructor from an arbitrary string: `from_code` validates
+against the registry and an unknown code is rejected
+(`AuditWriteError::UnknownAction`), never written raw. The
+Persian `description` is derived from the registry only —
+callers cannot supply free text.
+
+`AuditActor` is opaque and comes only from the internal
+authenticated context: `authenticated(&User)` reads the id
+from the model (no raw-id/string/request constructor, so
+actor forgery is impossible by API design — task 5's
+listeners must load the `User` instead of passing the event
+id), and `system(origin)` / `service(name)` are explicit
+internal constructors whose origin is a compile-time
+`&'static str` literal that cannot be client input; they
+store `user_id` NULL. `AuthorityContext` holds only a
+validated effective role/permission name (non-empty, at
+most 128 chars, no whitespace/control) or the system
+origin, serialized `{"type":"role|permission|system",
+"reference":name}`; no delegation form exists yet (gap 1:
+no real delegation in the system), no free-form JSON, and
+never a secret/token. Outcome is typed
+`SUCCESS|DENIED|FAILURE`; `occurred_at` is an optional
+caller input defaulting to `recorded_at`, which is always
+the writer's clock; `request_id` is an optional internal
+input only, format-validated (at most 128 chars,
+`[A-Za-z0-9._-]`), malformed refused fail-closed.
+
+Changes: the caller passes old/new JSON objects (the
+current-writer shape); a non-object side is refused. A
+field allowlist applies at every object depth — extracted
+from the current writers (`user_id`, `role_id(s)`, `role(s)`,
+`permission_id(s)`, `permission(s)`, `assignment_id`,
+`grant_id`, `holder_user_ids`, `name`, `label_present`,
+`reason_present`, `settings_present`,
+`must_change_password`, `active`, `unit_memberships`,
+`unit_id`, `is_primary`) plus record-envelope ids for tasks
+9-11 (`status`, `version`, `owner_type`, `owner_id`,
+`creator_user_id`, `recording_unit_id`, `subject_unit_id`,
+`assignee_user_id`); free text is recorded as a
+`*_present` boolean, never content. Non-allowlisted fields
+are dropped, and sensitive keys are dropped at every depth
+with the exact `000014` marker family (password/passwd/
+secret/token/credential/api_key/private_key/n_code/
+national/phone/mobile/email/birth_date/date_of_birth/
+hire_date, exact `settings`; sensitive wins over the
+allowlist). The boolean `must_change_password` exception
+from task 2 is preserved, and boolean-only fields
+(`must_change_password`, `*_present`, `active`,
+`is_primary`) keep only boolean values. `changes` is
+`[{field, before, after}]` over the union of surviving
+keys sorted by field, missing side `null`; `old_values`/
+`new_values` store the same sanitized data (planner
+default, DTO compatibility).
+
+Subject is typed `AuditSubject::{User, Role, Permission,
+Record, Other(&'static str, id)}`. `Record` is only the
+typed extension point: its visibility rule does not exist
+until tasks 8-11, so it snapshots `hidden` fail-closed and
+no record logic lives in the writer; `Other` is likewise
+always `hidden`. The visibility snapshot at write time
+follows `scoped_page`/the backfill exactly: Role/Permission
+subject `global`/`[]`; User subject `units` from
+`persons.u_id` (through `n_code`) union `user_units`,
+deduplicated and sorted, soft-deleted included; no subject
+from the actor's units; unknown/record/unit-less/missing
+subject or a system/service actor with no subject
+`hidden`/`[]`. It reads the subject's units inside the
+caller's transaction as they are at write time (post-
+mutation state as the caller ordered it) and the stored
+snapshot is never recomputed when the subject later
+changes units.
+
+Atomic and fail-closed (audit contract section 7):
+`write()` opens no transaction and no separate connection,
+inserts on the caller's ambient transaction like the
+current writers, validates before inserting, and
+propagates every error (`AuditWriteError` carried in
+`laravel::Error`, downcastable; messages name the rule
+only, never a submitted value) so a sensitive operation
+cannot succeed without its trail and a caller rollback
+rolls the audit row back too. No update/delete path exists
+in the service. Tests: 9 unit tests in the module
+(registry uniqueness/round-trip, current vocabulary,
+unknown rejection, deep redaction, allowlist/boolean drops,
+non-object refusal, authority validation, system/service
+actor shape, request-id format) and 5 integration tests in
+`tests/audit_writer.rs` (typed stored row with sanitized
+changes/old/new/authority, visibility cases + immutability
+after subject unit change and soft-delete, DENIED/FAILURE
+rows, caller rollback + writer-failure fail-closed with the
+operation rolled back, actor identity from the
+authenticated user). Next: 4/12 request id, 5/12 writer
+migration (interim `hidden` rows end there), then 6/12
+onward as listed above. Tickets stay paused; no tickets
+files.

@@ -2,6 +2,7 @@ pub mod access;
 pub mod activity_log;
 pub mod api_error;
 pub mod api_tokens;
+pub mod audit_writer;
 pub mod authorization;
 pub mod national_code;
 pub mod tickets;
