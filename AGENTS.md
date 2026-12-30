@@ -2129,7 +2129,7 @@ on local Postgres (35 tables). Freeze on 0.7 until Records +
 Audit planning ends; any move to 1.0 needs Hiroshi's separate
 decision.
 
-## Records + Audit section (task 1 of 12 done; tickets paused)
+## Records + Audit section (tasks 1-2 of 12 done; tickets paused)
 
 Task 1 of 12 done 2026-12-30: contracts-first OpenAPI + vocabulary,
 no handler and no external behavior change beyond minting the new
@@ -2239,3 +2239,86 @@ writer migration, 6/12 audit read API, 7/12 activity-log/web
 compatibility, 8/12 records schema, 9/12 records create/list/
 show, 10/12 record write operations, 11/12 history + conformance
 (PLANNED back to 0), 12/12 phase close.
+
+Task 2 of 12 done 2026-12-30: audit schema evolution, schema
+only, no handler and no external behavior change beyond the
+append-only guarantee. Migration `000014` evolves
+`activity_logs` in place into the general Audit table (no
+parallel table, no rename; DTO `ActivityLogEntry`, `GET
+/api/v1/activity-log`, web `/admin/activity-log` and the current
+writers unchanged; PLANNED stays exactly 11). New columns with
+CHECKs + NOT NULL: `actor_type` (`user|system|service`, DB
+default `user`), `outcome` (`SUCCESS|DENIED|FAILURE`, default
+`SUCCESS`), nullable `request_id` / `authority_context` jsonb,
+normalized `changes` jsonb `[{field, before, after}]` (default
+`[]`, array CHECK; `old_values`/`new_values` stay),
+`occurred_at`/`recorded_at` timestamptz (default `now()`), and
+the write-time visibility snapshot `visibility`
+(`global|units|hidden`, default `hidden` fail-closed) +
+`visibility_unit_ids` jsonb (default `[]`, array CHECK). The
+audit contract v1.3 names no visibility values (section 8 only
+requires an independent permission plus organizational scope),
+so the planner-recorded vocabulary stands — no contract
+difference. The DB defaults are deliberate: current writers
+(auth listeners, user/role service) do not set the new columns
+until task 5, so interim rows get `visibility='hidden'` — the
+recorded temporary fail-closed approximation, never compensated
+by an insert trigger or hidden logic; the task-3 writer writes
+the snapshot explicitly.
+
+Backfill ran in the same migration before the trigger:
+`actor_type='user'`, `outcome='SUCCESS'`,
+`occurred_at`/`recorded_at` from `created_at` (`AT TIME ZONE
+'UTC'`; `created_at` is a naive UTC framework timestamp),
+`request_id`/`authority_context` NULL, `changes` derived only
+when both `old_values` and `new_values` are jsonb objects
+(union of keys sorted by field, missing key `null`, otherwise
+`[]`) with sensitive keys removed at every depth (lower-cased
+key containing password/passwd/secret/token/credential/api_key/
+private_key/n_code/national/phone/mobile/email/birth_date/
+date_of_birth/hire_date, or exactly `settings`; the one
+exception is the boolean `must_change_password` the writers
+record), and the visibility snapshot by the current
+`scoped_page` rules over today's data — the legacy-row
+approximation, recorded explicitly: subject `Role`/`Permission`
+=> `global`/`[]`; subject `User` => `units` from that user's
+`persons.u_id` (through `n_code`) union `user_units.unit_id`,
+deduplicated and sorted, soft-deleted accounts included like
+the read rule; no subject => the same from the actor; unknown
+subject, `User` with a missing/null id, a user/actor with no
+unit, or a missing actor => `hidden`/`[]`. Subject types in
+current code are exactly `User`, `Role`, `Permission` or NULL.
+The backfill strip function was dropped in the same migration;
+redaction in code is the task-3 writer's job. Indexes:
+`(type, created_at)` — the plan called it `(action,
+created_at)`, but the column is `type` and is not renamed; the
+naming difference is recorded — `(subject_type, subject_id,
+created_at)`, `(request_id)`, `(outcome, created_at)`, beside
+the existing `(user_id, created_at)`; Laravel-style names.
+
+Append-only is now a database guarantee: function +
+`BEFORE UPDATE OR DELETE` trigger `activity_logs_append_only`
+rejects every update/delete with `activity_logs is append-only:
+<OP> is not allowed` (no row data in the message). That also
+blocks the `user_id` FK's `ON DELETE SET NULL` from firing:
+hard-deleting a user who has audit rows fails — including the
+personnel destroy path that first removes a soft-deleted
+account, which now refuses (via the trigger error, not the
+friendly FK message) when that account has audit rows. Recorded
+decision: correct Audit behavior, the FK is not changed to work
+around it, and no update/delete API/web path was added. The
+`ActivityLog` model carries the new fields typed
+(`visibility_unit_ids: Json<Vec<i64>>`, `#[default]` on the
+defaulted fields so `create!` may omit them like the current
+writers; no factory exists for this model). Verified locally:
+fresh migrations 15/35 tables with columns/CHECKs/indexes/
+trigger inspected, upgrade over 13 sample legacy rows (User
+with units, Role, Permission, no-subject with unit-having
+actor, unknown/missing/no-unit subjects, soft-deleted subject,
+object and non-object old/new, nested sensitive keys) with
+every backfill value checked in psql, legacy-shape insert
+defaults, UPDATE/DELETE rejected; 365 tests green (361 + 4 new
+in `tests/audit_schema.rs`), clippy/fmt/frontend clean. Next:
+3/12 single audit writer, 4/12 request id, 5/12 writer
+migration (interim `hidden` rows end there), then 6/12 onward
+as listed above. Tickets stay paused; no tickets files.

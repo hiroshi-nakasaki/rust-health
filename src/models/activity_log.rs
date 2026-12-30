@@ -1,27 +1,82 @@
+use laravel::db::Json;
 use laravel::model::model;
 use laravel::time::Timestamp;
 
-/// One audit row for a user action, mirroring h-dashboard's
-/// `ActivityLog` (`activity_logs`): actor, action type, optional
-/// subject, description, IP and user agent. Only the action is
-/// stored — never a password, token or national code.
+/// One audit row, mirroring h-dashboard's `ActivityLog`
+/// (`activity_logs`): actor, action type, optional subject,
+/// description, IP and user agent. Only the action is stored —
+/// never a password, token or national code.
+///
+/// Records + Audit task 2 of 12 (migration `000014`) evolved the
+/// table in place into the general Audit table: actor type,
+/// outcome, request id, authority context, normalized `changes`,
+/// occurred/recorded times and the write-time visibility
+/// snapshot, with a database trigger making the table
+/// append-only. The new fields carry database defaults so the
+/// current writers (auth listeners, user/role service) keep
+/// working unchanged until they migrate onto the single Audit
+/// writer (tasks 3 and 5); rows they write meanwhile get
+/// `visibility = 'hidden'` — the recorded temporary fail-closed
+/// approximation, not a computed snapshot.
 #[model]
 pub struct ActivityLog {
     pub id: i64,
     /// The acting user. Nullable with ON DELETE SET NULL: the trail
-    /// survives a deleted account, as in h-dashboard.
+    /// survives a deleted account, as in h-dashboard. Since
+    /// migration `000014` the append-only trigger also blocks
+    /// that SET NULL update, so hard-deleting a user who has
+    /// audit rows fails instead of rewriting the trail.
     pub user_id: Option<i64>,
+    /// `user | system | service` (CHECK); database default `user`.
+    #[default]
+    pub actor_type: String,
     /// `type` in the database (h-dashboard's column name); `type` is
-    /// a Rust keyword, so the field carries a different name.
+    /// a Rust keyword, so the field carries a different name. This
+    /// is the audit action code; it is not renamed.
     #[column("type")]
     pub activity_type: String,
     pub subject_type: Option<String>,
     pub subject_id: Option<i64>,
+    /// `SUCCESS | DENIED | FAILURE` (CHECK); database default
+    /// `SUCCESS`.
+    #[default]
+    pub outcome: String,
     pub description: String,
     pub old_values: Option<serde_json::Value>,
     pub new_values: Option<serde_json::Value>,
+    /// Normalized `[{field, before, after}]` (jsonb array, CHECK);
+    /// database default `[]`. Sensitive keys are removed at write
+    /// time (task 3 writer; the migration backfilled legacy rows
+    /// the same way).
+    #[default]
+    pub changes: serde_json::Value,
+    /// Correlation id of the originating request; NULL on legacy
+    /// rows and until the task-4 middleware lands.
+    pub request_id: Option<String>,
+    /// Where the authority came from (role/permission or system
+    /// origin; delegation later), as a jsonb object. NULL on
+    /// legacy rows.
+    pub authority_context: Option<serde_json::Value>,
     pub ip_address: Option<String>,
     pub user_agent: Option<String>,
+    /// `global | units | hidden` (CHECK) — the write-time
+    /// visibility snapshot; database default `hidden`
+    /// (fail-closed, see the struct docs).
+    #[default]
+    pub visibility: String,
+    /// Unit ids the event is visible to when `visibility` is
+    /// `units` (jsonb array of numbers, CHECK); database
+    /// default `[]`.
+    #[default]
+    pub visibility_unit_ids: Json<Vec<i64>>,
+    /// When the operation happened; database default `now()`,
+    /// backfilled from `created_at` on legacy rows.
+    #[default]
+    pub occurred_at: Timestamp,
+    /// When the event was recorded; database default `now()`,
+    /// backfilled from `created_at` on legacy rows.
+    #[default]
+    pub recorded_at: Timestamp,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }
