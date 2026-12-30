@@ -545,7 +545,7 @@ async fn admin_role_is_immutable_and_permissions_are_admin_gated(app: Applicatio
     // Permissions list + exact DTO.
     let response = app.get("/api/v1/permissions").token(&manager_token).await;
     response.assert_ok();
-    assert_eq!(response.json()["meta"]["total"], 18);
+    assert_eq!(response.json()["meta"]["total"], 21);
     assert_keys(&response.json()["data"][0], &PERMISSION_KEYS);
 
     // Create/delete/rename are admin-only; label edit is not.

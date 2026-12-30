@@ -132,6 +132,28 @@ pub const ROLES_READ: &str = "roles:read";
 /// 7). Issued only from `manage_roles`.
 pub const ROLES_WRITE: &str = "roles:write";
 
+/// The v1 read ability for the general audit endpoints
+/// (Records + Audit task 1 of 12; handler in task 6). Issued
+/// only from `view_audit`.
+pub const AUDIT_READ: &str = "audit:read";
+
+/// The v1 read ability for the records endpoints (Records +
+/// Audit task 1 of 12; handlers in tasks 9-11). Issued only
+/// from `manage_records`.
+pub const RECORDS_READ: &str = "records:read";
+
+/// The v1 write ability for the records endpoints (Records +
+/// Audit task 1 of 12; handlers in tasks 9-10). Issued only
+/// from `manage_records`.
+pub const RECORDS_WRITE: &str = "records:write";
+
+/// The v1 ownership-transfer ability for records (Records +
+/// Audit task 1 of 12; handler in task 10). Issued only from
+/// `transfer_record_ownership`, and the transfer operation
+/// additionally requires `records:write` + `manage_records`, so
+/// this ability alone never reaches a record.
+pub const RECORDS_TRANSFER: &str = "records:transfer";
+
 /// The single permission -> ability mapping for v1 tokens: each
 /// ability is issued when the user holds ANY of its permissions.
 /// Units and persons stay read-only and there is no
@@ -146,7 +168,16 @@ pub const ROLES_WRITE: &str = "roles:write";
 /// from `manage_roles` alone: neither permission issues the
 /// other pair, so account creation/editing with a role or
 /// direct-permission assignment needs both permissions (and
-/// both write abilities), exactly like the web panel. Tokens
+/// both write abilities), exactly like the web panel. Records +
+/// Audit (task 1 of 12) appends `audit:read` from `view_audit`
+/// alone, `records:read` + `records:write` from
+/// `manage_records` alone and `records:transfer` from
+/// `transfer_record_ownership` alone: no one of the three new
+/// permissions issues another's ability, and ownership transfer
+/// is a dual gate (`records:write` + `records:transfer` with
+/// `manage_records` + `transfer_record_ownership`), so the
+/// special permission never substitutes for record visibility.
+/// Tokens
 /// issued before this mapping widened do not carry the new
 /// abilities until their next login or refresh — refresh
 /// rebuilds abilities from current permissions, never copies
@@ -174,6 +205,10 @@ pub const ABILITY_PERMISSIONS: &[(&str, &[&str])] = &[
     (USERS_WRITE, &["manage_users"]),
     (ROLES_READ, &["manage_roles"]),
     (ROLES_WRITE, &["manage_roles"]),
+    (AUDIT_READ, &["view_audit"]),
+    (RECORDS_READ, &["manage_records"]),
+    (RECORDS_WRITE, &["manage_records"]),
+    (RECORDS_TRANSFER, &["transfer_record_ownership"]),
 ];
 
 /// The abilities a fresh v1 token for `user` carries, from
@@ -802,6 +837,10 @@ mod tests {
                 ("users:write", &["manage_users"][..]),
                 ("roles:read", &["manage_roles"][..]),
                 ("roles:write", &["manage_roles"][..]),
+                ("audit:read", &["view_audit"][..]),
+                ("records:read", &["manage_records"][..]),
+                ("records:write", &["manage_records"][..]),
+                ("records:transfer", &["transfer_record_ownership"][..]),
             ]
         );
         for (ability, permissions) in ABILITY_PERMISSIONS {
@@ -809,14 +848,14 @@ mod tests {
             assert!(!ability.starts_with("notifications:"), "{ability}");
             assert_ne!(*ability, "*");
         }
-        // Write abilities are exactly the three write surfaces;
-        // units/persons stay read-only.
+        // Write abilities are exactly the write surfaces;
+        // units/persons/audit stay read-only.
         let writes: Vec<&str> = ABILITY_PERMISSIONS
             .iter()
             .map(|(ability, _)| *ability)
             .filter(|ability| ability.ends_with(":write"))
             .collect();
-        assert_eq!(writes, ["tickets:write", "users:write", "roles:write"]);
+        assert_eq!(writes, ["tickets:write", "users:write", "roles:write", "records:write"]);
         // Neither administration permission issues the other's
         // pair: manage_users never yields a roles:* ability and
         // manage_roles never yields a users:* ability.
@@ -826,6 +865,23 @@ mod tests {
             }
             if ability.starts_with("roles:") {
                 assert_eq!(*permissions, ["manage_roles"], "{ability}");
+            }
+        }
+        // Records + Audit: each new permission issues only its
+        // own ability/abilities — view_audit never yields a
+        // records:* ability, manage_records never yields
+        // audit:read or records:transfer, and the special
+        // transfer permission yields nothing else.
+        for (ability, permissions) in ABILITY_PERMISSIONS {
+            match *ability {
+                "audit:read" => assert_eq!(*permissions, ["view_audit"], "{ability}"),
+                "records:read" | "records:write" => {
+                    assert_eq!(*permissions, ["manage_records"], "{ability}")
+                }
+                "records:transfer" => {
+                    assert_eq!(*permissions, ["transfer_record_ownership"], "{ability}")
+                }
+                _ => {}
             }
         }
     }

@@ -1,12 +1,18 @@
 openapi: 3.1.0
 info:
     title: rust-health API
-    version: 1.1.0
+    version: 1.2.0
     description:
         "The versioned `/api/v1` contract of rust-health (API-first phase, task 9 of 12, persons added in task 11,
         ticket meta/target-units in tickets task 2, user/role management operations planned in that section's task 2 of 12 and implemented through task 11 of 12).
         `info.version` tracks the v1 surface: every production `/api/v1` route is in this document, and so is every PLANNED
         user/role management operation, marked `x-planned: true` with its implementation task in `x-implementation-task`.
+        Records + Audit task 1 of 12 adds the next planned surface the same way: exactly 11 PLANNED operations
+        (`GET /api/v1/audit-events` and `/{id}`; `GET`/`POST /api/v1/records`, `GET`/`PATCH /api/v1/records/{id}`,
+        `GET /api/v1/records/{id}/history`, `POST /api/v1/records/{id}/archive|restore|transfer-ownership|assign`),
+        documented contracts-first (records v1.1, audit v1.3) with no handler yet. Audit export and retention are
+        deferred and deliberately not planned (plan gap 9), so no `AUDIT_EXPORT_NOT_ALLOWED` or
+        `AUDIT_RETENTION_RESTRICTS_ACCESS` code is issued.
         The contract test (`tests/api_contract.rs`) accounts exactly: documented operations = implemented routes + the explicit
         PLANNED list, no overlap and no gap, and each implementation task removes its entries from PLANNED as its handler
         lands. Until then a planned operation answers the `RESOURCE_NOT_FOUND` envelope (404, or 405 when its path is
@@ -18,7 +24,8 @@ info:
         the named token abilities (`x-required-abilities`) AND the named permissions (`x-required-permissions`), checked fresh
         per request. By default any one named permission satisfies the permission half; an operation with `x-required-permissions-mode:
         all` requires every named ability and every named permission (privilege assignment needs `users:write` + `roles:write`
-        and `manage_users` + `manage_roles` together). `x-access: public` routes need no token; `x-access: self` routes need
+        and `manage_users` + `manage_roles` together; record ownership transfer needs `records:write` + `records:transfer`
+        and `manage_records` + `transfer_record_ownership` together). `x-access: public` routes need no token; `x-access: self` routes need
         a valid token but no ability — except `POST /api/v1/logout`, which also accepts the web session cookie (h-dashboard
         #2448, a recorded gap against the shared contracts) and is the only v1 operation a cookie authenticates.
         Authenticated routes share a general limit of 60 requests a minute per user (a cookie logout counts in the same
@@ -46,22 +53,45 @@ info:
         `CURRENT_PASSWORD_INVALID` and `PASSWORD_POLICY_FAILED` are the shared identity contract's codes (v0.8 section 13);
         `CSRF_TOKEN_MISMATCH` (419, the logout cookie branch) is likewise a local addition; the shared contract's
         `ACCESS_DENIED` maps to `AUTH_FORBIDDEN` here and its delegation codes are deferred with general delegation.
+        Records + Audit adds the shared contracts' own codes reachable from the planned operations:
+        `RECORD_NOT_FOUND` 404 (missing or out of scope, identical), `RECORD_VERSION_CONFLICT` 409,
+        `RECORD_ARCHIVED` 409, `RECORD_SCOPE_REQUIRED` 422, `RELATED_UNIT_OUT_OF_SCOPE` 403,
+        `AUDIT_EVENT_NOT_FOUND` 404 (identical out of scope), `AUDIT_ACCESS_DENIED` 403 (the audit gate, instead of
+        the generic `AUTH_FORBIDDEN`) and `AUDIT_FILTER_INVALID` 422. The remaining records codes are deferred with
+        explicit decisions: `RECORD_HAS_DEPENDENCIES` needs a physical-delete operation, which this phase does not
+        have; `RECORD_STATE_RESTRICTS_CHANGE` needs a published/approved lifecycle state beyond active/archived;
+        `OWNERSHIP_CHANGE_NOT_ALLOWED` and `ASSIGNMENT_CHANGE_NOT_ALLOWED` would only rename the gate refusal, which
+        stays `AUTH_FORBIDDEN` like every gated operation.
 
 
         `Idempotency-Key` (8-128 characters, kept 24 hours; same key and body replays the same 201, a different body is 409
-        `CONFLICT`) is honoured on `POST /api/v1/users` and `POST /api/v1/roles`, and `If-Match`
+        `CONFLICT`) is honoured on `POST /api/v1/users`, `POST /api/v1/roles` and (PLANNED) `POST /api/v1/records`, and `If-Match`
         (an `ETag` from `updated_at`; a stale value is 412 `PRECONDITION_FAILED`) is honoured on
         `PUT /api/v1/users/{id}`, `PATCH /api/v1/roles/{role_id}` and `PUT /api/v1/roles/{role_id}/permissions`.
+        The planned record edit is the deliberate exception (plan gap 11): its `If-Match` is required, carries the
+        record `version`, a missing or malformed value is 422 naming `if_match`, and a stale version is 409
+        `RECORD_VERSION_CONFLICT`, per the records contract.
+
+
+        Records visibility (plan gap 12): `manage_records` plus one of recording unit / subject unit / unit owner
+        inside the caller's accessible units; a unit-less record only for its personal owner, creator or assignee;
+        no admin shortcut; out of scope is the same 404 `RECORD_NOT_FOUND`. Audit visibility is the write-time
+        snapshot of each event, fail-closed, with the same 404 `AUDIT_EVENT_NOT_FOUND` out of scope. The new
+        permissions `view_audit`, `manage_records` and `transfer_record_ownership` are seeded to `admin` only, and
+        their abilities (`audit:read`; `records:read` + `records:write`; `records:transfer`) only ever attenuate.
 
 
         This document carries no examples, so no real or personal data can leak through it.
 
         "
 x-planned-contract:
-    status: implemented
-    section: user-role-management
-    note: 'No operation is planned any more: the activity log (task 11 of 12) was the last x-planned operation, and the
-        contract test PLANNED list is empty, so documented operations are exactly the implemented routes.'
+    status: planned
+    section: records-audit
+    note: 'Records + Audit task 1 of 12: exactly 11 operations are x-planned (audit-events list/show task 6/12;
+        records list/create/show task 9/12; records patch/archive/restore/transfer-ownership/assign task 10/12;
+        records history task 11/12) and the contract test PLANNED list names exactly them. Each implementation
+        task removes its entries as its handler lands, back to PLANNED=0 at task 11/12. Audit export and retention
+        are deferred and not planned (plan gap 9).'
 servers:
     - url: /
       description: Same origin as the web application; paths are absolute.
@@ -84,6 +114,10 @@ tags:
       description: Permission administration and direct grants.
     - name: activity-log
       description: Scoped audit trail.
+    - name: audit-events
+      description: General append-only audit events, scoped to the caller (PLANNED, Records + Audit task 6 of 12).
+    - name: records
+      description: General record envelope with ownership and assignment (PLANNED, Records + Audit tasks 9-11 of 12).
 paths:
     /api/v1/health:
         get:
@@ -3416,6 +3450,1133 @@ paths:
                         application/json:
                             schema:
                                 $ref: '#/components/schemas/ApiError'
+    /api/v1/audit-events:
+        get:
+            tags:
+                - audit-events
+            operationId: listAuditEvents
+            summary: List audit events in the caller's scope
+            description:
+                "PLANNED (Records + Audit task 6 of 12): documented contracts-first, no handler yet, clients must not
+                call it. Requires `audit:read` + `view_audit`, the independent audit gate (audit v1.3 section 8), not
+                `manage_users`. Only events whose write-time visibility snapshot intersects the caller's accessible
+                units are listed (global events such as role/permission changes are visible to every gate holder;
+                unknown subjects stay hidden, fail-closed; no admin shortcut). Newest first. Filters only narrow that
+                set: actor, action, subject, outcome, request id and time range (audit v1.3 section 8). An invalid
+                filter value is 422 `AUDIT_FILTER_INVALID` naming the field, never a silent fallback; invalid pagination
+                is 422 `VALIDATION_FAILED` like every list. A successful read is itself audited (`audit.read`). Audit
+                export and retention are deferred (plan gap 9) and are not part of this contract."
+            x-planned: true
+            x-implementation-task: '6/12'
+            x-required-abilities:
+                - audit:read
+            x-required-permissions:
+                - view_audit
+            security:
+                - bearerAuth: []
+            parameters:
+                - name: actor_user_id
+                  in: query
+                  required: false
+                  description: Only events performed by this user.
+                  schema:
+                      type: integer
+                      format: int64
+                      minimum: 1
+                - name: actor_type
+                  in: query
+                  required: false
+                  description: Only events by this actor type.
+                  schema:
+                      type: string
+                      enum:
+                          - user
+                          - system
+                          - service
+                - name: action
+                  in: query
+                  required: false
+                  description: Only events with this action code (for example `record.created`).
+                  schema:
+                      type: string
+                - name: subject_type
+                  in: query
+                  required: false
+                  description: Only events about this subject type.
+                  schema:
+                      type: string
+                - name: subject_id
+                  in: query
+                  required: false
+                  description: Only events about this subject id; requires `subject_type`.
+                  schema:
+                      type: integer
+                      format: int64
+                      minimum: 1
+                - name: outcome
+                  in: query
+                  required: false
+                  description: Only events with this outcome.
+                  schema:
+                      type: string
+                      enum:
+                          - SUCCESS
+                          - DENIED
+                          - FAILURE
+                - name: request_id
+                  in: query
+                  required: false
+                  description: Only events of this request (correlation id).
+                  schema:
+                      type: string
+                - name: from
+                  in: query
+                  required: false
+                  description: Only events at or after this instant (ISO-8601 UTC), on `occurred_at`.
+                  schema:
+                      type: string
+                      format: date-time
+                - name: to
+                  in: query
+                  required: false
+                  description: Only events at or before this instant (ISO-8601 UTC), on `occurred_at`.
+                  schema:
+                      type: string
+                      format: date-time
+                - name: page
+                  in: query
+                  required: false
+                  description: Page number, a positive whole number.
+                  schema:
+                      type: integer
+                      minimum: 1
+                      maximum: 4294967295
+                      default: 1
+                - name: per_page
+                  in: query
+                  required: false
+                  description: Page size; defaults to 20 and caps at 100. An invalid value is 422, never a silent clamp.
+                  schema:
+                      type: integer
+                      minimum: 1
+                      maximum: 100
+                      default: 20
+            responses:
+                '200':
+                    description: 'One page of audit events, newest first.'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/AuditEventListResponse'
+                '401':
+                    description:
+                        'No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause is never
+                        distinguished.'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '403':
+                    description:
+                        "Authenticated, but the `audit:read` + `view_audit` gate is not met (`AUDIT_ACCESS_DENIED`, the audit
+                        contract's own code instead of the generic `AUTH_FORBIDDEN`), or the caller must change their own
+                        password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants access; the fresh Spatie
+                        permission is checked on every request."
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '422':
+                    description:
+                        'A filter is invalid (`AUDIT_FILTER_INVALID`, `errors` names each invalid filter), or pagination is
+                        invalid (`VALIDATION_FAILED`).'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '429':
+                    description:
+                        'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait `Retry-
+                        After` seconds.'
+                    headers:
+                        Retry-After:
+                            $ref: '#/components/headers/RetryAfter'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+    /api/v1/audit-events/{id}:
+        get:
+            tags:
+                - audit-events
+            operationId: getAuditEvent
+            summary: Show one audit event
+            description:
+                'PLANNED (Records + Audit task 6 of 12): documented contracts-first, no handler yet, clients must not
+                call it. Requires `audit:read` + `view_audit`. The event is visible only under the same write-time
+                snapshot rule as the list; outside it the answer is the identical 404 as a missing event. `changes`
+                never carries a secret, token, password or full national code (masked or omitted at write time). A
+                successful read is itself audited (`audit.read`). There is no update or delete operation for audit
+                events on any surface (append-only, audit v1.3 section 7).'
+            x-planned: true
+            x-implementation-task: '6/12'
+            x-required-abilities:
+                - audit:read
+            x-required-permissions:
+                - view_audit
+            security:
+                - bearerAuth: []
+            parameters:
+                - name: id
+                  in: path
+                  required: true
+                  description: The numeric id.
+                  schema:
+                      type: integer
+                      format: int64
+                      minimum: 1
+            responses:
+                '200':
+                    description: 'The audit event.'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/AuditEventResponse'
+                '401':
+                    description:
+                        'No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause is never
+                        distinguished.'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '403':
+                    description:
+                        "Authenticated, but the `audit:read` + `view_audit` gate is not met (`AUDIT_ACCESS_DENIED`, the audit
+                        contract's own code instead of the generic `AUTH_FORBIDDEN`), or the caller must change their own
+                        password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants access; the fresh Spatie
+                        permission is checked on every request."
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '404':
+                    description: "The audit event does not exist or is outside the caller's snapshot visibility scope
+                        (`AUDIT_EVENT_NOT_FOUND`), identical either way, so existence never leaks. There is no admin shortcut."
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '429':
+                    description:
+                        'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait `Retry-
+                        After` seconds.'
+                    headers:
+                        Retry-After:
+                            $ref: '#/components/headers/RetryAfter'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+    /api/v1/records:
+        get:
+            tags:
+                - records
+            operationId: listRecords
+            summary: List records visible to the caller
+            description:
+                "PLANNED (Records + Audit task 9 of 12): documented contracts-first, no handler yet, clients must not
+                call it. Requires `records:read` + `manage_records`. Visibility (plan gap 12): the caller needs
+                `manage_records` and one of the record's recording unit, subject unit or unit owner inside their
+                accessible units; a completely unit-less record is visible only to its personal owner, its creator or
+                its assignee. Assignee status alone never opens a unit record outside scope, and there is no admin
+                shortcut. Archived records are excluded by default (records v1.1 section 8); `status=archived` lists the
+                archived ones the caller can see. Search and filters only narrow the visible set. Invalid pagination,
+                filter, sort or direction values are 422 naming the field, never a silent clamp or fallback."
+            x-planned: true
+            x-implementation-task: '9/12'
+            x-required-abilities:
+                - records:read
+            x-required-permissions:
+                - manage_records
+            security:
+                - bearerAuth: []
+            parameters:
+                - name: search
+                  in: query
+                  required: false
+                  description: Every whitespace-separated word must match the title. A blank value is ignored.
+                  schema:
+                      type: string
+                - name: type
+                  in: query
+                  required: false
+                  description: Only records of this type.
+                  schema:
+                      type: string
+                      enum:
+                          - general
+                - name: status
+                  in: query
+                  required: false
+                  description: Lifecycle status; archived records are excluded unless asked for.
+                  schema:
+                      type: string
+                      enum:
+                          - active
+                          - archived
+                      default: active
+                - name: recording_unit_id
+                  in: query
+                  required: false
+                  description: Only records recorded by this unit.
+                  schema:
+                      type: integer
+                      format: int64
+                      minimum: 1
+                - name: subject_unit_id
+                  in: query
+                  required: false
+                  description: Only records about this unit.
+                  schema:
+                      type: integer
+                      format: int64
+                      minimum: 1
+                - name: owner_type
+                  in: query
+                  required: false
+                  description: Only records with this owner type.
+                  schema:
+                      type: string
+                      enum:
+                          - user
+                          - unit
+                - name: owner_id
+                  in: query
+                  required: false
+                  description: Only records owned by this user or unit id (with `owner_type`).
+                  schema:
+                      type: integer
+                      format: int64
+                      minimum: 1
+                - name: assignee_user_id
+                  in: query
+                  required: false
+                  description: Only records assigned to this user.
+                  schema:
+                      type: integer
+                      format: int64
+                      minimum: 1
+                - name: creator_user_id
+                  in: query
+                  required: false
+                  description: Only records created by this user.
+                  schema:
+                      type: integer
+                      format: int64
+                      minimum: 1
+                - name: sort
+                  in: query
+                  required: false
+                  description: Sort key, from this allowlist only.
+                  schema:
+                      type: string
+                      enum:
+                          - id
+                          - created_at
+                          - updated_at
+                          - title
+                      default: created_at
+                - name: direction
+                  in: query
+                  required: false
+                  description: Sort direction.
+                  schema:
+                      type: string
+                      enum:
+                          - asc
+                          - desc
+                      default: desc
+                - name: page
+                  in: query
+                  required: false
+                  description: Page number, a positive whole number.
+                  schema:
+                      type: integer
+                      minimum: 1
+                      maximum: 4294967295
+                      default: 1
+                - name: per_page
+                  in: query
+                  required: false
+                  description: Page size; defaults to 20 and caps at 100. An invalid value is 422, never a silent clamp.
+                  schema:
+                      type: integer
+                      minimum: 1
+                      maximum: 100
+                      default: 20
+            responses:
+                '200':
+                    description: 'One page of visible records.'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/RecordListResponse'
+                '401':
+                    description:
+                        'No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause is never
+                        distinguished.'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '403':
+                    description:
+                        'Authenticated, but the `records:read` + `manage_records` gate is not met (`AUTH_FORBIDDEN`), or the
+                        caller must change their own password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants
+                        access; the fresh Spatie permission is checked on every request.'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '422':
+                    description: 'Validation failed (`VALIDATION_FAILED`); `errors` names each invalid field.'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '429':
+                    description:
+                        'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait `Retry-
+                        After` seconds.'
+                    headers:
+                        Retry-After:
+                            $ref: '#/components/headers/RetryAfter'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+        post:
+            tags:
+                - records
+            operationId: createRecord
+            summary: Create a general record
+            description:
+                "PLANNED (Records + Audit task 9 of 12): documented contracts-first, no handler yet, clients must not
+                call it. Requires `records:write` + `manage_records`. The creator is taken from the authenticated
+                account and can never be supplied by the client (records v1.1 section 5); unknown fields, including any
+                creator field, are named in the 422. Owner, recording unit, subject unit and assignee are independent
+                relations (section 3): the owner defaults to the creator personally when omitted, and
+                `owner_type`/`owner_id` must be given together. A referenced unit (owner, recording or subject) outside
+                the caller's accessible units — or not existing, identically — is 403 `RELATED_UNIT_OUT_OF_SCOPE`; a
+                unit-less record owned by someone other than the creator needs a recording or subject unit, else 422
+                `RECORD_SCOPE_REQUIRED` naming `scope` (plan gap 12). Creation and its initial relations are atomic and
+                audited (`record.created`). `Idempotency-Key` is honoured like on `POST /users`: same key and body
+                replays the same 201, a different body is 409 `CONFLICT`."
+            x-planned: true
+            x-implementation-task: '9/12'
+            x-required-abilities:
+                - records:write
+            x-required-permissions:
+                - manage_records
+            security:
+                - bearerAuth: []
+            parameters:
+                - $ref: '#/components/parameters/IdempotencyKey'
+            requestBody:
+                required: true
+                content:
+                    application/json:
+                        schema:
+                            $ref: '#/components/schemas/CreateRecordRequest'
+            responses:
+                '201':
+                    description: 'The created record, `version` 1 and `status` `active`.'
+                    headers:
+                        ETag:
+                            $ref: '#/components/headers/RecordETag'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/RecordResponse'
+                '401':
+                    description:
+                        'No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause is never
+                        distinguished.'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '403':
+                    description:
+                        "Authenticated, but the `records:write` + `manage_records` gate is not met (`AUTH_FORBIDDEN`), or the
+                        caller must change their own password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants
+                        access; the fresh Spatie permission is checked on every request. A referenced unit outside the caller's
+                        accessible units is `RELATED_UNIT_OUT_OF_SCOPE`."
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '409':
+                    description: 'The `Idempotency-Key` was already used with a different body (`CONFLICT`).'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '422':
+                    description:
+                        'Validation failed (`VALIDATION_FAILED`); `errors` names each invalid field. A unit-less record owned by
+                        another user without a recording or subject unit is `RECORD_SCOPE_REQUIRED` naming `scope`.'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '429':
+                    description:
+                        'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait `Retry-
+                        After` seconds.'
+                    headers:
+                        Retry-After:
+                            $ref: '#/components/headers/RetryAfter'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+    /api/v1/records/{id}:
+        get:
+            tags:
+                - records
+            operationId: getRecord
+            summary: Show one record
+            description:
+                "PLANNED (Records + Audit task 9 of 12): documented contracts-first, no handler yet, clients must not
+                call it. Requires `records:read` + `manage_records`. Visibility (plan gap 12): the caller needs
+                `manage_records` and one of the record's recording unit, subject unit or unit owner inside their
+                accessible units; a completely unit-less record is visible only to its personal owner, its creator or
+                its assignee. Assignee status alone never opens a unit record outside scope, and there is no admin
+                shortcut. An archived record the caller can see is still shown (archiving removes it from the default
+                list, not from its history). The `ETag` header carries the record `version` for the `If-Match`
+                precondition of the edit operation."
+            x-planned: true
+            x-implementation-task: '9/12'
+            x-required-abilities:
+                - records:read
+            x-required-permissions:
+                - manage_records
+            security:
+                - bearerAuth: []
+            parameters:
+                - name: id
+                  in: path
+                  required: true
+                  description: The numeric id.
+                  schema:
+                      type: integer
+                      format: int64
+                      minimum: 1
+            responses:
+                '200':
+                    description: 'The record.'
+                    headers:
+                        ETag:
+                            $ref: '#/components/headers/RecordETag'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/RecordResponse'
+                '401':
+                    description:
+                        'No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause is never
+                        distinguished.'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '403':
+                    description:
+                        'Authenticated, but the `records:read` + `manage_records` gate is not met (`AUTH_FORBIDDEN`), or the
+                        caller must change their own password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants
+                        access; the fresh Spatie permission is checked on every request.'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '404':
+                    description:
+                        "The record does not exist or is outside the caller's visibility scope (`RECORD_NOT_FOUND`), identical
+                        either way, so existence never leaks. There is no admin shortcut."
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '429':
+                    description:
+                        'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait `Retry-
+                        After` seconds.'
+                    headers:
+                        Retry-After:
+                            $ref: '#/components/headers/RetryAfter'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+        patch:
+            tags:
+                - records
+            operationId: updateRecord
+            summary: Edit a record's title and description
+            description:
+                'PLANNED (Records + Audit task 10 of 12): documented contracts-first, no handler yet, clients must not
+                call it. Requires `records:write` + `manage_records`. Only `title` and `description` are editable here;
+                owner, recording unit, subject unit and assignee change through their own operations, and the creator
+                never changes (records v1.1 sections 3 and 6). `If-Match` is REQUIRED and carries the record version
+                from the last read (the `ETag`/`version` value): a missing or malformed value is 422 `VALIDATION_FAILED`
+                naming `if_match`, and a stale version is 409 `RECORD_VERSION_CONFLICT` — a deliberate deviation from
+                the user/role edits, whose optional `If-Match` answers 412 (plan gap 11, records v1.1 sections 7 and
+                12). An archived record refuses the edit with 409 `RECORD_ARCHIVED`. At least one field must be present;
+                a patch that changes nothing is a no-op success (version unchanged, no audit row). An effective edit
+                increments `version` and is audited with before/after values.'
+            x-planned: true
+            x-implementation-task: '10/12'
+            x-required-abilities:
+                - records:write
+            x-required-permissions:
+                - manage_records
+            security:
+                - bearerAuth: []
+            parameters:
+                - name: id
+                  in: path
+                  required: true
+                  description: The numeric id.
+                  schema:
+                      type: integer
+                      format: int64
+                      minimum: 1
+                - $ref: '#/components/parameters/RecordIfMatch'
+            requestBody:
+                required: true
+                content:
+                    application/json:
+                        schema:
+                            $ref: '#/components/schemas/UpdateRecordRequest'
+            responses:
+                '200':
+                    description: 'The edited record, with its new `version`.'
+                    headers:
+                        ETag:
+                            $ref: '#/components/headers/RecordETag'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/RecordResponse'
+                '401':
+                    description:
+                        'No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause is never
+                        distinguished.'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '403':
+                    description:
+                        'Authenticated, but the `records:write` + `manage_records` gate is not met (`AUTH_FORBIDDEN`), or the
+                        caller must change their own password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants
+                        access; the fresh Spatie permission is checked on every request.'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '404':
+                    description:
+                        "The record does not exist or is outside the caller's visibility scope (`RECORD_NOT_FOUND`), identical
+                        either way, so existence never leaks. There is no admin shortcut."
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '409':
+                    description: 'The `If-Match` version is stale (`RECORD_VERSION_CONFLICT`), or the record is archived
+                        (`RECORD_ARCHIVED`). Nothing changes.'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '422':
+                    description:
+                        'Validation failed (`VALIDATION_FAILED`); `errors` names each invalid field. A missing or malformed `If-
+                        Match` names `if_match`.'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '429':
+                    description:
+                        'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait `Retry-
+                        After` seconds.'
+                    headers:
+                        Retry-After:
+                            $ref: '#/components/headers/RetryAfter'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+    /api/v1/records/{id}/history:
+        get:
+            tags:
+                - records
+            operationId: listRecordHistory
+            summary: List a record's audit history
+            description:
+                'PLANNED (Records + Audit task 11 of 12): documented contracts-first, no handler yet, clients must not
+                call it. Requires `records:read` + `manage_records` and the same visibility as the record itself — no
+                separate `view_audit` is needed for the history of a record the caller can already see, and a record
+                outside scope answers the identical 404. The entries are the general audit events whose subject is this
+                record (creation, edits, archive/restore, ownership and assignment changes with before/after), newest
+                first, in the one pagination shape. Archiving never breaks this history (records v1.1 section 8).'
+            x-planned: true
+            x-implementation-task: '11/12'
+            x-required-abilities:
+                - records:read
+            x-required-permissions:
+                - manage_records
+            security:
+                - bearerAuth: []
+            parameters:
+                - name: id
+                  in: path
+                  required: true
+                  description: The numeric id.
+                  schema:
+                      type: integer
+                      format: int64
+                      minimum: 1
+                - name: page
+                  in: query
+                  required: false
+                  description: Page number, a positive whole number.
+                  schema:
+                      type: integer
+                      minimum: 1
+                      maximum: 4294967295
+                      default: 1
+                - name: per_page
+                  in: query
+                  required: false
+                  description: Page size; defaults to 20 and caps at 100. An invalid value is 422, never a silent clamp.
+                  schema:
+                      type: integer
+                      minimum: 1
+                      maximum: 100
+                      default: 20
+            responses:
+                '200':
+                    description: "One page of the record's audit events, newest first."
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/AuditEventListResponse'
+                '401':
+                    description:
+                        'No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause is never
+                        distinguished.'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '403':
+                    description:
+                        'Authenticated, but the `records:read` + `manage_records` gate is not met (`AUTH_FORBIDDEN`), or the
+                        caller must change their own password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants
+                        access; the fresh Spatie permission is checked on every request.'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '404':
+                    description:
+                        "The record does not exist or is outside the caller's visibility scope (`RECORD_NOT_FOUND`), identical
+                        either way, so existence never leaks. There is no admin shortcut."
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '422':
+                    description: 'Validation failed (`VALIDATION_FAILED`); `errors` names each invalid field.'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '429':
+                    description:
+                        'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait `Retry-
+                        After` seconds.'
+                    headers:
+                        Retry-After:
+                            $ref: '#/components/headers/RetryAfter'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+    /api/v1/records/{id}/archive:
+        post:
+            tags:
+                - records
+            operationId: archiveRecord
+            summary: Archive a record
+            description:
+                'PLANNED (Records + Audit task 10 of 12): documented contracts-first, no handler yet, clients must not
+                call it. Requires `records:write` + `manage_records`. Archiving removes the record from the default list
+                while keeping the record, its relations and its full history (records v1.1 section 8); there is no
+                physical delete operation. No request body: an absent or empty body (or `{}`) only. Archiving a record
+                that is already archived is a no-op success (version unchanged, no audit row); an effective change
+                increments `version` and is audited.'
+            x-planned: true
+            x-implementation-task: '10/12'
+            x-required-abilities:
+                - records:write
+            x-required-permissions:
+                - manage_records
+            security:
+                - bearerAuth: []
+            parameters:
+                - name: id
+                  in: path
+                  required: true
+                  description: The numeric id.
+                  schema:
+                      type: integer
+                      format: int64
+                      minimum: 1
+            responses:
+                '200':
+                    description: 'The record, archived.'
+                    headers:
+                        ETag:
+                            $ref: '#/components/headers/RecordETag'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/RecordResponse'
+                '401':
+                    description:
+                        'No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause is never
+                        distinguished.'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '403':
+                    description:
+                        'Authenticated, but the `records:write` + `manage_records` gate is not met (`AUTH_FORBIDDEN`), or the
+                        caller must change their own password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants
+                        access; the fresh Spatie permission is checked on every request.'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '404':
+                    description:
+                        "The record does not exist or is outside the caller's visibility scope (`RECORD_NOT_FOUND`), identical
+                        either way, so existence never leaks. There is no admin shortcut."
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '422':
+                    description: 'Validation failed (`VALIDATION_FAILED`); `errors` names each invalid field.'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '429':
+                    description:
+                        'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait `Retry-
+                        After` seconds.'
+                    headers:
+                        Retry-After:
+                            $ref: '#/components/headers/RetryAfter'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+    /api/v1/records/{id}/restore:
+        post:
+            tags:
+                - records
+            operationId: restoreRecord
+            summary: Restore an archived record
+            description:
+                'PLANNED (Records + Audit task 10 of 12): documented contracts-first, no handler yet, clients must not
+                call it. Requires `records:write` + `manage_records`. Restoring is its own operation with its own
+                permission check (records v1.1 section 8), not an edit. No request body: an absent or empty body (or
+                `{}`) only. Restoring a record that is already active is a no-op success (version unchanged, no audit
+                row); an effective change increments `version` and is audited.'
+            x-planned: true
+            x-implementation-task: '10/12'
+            x-required-abilities:
+                - records:write
+            x-required-permissions:
+                - manage_records
+            security:
+                - bearerAuth: []
+            parameters:
+                - name: id
+                  in: path
+                  required: true
+                  description: The numeric id.
+                  schema:
+                      type: integer
+                      format: int64
+                      minimum: 1
+            responses:
+                '200':
+                    description: 'The record, restored to `active`.'
+                    headers:
+                        ETag:
+                            $ref: '#/components/headers/RecordETag'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/RecordResponse'
+                '401':
+                    description:
+                        'No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause is never
+                        distinguished.'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '403':
+                    description:
+                        'Authenticated, but the `records:write` + `manage_records` gate is not met (`AUTH_FORBIDDEN`), or the
+                        caller must change their own password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants
+                        access; the fresh Spatie permission is checked on every request.'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '404':
+                    description:
+                        "The record does not exist or is outside the caller's visibility scope (`RECORD_NOT_FOUND`), identical
+                        either way, so existence never leaks. There is no admin shortcut."
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '422':
+                    description: 'Validation failed (`VALIDATION_FAILED`); `errors` names each invalid field.'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '429':
+                    description:
+                        'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait `Retry-
+                        After` seconds.'
+                    headers:
+                        Retry-After:
+                            $ref: '#/components/headers/RetryAfter'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+    /api/v1/records/{id}/transfer-ownership:
+        post:
+            tags:
+                - records
+            operationId: transferRecordOwnership
+            summary: Transfer a record's ownership
+            description:
+                "PLANNED (Records + Audit task 10 of 12): documented contracts-first, no handler yet, clients must not
+                call it. Dual gate: `records:write` + `records:transfer` abilities AND `manage_records` +
+                `transfer_record_ownership` permissions together — the special transfer permission never substitutes for
+                record visibility, and `manage_records` alone cannot transfer (records v1.1 section 6). A `reason` is
+                required and recorded with the before/after owner in the audit trail and the ownership history; the
+                creator, recording unit, subject unit and assignee do not change. A new unit owner outside the caller's
+                accessible units — or not existing, identically — is 403 `RELATED_UNIT_OUT_OF_SCOPE`. An archived record
+                refuses with 409 `RECORD_ARCHIVED`. Transferring to the current owner is a no-op success (version
+                unchanged, no audit row)."
+            x-planned: true
+            x-implementation-task: '10/12'
+            x-required-abilities:
+                - records:write
+                - records:transfer
+            x-required-permissions:
+                - manage_records
+                - transfer_record_ownership
+            x-required-permissions-mode: all
+            security:
+                - bearerAuth: []
+            parameters:
+                - name: id
+                  in: path
+                  required: true
+                  description: The numeric id.
+                  schema:
+                      type: integer
+                      format: int64
+                      minimum: 1
+            requestBody:
+                required: true
+                content:
+                    application/json:
+                        schema:
+                            $ref: '#/components/schemas/TransferRecordOwnershipRequest'
+            responses:
+                '200':
+                    description: 'The record with its new owner.'
+                    headers:
+                        ETag:
+                            $ref: '#/components/headers/RecordETag'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/RecordResponse'
+                '401':
+                    description:
+                        'No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause is never
+                        distinguished.'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '403':
+                    description: "Authenticated, but the dual `records:write` + `records:transfer` / `manage_records` +
+                        `transfer_record_ownership` gate is not met (`AUTH_FORBIDDEN`), or the caller must change their own
+                        password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants access; the fresh Spatie
+                        permission is checked on every request. A new unit owner outside the caller's accessible units is
+                        `RELATED_UNIT_OUT_OF_SCOPE`."
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '404':
+                    description:
+                        "The record does not exist or is outside the caller's visibility scope (`RECORD_NOT_FOUND`), identical
+                        either way, so existence never leaks. There is no admin shortcut."
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '409':
+                    description: 'The record is archived (`RECORD_ARCHIVED`). Nothing changes.'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '422':
+                    description: 'Validation failed (`VALIDATION_FAILED`); `errors` names each invalid field.'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '429':
+                    description:
+                        'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait `Retry-
+                        After` seconds.'
+                    headers:
+                        Retry-After:
+                            $ref: '#/components/headers/RetryAfter'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+    /api/v1/records/{id}/assign:
+        post:
+            tags:
+                - records
+            operationId: assignRecord
+            summary: Assign or unassign a record
+            description:
+                "PLANNED (Records + Audit task 10 of 12): documented contracts-first, no handler yet, clients must not
+                call it. Requires `records:write` + `manage_records`. Sets the assignee (the person responsible for the
+                current action) or clears it with `assignee_user_id: null`; the assignment history is kept and the owner
+                and creator never change (records v1.1 sections 3 and 6). Assignment alone never grants visibility on a
+                unit record outside the assignee's scope (plan gap 12). An archived record refuses with 409
+                `RECORD_ARCHIVED`. Assigning the current assignee again is a no-op success (version unchanged, no audit
+                row)."
+            x-planned: true
+            x-implementation-task: '10/12'
+            x-required-abilities:
+                - records:write
+            x-required-permissions:
+                - manage_records
+            security:
+                - bearerAuth: []
+            parameters:
+                - name: id
+                  in: path
+                  required: true
+                  description: The numeric id.
+                  schema:
+                      type: integer
+                      format: int64
+                      minimum: 1
+            requestBody:
+                required: true
+                content:
+                    application/json:
+                        schema:
+                            $ref: '#/components/schemas/AssignRecordRequest'
+            responses:
+                '200':
+                    description: 'The record with its new assignee.'
+                    headers:
+                        ETag:
+                            $ref: '#/components/headers/RecordETag'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/RecordResponse'
+                '401':
+                    description:
+                        'No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause is never
+                        distinguished.'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '403':
+                    description:
+                        'Authenticated, but the `records:write` + `manage_records` gate is not met (`AUTH_FORBIDDEN`), or the
+                        caller must change their own password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants
+                        access; the fresh Spatie permission is checked on every request.'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '404':
+                    description:
+                        "The record does not exist or is outside the caller's visibility scope (`RECORD_NOT_FOUND`), identical
+                        either way, so existence never leaks. There is no admin shortcut."
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '409':
+                    description: 'The record is archived (`RECORD_ARCHIVED`). Nothing changes.'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '422':
+                    description: 'Validation failed (`VALIDATION_FAILED`); `errors` names each invalid field.'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '429':
+                    description:
+                        'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait `Retry-
+                        After` seconds.'
+                    headers:
+                        Retry-After:
+                            $ref: '#/components/headers/RetryAfter'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
 components:
     securitySchemes:
         bearerAuth:
@@ -3446,6 +4607,13 @@ components:
                 unchanged; a stale value answers 412 `PRECONDITION_FAILED`.
             schema:
                 type: string
+        RecordETag:
+            description: 'PLANNED (Records + Audit tasks 9-10 of 12): the record `version` as a quoted ETag (for example
+                `"3"`), to send back as `If-Match` on the record edit. Unlike the user/role `ETag` it is the
+                version number itself, and a stale value answers 409 `RECORD_VERSION_CONFLICT`.'
+            schema:
+                type: string
+                pattern: '^"[0-9]+"$'
         ClearSiteData:
             description:
                 'Sent as `Clear-Site-Data: "cache"` exactly when a logout closed a web session (the web `POST /logout`
@@ -3462,7 +4630,8 @@ components:
             required: false
             description:
                 '8-128 characters, kept 24 hours. Replaying the same key with the same body returns the same 201; the
-                same key with a different body is 409 `CONFLICT`. Honoured on `POST /users` and `POST /roles`.'
+                same key with a different body is 409 `CONFLICT`. Honoured on `POST /users`, `POST /roles` and
+                (PLANNED) `POST /records`.'
             schema:
                 type: string
                 minLength: 8
@@ -3473,9 +4642,21 @@ components:
             required: false
             description: 'The `ETag` from the last read of this resource. Honoured on `PUT /users/{id}`,
                 `PATCH /roles/{role_id}` and `PUT /roles/{role_id}/permissions`. When sent and stale, the answer is
-                412 `PRECONDITION_FAILED`; when absent, the edit proceeds without the precondition.'
+                412 `PRECONDITION_FAILED`; when absent, the edit proceeds without the precondition. The planned
+                record edit uses `RecordIfMatch` instead (required, version-based, 409 on conflict).'
             schema:
                 type: string
+        RecordIfMatch:
+            name: If-Match
+            in: header
+            required: true
+            description: 'PLANNED (Records + Audit task 10 of 12): the record `version` from the last read, as the
+                quoted `ETag` value (for example `"3"`). Required on `PATCH /records/{id}`: a missing or malformed
+                value is 422 `VALIDATION_FAILED` naming `if_match`, and a stale version is 409
+                `RECORD_VERSION_CONFLICT` — deliberately not the 412 of the user/role edits (plan gap 11).'
+            schema:
+                type: string
+                pattern: '^"[0-9]+"$'
     schemas:
         HealthResponse:
             type: object
@@ -3551,7 +4732,9 @@ components:
                 An ability a v1 token can carry. Abilities are issued only as the projection of the user's permissions
                 (`organization` yields `units:read`; `kargozini` or `manage_personnel` yields `persons:read`; any ticket permission
                 yields `tickets:read`, and `create_ticket` or `manage_unit_tickets` also yields `tickets:write`; `manage_users`
-                yields `users:read` + `users:write`; `manage_roles` yields `roles:read` + `roles:write`) and only ever attenuate
+                yields `users:read` + `users:write`; `manage_roles` yields `roles:read` + `roles:write`; `view_audit`
+                yields `audit:read`; `manage_records` yields `records:read` + `records:write`;
+                `transfer_record_ownership` yields `records:transfer`) and only ever attenuate
                 access, never grant it alone. Tokens issued before a mapping widened carry the new abilities only after their
                 next login or refresh; refresh rebuilds abilities from current permissions, never copies them.
             enum:
@@ -3563,6 +4746,10 @@ components:
                 - users:write
                 - roles:read
                 - roles:write
+                - audit:read
+                - records:read
+                - records:write
+                - records:transfer
         TokenResponse:
             type: object
             additionalProperties: false
@@ -4958,6 +6145,374 @@ components:
                     $ref: '#/components/schemas/PaginationMeta'
                 links:
                     $ref: '#/components/schemas/PaginationLinks'
+        Record:
+            type: object
+            additionalProperties: false
+            description: 'PLANNED (Records + Audit tasks 9-10 of 12): the general record envelope, exactly these keys.
+                `type` is the one reference type of this phase (`general`, title + description); owner, creator,
+                recording unit, subject unit and assignee are independent relations and never merged (records v1.1
+                section 3). `version` starts at 1 and increments on every effective mutation; it is the `If-Match`
+                value of the edit operation. No national code, secret or token ever appears here.'
+            required:
+                - id
+                - type
+                - title
+                - description
+                - status
+                - version
+                - creator_user_id
+                - owner_type
+                - owner_id
+                - recording_unit_id
+                - subject_unit_id
+                - assignee_user_id
+                - updated_by_user_id
+                - archived_at
+                - archived_by_user_id
+                - created_at
+                - updated_at
+            properties:
+                id:
+                    type: integer
+                    format: int64
+                type:
+                    type: string
+                    enum:
+                        - general
+                title:
+                    type: string
+                    minLength: 1
+                    maxLength: 255
+                description:
+                    type:
+                        - string
+                        - 'null'
+                    maxLength: 20000
+                status:
+                    type: string
+                    enum:
+                        - active
+                        - archived
+                version:
+                    type: integer
+                    format: int64
+                    minimum: 1
+                creator_user_id:
+                    type: integer
+                    format: int64
+                    description: The account that created the record; a historical fact, never changes.
+                owner_type:
+                    type: string
+                    enum:
+                        - user
+                        - unit
+                owner_id:
+                    type: integer
+                    format: int64
+                    description: The owning user id or unit id, per `owner_type`.
+                recording_unit_id:
+                    type:
+                        - integer
+                        - 'null'
+                    format: int64
+                subject_unit_id:
+                    type:
+                        - integer
+                        - 'null'
+                    format: int64
+                assignee_user_id:
+                    type:
+                        - integer
+                        - 'null'
+                    format: int64
+                updated_by_user_id:
+                    type:
+                        - integer
+                        - 'null'
+                    format: int64
+                    description: The account that last edited the record; null until the first edit.
+                archived_at:
+                    type:
+                        - string
+                        - 'null'
+                    format: date-time
+                archived_by_user_id:
+                    type:
+                        - integer
+                        - 'null'
+                    format: int64
+                created_at:
+                    type: string
+                    format: date-time
+                updated_at:
+                    type: string
+                    format: date-time
+        RecordResponse:
+            type: object
+            additionalProperties: false
+            required:
+                - data
+            properties:
+                data:
+                    $ref: '#/components/schemas/Record'
+        RecordListResponse:
+            type: object
+            additionalProperties: false
+            description: The one v1 pagination shape, shared by every list endpoint.
+            required:
+                - data
+                - meta
+                - links
+            properties:
+                data:
+                    type: array
+                    items:
+                        $ref: '#/components/schemas/Record'
+                meta:
+                    $ref: '#/components/schemas/PaginationMeta'
+                links:
+                    $ref: '#/components/schemas/PaginationLinks'
+        CreateRecordRequest:
+            type: object
+            additionalProperties: false
+            description: 'PLANNED (Records + Audit task 9 of 12). The creator is never accepted from the client. `type`
+                defaults to `general`, the only type of this phase. `owner_type` and `owner_id` are given together
+                or not at all (omitted owner = the creator personally). A referenced unit outside the accessible
+                units is 403 `RELATED_UNIT_OUT_OF_SCOPE`; a unit-less record owned by another user without a
+                recording or subject unit is 422 `RECORD_SCOPE_REQUIRED`.'
+            required:
+                - title
+            properties:
+                type:
+                    type: string
+                    enum:
+                        - general
+                    default: general
+                title:
+                    type: string
+                    minLength: 1
+                    maxLength: 255
+                description:
+                    type:
+                        - string
+                        - 'null'
+                    maxLength: 20000
+                owner_type:
+                    type: string
+                    enum:
+                        - user
+                        - unit
+                owner_id:
+                    type: integer
+                    format: int64
+                    minimum: 1
+                recording_unit_id:
+                    type:
+                        - integer
+                        - 'null'
+                    format: int64
+                    minimum: 1
+                subject_unit_id:
+                    type:
+                        - integer
+                        - 'null'
+                    format: int64
+                    minimum: 1
+                assignee_user_id:
+                    type:
+                        - integer
+                        - 'null'
+                    format: int64
+                    minimum: 1
+        UpdateRecordRequest:
+            type: object
+            additionalProperties: false
+            description:
+                'PLANNED (Records + Audit task 10 of 12): title and description only. At least one must be present;
+                neither is 422 `VALIDATION_FAILED`. `description: null` clears the description.'
+            required: []
+            properties:
+                title:
+                    type: string
+                    minLength: 1
+                    maxLength: 255
+                description:
+                    type:
+                        - string
+                        - 'null'
+                    maxLength: 20000
+        TransferRecordOwnershipRequest:
+            type: object
+            additionalProperties: false
+            description:
+                'PLANNED (Records + Audit task 10 of 12): the new owner and the required reason, recorded in the
+                audit trail and the ownership history (records v1.1 section 6).'
+            required:
+                - owner_type
+                - owner_id
+                - reason
+            properties:
+                owner_type:
+                    type: string
+                    enum:
+                        - user
+                        - unit
+                owner_id:
+                    type: integer
+                    format: int64
+                    minimum: 1
+                reason:
+                    type: string
+                    minLength: 1
+                    maxLength: 500
+        AssignRecordRequest:
+            type: object
+            additionalProperties: false
+            description: 'PLANNED (Records + Audit task 10 of 12): the new assignee, or null to unassign. The assignment
+                history is kept; owner and creator do not change.'
+            required:
+                - assignee_user_id
+            properties:
+                assignee_user_id:
+                    type:
+                        - integer
+                        - 'null'
+                    format: int64
+                    minimum: 1
+                reason:
+                    type:
+                        - string
+                        - 'null'
+                    maxLength: 500
+        AuditEventChange:
+            type: object
+            additionalProperties: false
+            description:
+                'One recorded field change. `before`/`after` carry ids, names, flags or short values only — never a
+                secret, token, password or full national code (redacted at write time, audit v1.3 section 5).'
+            required:
+                - field
+                - before
+                - after
+            properties:
+                field:
+                    type: string
+                before:
+                    description: The value before the change, or null when there was none.
+                after:
+                    description: The value after the change, or null when it was cleared.
+        AuditEvent:
+            type: object
+            additionalProperties: false
+            description:
+                'PLANNED (Records + Audit task 6 of 12): one general append-only audit event, exactly these keys
+                (audit v1.3 section 2). `action` is the stable action code (legacy activity-log type strings are
+                preserved; new codes are dotted). `authority_context` names the source of authority (effective
+                role/permission or system origin, delegation when it exists) and never a secret. The write-time
+                visibility snapshot itself is not exposed.'
+            required:
+                - id
+                - occurred_at
+                - recorded_at
+                - actor_type
+                - actor_user_id
+                - actor_name
+                - action
+                - subject_type
+                - subject_id
+                - outcome
+                - request_id
+                - description
+                - changes
+                - authority_context
+                - ip_address
+            properties:
+                id:
+                    type: integer
+                    format: int64
+                occurred_at:
+                    type: string
+                    format: date-time
+                recorded_at:
+                    type: string
+                    format: date-time
+                actor_type:
+                    type: string
+                    enum:
+                        - user
+                        - system
+                        - service
+                actor_user_id:
+                    type:
+                        - integer
+                        - 'null'
+                    format: int64
+                actor_name:
+                    type:
+                        - string
+                        - 'null'
+                action:
+                    type: string
+                subject_type:
+                    type:
+                        - string
+                        - 'null'
+                subject_id:
+                    type:
+                        - integer
+                        - 'null'
+                    format: int64
+                outcome:
+                    type: string
+                    enum:
+                        - SUCCESS
+                        - DENIED
+                        - FAILURE
+                request_id:
+                    type:
+                        - string
+                        - 'null'
+                    description: Correlation id of the request that caused the event; null on legacy rows.
+                description:
+                    type: string
+                changes:
+                    type: array
+                    items:
+                        $ref: '#/components/schemas/AuditEventChange'
+                authority_context:
+                    type:
+                        - object
+                        - 'null'
+                    additionalProperties: true
+                ip_address:
+                    type:
+                        - string
+                        - 'null'
+        AuditEventResponse:
+            type: object
+            additionalProperties: false
+            required:
+                - data
+            properties:
+                data:
+                    $ref: '#/components/schemas/AuditEvent'
+        AuditEventListResponse:
+            type: object
+            additionalProperties: false
+            description: The one v1 pagination shape, shared by every list endpoint.
+            required:
+                - data
+                - meta
+                - links
+            properties:
+                data:
+                    type: array
+                    items:
+                        $ref: '#/components/schemas/AuditEvent'
+                meta:
+                    $ref: '#/components/schemas/PaginationMeta'
+                links:
+                    $ref: '#/components/schemas/PaginationLinks'
         MessageResponse:
             type: object
             additionalProperties: false
@@ -4975,7 +6530,9 @@ components:
                 `PASSWORD_CHANGE_REQUIRED` are rust-health local additions (the shared contracts are silent on the
                 must-change flag); `CURRENT_PASSWORD_INVALID` and `PASSWORD_POLICY_FAILED` are the shared identity
                 contract's codes (v0.8 section 13); `CSRF_TOKEN_MISMATCH` (419) is a rust-health local addition for the
-                session-closing branch of `POST /api/v1/logout` (#2448); 500 `SERVER_ERROR` exposes no internal detail."
+                session-closing branch of `POST /api/v1/logout` (#2448); the `RECORD_*`/`AUDIT_*` codes are the shared
+                records v1.1 / audit v1.3 codes reachable from the PLANNED Records + Audit operations (export and
+                retention codes are deferred, plan gap 9); 500 `SERVER_ERROR` exposes no internal detail."
             required:
                 - message
                 - code
@@ -5007,6 +6564,14 @@ components:
                         - CURRENT_PASSWORD_INVALID
                         - PASSWORD_POLICY_FAILED
                         - CSRF_TOKEN_MISMATCH
+                        - RECORD_NOT_FOUND
+                        - RECORD_VERSION_CONFLICT
+                        - RECORD_ARCHIVED
+                        - RECORD_SCOPE_REQUIRED
+                        - RELATED_UNIT_OUT_OF_SCOPE
+                        - AUDIT_EVENT_NOT_FOUND
+                        - AUDIT_ACCESS_DENIED
+                        - AUDIT_FILTER_INVALID
                 errors:
                     type: object
                     description: Field errors, present only on 422.

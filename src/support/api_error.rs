@@ -102,6 +102,46 @@ pub enum ApiErrorCode {
     /// addition; the shared contracts document no cookie branch
     /// yet (recorded gap).
     CsrfTokenMismatch,
+    /// 404 — a record does not exist or is outside the caller's
+    /// visibility scope; the two are identical so existence never
+    /// leaks (shared contract, records v1.1 section 12; Records +
+    /// Audit task 1 of 12, handler in task 9).
+    RecordNotFound,
+    /// 409 — the `If-Match` version sent with a record edit is
+    /// stale (records v1.1 sections 7 and 12). A deliberate
+    /// deviation from the user/role edits, whose stale `If-Match`
+    /// is 412 `PreconditionFailed`: the records contract names
+    /// 409 for a version conflict (plan gap 11).
+    RecordVersionConflict,
+    /// 409 — an ordinary operation (edit, assign, transfer) was
+    /// attempted on an archived record (records v1.1 section 12).
+    RecordArchived,
+    /// 422 — a record was created without the organizational
+    /// scope its ownership needs (records v1.1 section 12): a
+    /// unit-less record may only be personal to its creator, so
+    /// an owner who is another user needs a recording or subject
+    /// unit (plan gap 12). The `errors` map names `scope`.
+    RecordScopeRequired,
+    /// 403 — a unit referenced by a record operation (owner,
+    /// recording or subject unit) is outside the caller's
+    /// accessible units, or does not exist; the two are identical
+    /// (records v1.1 section 12).
+    RelatedUnitOutOfScope,
+    /// 404 — an audit event does not exist or is outside the
+    /// caller's snapshot visibility scope; identical either way
+    /// (shared contract, audit v1.3 section 13; handler in task 6).
+    AuditEventNotFound,
+    /// 403 — the caller lacks the independent audit-read gate
+    /// (`view_audit` permission + `audit:read` ability; audit
+    /// v1.3 sections 8 and 13). Distinct from the generic
+    /// `AuthForbidden` every other gated operation answers.
+    AuditAccessDenied,
+    /// 422 — an audit search filter is invalid (unknown outcome
+    /// or actor type, malformed or inverted time range, subject
+    /// id without subject type; audit v1.3 section 13). The
+    /// `errors` map names each invalid filter; pagination stays
+    /// `ValidationFailed` like every list.
+    AuditFilterInvalid,
 }
 
 impl ApiErrorCode {
@@ -128,6 +168,14 @@ impl ApiErrorCode {
             Self::CurrentPasswordInvalid => "CURRENT_PASSWORD_INVALID",
             Self::PasswordPolicyFailed => "PASSWORD_POLICY_FAILED",
             Self::CsrfTokenMismatch => "CSRF_TOKEN_MISMATCH",
+            Self::RecordNotFound => "RECORD_NOT_FOUND",
+            Self::RecordVersionConflict => "RECORD_VERSION_CONFLICT",
+            Self::RecordArchived => "RECORD_ARCHIVED",
+            Self::RecordScopeRequired => "RECORD_SCOPE_REQUIRED",
+            Self::RelatedUnitOutOfScope => "RELATED_UNIT_OUT_OF_SCOPE",
+            Self::AuditEventNotFound => "AUDIT_EVENT_NOT_FOUND",
+            Self::AuditAccessDenied => "AUDIT_ACCESS_DENIED",
+            Self::AuditFilterInvalid => "AUDIT_FILTER_INVALID",
         }
     }
 
@@ -150,6 +198,10 @@ impl ApiErrorCode {
             // 419 (Laravel's "page expired") has no named
             // `StatusCode` constant.
             Self::CsrfTokenMismatch => StatusCode::from_u16(419).expect("419 is a valid status code"),
+            Self::RecordNotFound | Self::AuditEventNotFound => StatusCode::NOT_FOUND,
+            Self::RecordVersionConflict | Self::RecordArchived => StatusCode::CONFLICT,
+            Self::RecordScopeRequired | Self::AuditFilterInvalid => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::RelatedUnitOutOfScope | Self::AuditAccessDenied => StatusCode::FORBIDDEN,
         }
     }
 
@@ -178,6 +230,16 @@ impl ApiErrorCode {
             Self::CurrentPasswordInvalid => "رمز عبور فعلی اشتباه است.",
             Self::PasswordPolicyFailed => "رمز عبور جدید سیاست رمز عبور را رعایت نمی‌کند.",
             Self::CsrfTokenMismatch => "توکن امنیتی معتبر نیست. صفحه را تازه‌سازی و دوباره تلاش کنید.",
+            Self::RecordNotFound => "رکورد درخواستی یافت نشد.",
+            Self::RecordVersionConflict => {
+                "نسخه رکورد با نسخه فعلی آن تطابق ندارد. رکورد را دوباره بخوانید و تلاش کنید."
+            }
+            Self::RecordArchived => "این رکورد بایگانی شده است و عملیات عادی روی آن مجاز نیست.",
+            Self::RecordScopeRequired => "محدوده سازمانی لازم برای این رکورد تعیین نشده است.",
+            Self::RelatedUnitOutOfScope => "واحد مرتبط خارج از محدوده مجاز شماست.",
+            Self::AuditEventNotFound => "رویداد ممیزی درخواستی یافت نشد.",
+            Self::AuditAccessDenied => "شما مجوز مشاهده ممیزی را ندارید.",
+            Self::AuditFilterInvalid => "فیلتر جستجوی ممیزی معتبر نیست.",
         }
     }
 
@@ -323,6 +385,48 @@ impl ApiError {
         Self {
             errors: Some(errors),
             ..Self::new(ApiErrorCode::PasswordPolicyFailed)
+        }
+    }
+
+    pub fn record_not_found() -> Self {
+        Self::new(ApiErrorCode::RecordNotFound)
+    }
+
+    pub fn record_version_conflict() -> Self {
+        Self::new(ApiErrorCode::RecordVersionConflict)
+    }
+
+    pub fn record_archived() -> Self {
+        Self::new(ApiErrorCode::RecordArchived)
+    }
+
+    /// A 422 record-scope refusal naming the missing scope, like
+    /// [`Self::validation`] but with the records code.
+    pub fn record_scope_required(errors: BTreeMap<String, Vec<String>>) -> Self {
+        Self {
+            errors: Some(errors),
+            ..Self::new(ApiErrorCode::RecordScopeRequired)
+        }
+    }
+
+    pub fn related_unit_out_of_scope() -> Self {
+        Self::new(ApiErrorCode::RelatedUnitOutOfScope)
+    }
+
+    pub fn audit_event_not_found() -> Self {
+        Self::new(ApiErrorCode::AuditEventNotFound)
+    }
+
+    pub fn audit_access_denied() -> Self {
+        Self::new(ApiErrorCode::AuditAccessDenied)
+    }
+
+    /// A 422 audit-filter refusal naming each invalid filter,
+    /// like [`Self::validation`] but with the audit code.
+    pub fn audit_filter_invalid(errors: BTreeMap<String, Vec<String>>) -> Self {
+        Self {
+            errors: Some(errors),
+            ..Self::new(ApiErrorCode::AuditFilterInvalid)
         }
     }
 
@@ -483,6 +587,14 @@ mod tests {
             (ApiErrorCode::CurrentPasswordInvalid, 422, "CURRENT_PASSWORD_INVALID"),
             (ApiErrorCode::PasswordPolicyFailed, 422, "PASSWORD_POLICY_FAILED"),
             (ApiErrorCode::CsrfTokenMismatch, 419, "CSRF_TOKEN_MISMATCH"),
+            (ApiErrorCode::RecordNotFound, 404, "RECORD_NOT_FOUND"),
+            (ApiErrorCode::RecordVersionConflict, 409, "RECORD_VERSION_CONFLICT"),
+            (ApiErrorCode::RecordArchived, 409, "RECORD_ARCHIVED"),
+            (ApiErrorCode::RecordScopeRequired, 422, "RECORD_SCOPE_REQUIRED"),
+            (ApiErrorCode::RelatedUnitOutOfScope, 403, "RELATED_UNIT_OUT_OF_SCOPE"),
+            (ApiErrorCode::AuditEventNotFound, 404, "AUDIT_EVENT_NOT_FOUND"),
+            (ApiErrorCode::AuditAccessDenied, 403, "AUDIT_ACCESS_DENIED"),
+            (ApiErrorCode::AuditFilterInvalid, 422, "AUDIT_FILTER_INVALID"),
         ];
         for (code, status, name) in cases {
             assert_eq!(code.status().as_u16(), status, "{name}");

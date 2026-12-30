@@ -1,5 +1,7 @@
 //! Roles and permissions (spatie/laravel-permission-rust), mapped from
-//! h-dashboard's PHP seeders: the 18 permissions, the 4 roles, fail-closed
+//! h-dashboard's PHP seeders: the 18 PHP permissions plus the three
+//! Records + Audit permissions (21 total, admin only), the 4 roles,
+//! fail-closed
 //! checks, and the `/admin` route guarded by `manage_users` (it redirects
 //! to the user list since user/role management task 10 of 12; the pages
 //! themselves are covered in `tests/admin_users.rs`).
@@ -59,7 +61,7 @@ async fn seeder_maps_all_php_permissions_and_roles(_app: Application) -> laravel
     seeders::permissions().await?;
 
     let permissions = spatie_permission::Permission::query().get().await?;
-    assert_eq!(permissions.len(), 18);
+    assert_eq!(permissions.len(), 21);
     assert!(permissions.iter().all(|p| p.guard_name == "web"));
 
     let roles = spatie_permission::Role::query().get().await?;
@@ -83,6 +85,17 @@ async fn seeder_maps_all_php_permissions_and_roles(_app: Application) -> laravel
     let mut expected_admin: Vec<String> = seeders::PERMISSIONS.iter().map(|(name, _)| name.to_string()).collect();
     expected_admin.sort();
     assert_eq!(permission_names("admin").await?, expected_admin);
+    // Records + Audit (task 1 of 12): the three new permissions
+    // are seeded to admin only — no other role carries them.
+    for role in ["unit_manager", "expert", "user"] {
+        let names = permission_names(role).await?;
+        for permission in ["view_audit", "manage_records", "transfer_record_ownership"] {
+            assert!(
+                !names.iter().any(|name| name == permission),
+                "{role} has no {permission}"
+            );
+        }
+    }
     assert_eq!(
         permission_names("unit_manager").await?,
         [
@@ -109,9 +122,9 @@ async fn seeder_is_idempotent(_app: Application) -> laravel::Result<()> {
 
     let permissions = spatie_permission::Permission::query().get().await?;
     let roles = spatie_permission::Role::query().get().await?;
-    assert_eq!(permissions.len(), 18);
+    assert_eq!(permissions.len(), 21);
     assert_eq!(roles.len(), 4);
-    assert_eq!(permission_names("admin").await?.len(), 18);
+    assert_eq!(permission_names("admin").await?.len(), 21);
 
     Ok(())
 }

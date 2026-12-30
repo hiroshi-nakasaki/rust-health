@@ -292,7 +292,7 @@ async fn lists_search_paginate_and_count_holders(app: Application) -> laravel::R
         })
         .satisfies("roles.data", |rows: Vec<serde_json::Value>| {
             let admin = rows.iter().find(|row| row["name"] == "admin").expect("admin row");
-            admin["is_reserved"] == true && admin["permissions_count"] == 18
+            admin["is_reserved"] == true && admin["permissions_count"] == 21
         });
     let searched = app.get("/admin/roles?search=expert").acting_as(&manager).await;
     assert_eq!(row_ids(&searched, "roles.data").len(), 1);
@@ -302,12 +302,12 @@ async fn lists_search_paginate_and_count_holders(app: Application) -> laravel::R
         .await;
     assert!(!row_ids(&searched, "roles.data").is_empty(), "Persian label search");
 
-    // Permissions: seeded eighteen, holder roles + direct count.
+    // Permissions: seeded twenty-one (18 PHP + 3 Records + Audit), holder roles + direct count.
     let response = app.get("/admin/permissions?per_page=50").acting_as(&manager).await;
     response
         .assert_ok()
         .assert_inertia()
-        .equals("permissions.total", 18)
+        .equals("permissions.total", 21)
         .equals("permissions.per_page", 50)
         .satisfies("permissions.data", |rows: Vec<serde_json::Value>| {
             let calendar = rows.iter().find(|row| row["name"] == "calendar").expect("calendar row");
@@ -326,7 +326,7 @@ async fn lists_search_paginate_and_count_holders(app: Application) -> laravel::R
         .get("/admin/permissions?per_page=10&page=2")
         .acting_as(&manager)
         .await;
-    assert_eq!(row_ids(&page_two, "permissions.data").len(), 8);
+    assert_eq!(row_ids(&page_two, "permissions.data").len(), 10); // 21 seeded, 10 + 10 + 1
     // An unlisted page size falls back to 20, like the other
     // admin lists.
     app.get("/admin/permissions?per_page=7")

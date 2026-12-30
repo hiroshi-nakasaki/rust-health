@@ -1,6 +1,7 @@
 use app::models::{Person, User};
 use app::support::api_tokens::{
-    self, PERSONS_READ, ROLES_READ, ROLES_WRITE, TICKETS_READ, TICKETS_WRITE, UNITS_READ, USERS_READ, USERS_WRITE,
+    self, AUDIT_READ, PERSONS_READ, RECORDS_READ, RECORDS_TRANSFER, RECORDS_WRITE, ROLES_READ, ROLES_WRITE,
+    TICKETS_READ, TICKETS_WRITE, UNITS_READ, USERS_READ, USERS_WRITE,
 };
 use laravel::model::create;
 use laravel::testing::TestResponse;
@@ -121,6 +122,39 @@ async fn abilities_come_only_from_the_mapped_permissions(_app: Application) -> l
     assert_eq!(
         api_tokens::api_token_abilities(&user).await?,
         [UNITS_READ, PERSONS_READ, TICKETS_READ, TICKETS_WRITE]
+    );
+
+    // Records + Audit (task 1 of 12): view_audit yields exactly
+    // audit:read, manage_records exactly records:read +
+    // records:write, transfer_record_ownership exactly
+    // records:transfer — none of the three permissions issues
+    // another's ability, and holding all three yields the four
+    // in table order. Login/refresh mint through this same
+    // function, so the new abilities flow from it alone.
+    let audit_only = make_user().await?;
+    grant(&audit_only, &["view_audit"]).await?;
+    assert_eq!(api_tokens::api_token_abilities(&audit_only).await?, [AUDIT_READ]);
+    let records_only = make_user().await?;
+    grant(&records_only, &["manage_records"]).await?;
+    assert_eq!(
+        api_tokens::api_token_abilities(&records_only).await?,
+        [RECORDS_READ, RECORDS_WRITE]
+    );
+    let transfer_only = make_user().await?;
+    grant(&transfer_only, &["transfer_record_ownership"]).await?;
+    assert_eq!(
+        api_tokens::api_token_abilities(&transfer_only).await?,
+        [RECORDS_TRANSFER]
+    );
+    let all_three = make_user().await?;
+    grant(
+        &all_three,
+        &["view_audit", "manage_records", "transfer_record_ownership"],
+    )
+    .await?;
+    assert_eq!(
+        api_tokens::api_token_abilities(&all_three).await?,
+        [AUDIT_READ, RECORDS_READ, RECORDS_WRITE, RECORDS_TRANSFER]
     );
 
     // Each persons permission on its own is enough (any-of).

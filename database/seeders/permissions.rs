@@ -1,10 +1,17 @@
 //! Roles and permissions, mapped 1:1 from h-dashboard's PHP seeders
 //! (`database/seeders/PermissionSeeder.php` + `RoleSeeder.php`, guard
-//! `web`, teams off).
+//! `web`, teams off), plus the Records + Audit vocabulary.
 //!
-//! These 18 permissions and 4 roles are the whole authorization
-//! vocabulary the PHP app uses today; a new module adds its permissions
-//! here (and in PHP) instead of inventing ad-hoc role checks.
+//! The first 18 permissions and the 4 roles are the whole
+//! authorization vocabulary the PHP app uses today; a new module adds
+//! its permissions here (and in PHP) instead of inventing ad-hoc role
+//! checks. Records + Audit task 1 of 12 adds three rust-health
+//! permissions the PHP seeders do not have yet — `view_audit`,
+//! `manage_records` and `transfer_record_ownership` (records v1.1 /
+//! audit v1.3 contracts) — seeded to `admin` only, fail-closed, so no
+//! other role gains audit or record access until an admin grants it.
+//! That is a deliberate, recorded deviation from the 18-permission
+//! h-dashboard parity.
 //! Re-running is safe: existing rows are found, not duplicated, and each
 //! role's permission set is synced to exactly the list below — like PHP's
 //! `syncPermissions`. The seeded test user gets no role (fail-closed);
@@ -17,7 +24,7 @@ use spatie_permission::PermissionRegistrar;
 use crate::support::authorization::GUARD;
 
 /// (name, Persian label) for every permission h-dashboard defines.
-pub const PERMISSIONS: [(&str, &str); 18] = [
+pub const PERMISSIONS: [(&str, &str); 21] = [
     ("kargozini", "کارگزینی"),
     ("map", "نقشه"),
     ("organization", "ساختار سازمانی"),
@@ -36,6 +43,11 @@ pub const PERMISSIONS: [(&str, &str); 18] = [
     ("manage_personnel", "مدیریت پرسنل"),
     ("manage_org_chart", "مدیریت چارت سازمانی"),
     ("manage_diseases", "مدیریت بیماری‌ها و فیلدها"),
+    // Records + Audit (task 1 of 12): not in the PHP seeders yet;
+    // admin only in the role mapping below.
+    ("view_audit", "مشاهده ممیزی"),
+    ("manage_records", "مدیریت رکوردها"),
+    ("transfer_record_ownership", "انتقال مالکیت رکورد"),
 ];
 
 /// (role, Persian label, permission names) — the exact PHP mapping.
@@ -62,6 +74,9 @@ pub const ROLES: [(&str, &str, &[&str]); 4] = [
             "manage_personnel",
             "manage_org_chart",
             "manage_diseases",
+            "view_audit",
+            "manage_records",
+            "transfer_record_ownership",
         ],
     ),
     (

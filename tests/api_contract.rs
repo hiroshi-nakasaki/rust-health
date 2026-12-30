@@ -26,6 +26,13 @@ use serde_yaml_ng::Value;
 // roles/permissions/assignments, 8/12 unit membership, 11/12
 // activity log) removes its entries from `PLANNED` as its
 // handler lands; forgetting either half turns this file red.
+//
+// Records + Audit, task 1 of 12: the same contracts-first
+// pattern opens the next phase — exactly 11 planned operations
+// (audit-events read, the general record envelope and its
+// history), each naming the task that implements it (6/12,
+// 9/12, 10/12, 11/12). No handler exists yet, so every one
+// still answers the unknown-route 404 envelope.
 // Except for the planned-404 probe, no database is needed: the
 // route table comes from the built application, the mapping from
 // `ABILITY_PERMISSIONS` (the table `api_token_abilities` reads),
@@ -36,21 +43,32 @@ use serde_yaml_ng::Value;
 /// landed, so every routed v1 operation must be documented.
 const TESTING_ONLY_ROUTES: [(&str, &str); 0] = [];
 
-/// The user/role management operations documented in task 2 of
-/// 12 but not implemented yet, as `(method, path)`. This list is
-/// the only place a documented-but-unrouted operation may hide:
-/// the spec must mark exactly these `x-planned: true`, none of
-/// them may be routed yet, and every other documented operation
-/// must be routed. Remove an entry in the task that implements
-/// it (and drop its `x-planned` markers in the spec).
-const PLANNED: [(&str, &str); 0] = [
-    // (Users read — list, person-candidates, show — landed
-    // in task 4 of 12, create in task 5 of 12, the
-    // full-sync edit/lifecycle in task 6 of 12,
-    // roles/permissions/assignments/grants/effective-access
-    // in task 7 of 12, unit membership in task 8 of 12 and
-    // the activity log in task 11 of 12; all left this list,
-    // so the contract now covers 100% of the v1 surface.)
+/// The operations documented contracts-first but not
+/// implemented yet, as `(method, path)`. This list is the only
+/// place a documented-but-unrouted operation may hide: the spec
+/// must mark exactly these `x-planned: true`, none of them may
+/// be routed yet, and every other documented operation must be
+/// routed. Remove an entry in the task that implements it (and
+/// drop its `x-planned` markers in the spec).
+///
+/// User/role management documented its operations here in its
+/// task 2 of 12 and removed them all by task 11 of 12 (the
+/// activity log was last, PLANNED back to 0). Records + Audit
+/// task 1 of 12 reopens the list with exactly its 11
+/// operations; audit export and retention are deferred (plan
+/// gap 9) and deliberately not planned.
+const PLANNED: [(&str, &str); 11] = [
+    ("get", "/api/v1/audit-events"),
+    ("get", "/api/v1/audit-events/{id}"),
+    ("get", "/api/v1/records"),
+    ("post", "/api/v1/records"),
+    ("get", "/api/v1/records/{id}"),
+    ("patch", "/api/v1/records/{id}"),
+    ("get", "/api/v1/records/{id}/history"),
+    ("post", "/api/v1/records/{id}/archive"),
+    ("post", "/api/v1/records/{id}/restore"),
+    ("post", "/api/v1/records/{id}/transfer-ownership"),
+    ("post", "/api/v1/records/{id}/assign"),
 ];
 
 fn planned_set() -> BTreeSet<(String, String)> {
@@ -513,7 +531,12 @@ fn gated_abilities_are_derivable_from_their_permissions() {
     // pairing is pinned exactly — `users:write` + `roles:write`
     // with `manage_users` + `manage_roles` — so privilege
     // assignment can never be reached with only one half, and
-    // neither permission issues the other pair.
+    // neither permission issues the other pair. Records + Audit
+    // task 1 of 12 adds the second dual-gate shape, record
+    // ownership transfer: `records:write` + `records:transfer`
+    // with `manage_records` + `transfer_record_ownership`, so
+    // the special transfer permission never substitutes for
+    // record visibility.
     let mut dual_gates = 0;
     for (method, path, operation) in operations(&spec) {
         let Some(abilities) = get(&operation, "x-required-abilities") else {
@@ -547,26 +570,39 @@ fn gated_abilities_are_derivable_from_their_permissions() {
         }
         if get(&operation, "x-required-permissions-mode").and_then(Value::as_str) == Some("all") {
             dual_gates += 1;
-            assert_eq!(
-                abilities,
-                ["roles:write", "users:write"]
-                    .iter()
-                    .map(|ability| ability.to_string())
-                    .collect::<BTreeSet<String>>(),
-                "{method} {path} dual gate abilities"
-            );
-            assert_eq!(
-                permissions,
-                ["manage_roles", "manage_users"]
-                    .iter()
-                    .map(|permission| permission.to_string())
-                    .collect::<BTreeSet<String>>(),
-                "{method} {path} dual gate permissions"
-            );
-            // Each half is issued by exactly its own permission:
-            // manage_users never mints roles:write and vice versa.
-            assert_eq!(issuing("users:write"), ["manage_users".to_string()].into());
-            assert_eq!(issuing("roles:write"), ["manage_roles".to_string()].into());
+            let set = |names: [&str; 2]| names.iter().map(|name| name.to_string()).collect::<BTreeSet<String>>();
+            if (method.as_str(), path.as_str()) == ("post", "/api/v1/records/{id}/transfer-ownership") {
+                assert_eq!(
+                    abilities,
+                    set(["records:transfer", "records:write"]),
+                    "{method} {path} dual gate abilities"
+                );
+                assert_eq!(
+                    permissions,
+                    set(["manage_records", "transfer_record_ownership"]),
+                    "{method} {path} dual gate permissions"
+                );
+                assert_eq!(issuing("records:write"), ["manage_records".to_string()].into());
+                assert_eq!(
+                    issuing("records:transfer"),
+                    ["transfer_record_ownership".to_string()].into()
+                );
+            } else {
+                assert_eq!(
+                    abilities,
+                    set(["roles:write", "users:write"]),
+                    "{method} {path} dual gate abilities"
+                );
+                assert_eq!(
+                    permissions,
+                    set(["manage_roles", "manage_users"]),
+                    "{method} {path} dual gate permissions"
+                );
+                // Each half is issued by exactly its own permission:
+                // manage_users never mints roles:write and vice versa.
+                assert_eq!(issuing("users:write"), ["manage_users".to_string()].into());
+                assert_eq!(issuing("roles:write"), ["manage_roles".to_string()].into());
+            }
         } else {
             for ability in &abilities {
                 assert!(
@@ -577,8 +613,8 @@ fn gated_abilities_are_derivable_from_their_permissions() {
         }
     }
     assert_eq!(
-        dual_gates, 6,
-        "create/update user, role assignment create/end and permission grant create/end"
+        dual_gates, 7,
+        "create/update user, role assignment create/end, permission grant create/end and record ownership transfer"
     );
 }
 
@@ -597,12 +633,21 @@ fn the_error_code_enum_is_the_closed_list() {
     // — not in the shared contracts yet), the six access-
     // control section-10 codes and the two identity section-13
     // codes (CURRENT_PASSWORD_INVALID, PASSWORD_POLICY_FAILED,
-    // task 9 of 12) and CSRF_TOKEN_MISMATCH (419, the logout
-    // cookie branch, #2448). The shared contract's
-    // ACCESS_DENIED is deliberately not a separate code here (it
-    // maps to AUTH_FORBIDDEN) and DELEGATION_NOT_ALLOWED /
-    // DELEGATION_EXPIRED are deferred with general delegation, so
-    // neither may appear.
+    // task 9 of 12), CSRF_TOKEN_MISMATCH (419, the logout cookie
+    // branch, #2448), and the eight Records + Audit codes
+    // reachable from that phase's PLANNED operations (records
+    // v1.1 section 12, audit v1.3 section 13; task 1 of 12). The
+    // shared contract's ACCESS_DENIED is deliberately not a
+    // separate code here (it maps to AUTH_FORBIDDEN) and
+    // DELEGATION_NOT_ALLOWED / DELEGATION_EXPIRED are deferred
+    // with general delegation, so neither may appear. Likewise
+    // deferred, with explicit decisions: AUDIT_EXPORT_NOT_ALLOWED
+    // and AUDIT_RETENTION_RESTRICTS_ACCESS (export/retention,
+    // plan gap 9), RECORD_HAS_DEPENDENCIES (no physical-delete
+    // operation), RECORD_STATE_RESTRICTS_CHANGE (no published
+    // lifecycle state beyond active/archived) and
+    // OWNERSHIP_CHANGE_NOT_ALLOWED / ASSIGNMENT_CHANGE_NOT_ALLOWED
+    // (the gate refusal stays AUTH_FORBIDDEN).
     let expected: BTreeSet<String> = [
         "AUTH_INVALID_CREDENTIALS",
         "AUTH_UNAUTHENTICATED",
@@ -625,6 +670,14 @@ fn the_error_code_enum_is_the_closed_list() {
         "CURRENT_PASSWORD_INVALID",
         "PASSWORD_POLICY_FAILED",
         "CSRF_TOKEN_MISMATCH",
+        "RECORD_NOT_FOUND",
+        "RECORD_VERSION_CONFLICT",
+        "RECORD_ARCHIVED",
+        "RECORD_SCOPE_REQUIRED",
+        "RELATED_UNIT_OUT_OF_SCOPE",
+        "AUDIT_EVENT_NOT_FOUND",
+        "AUDIT_ACCESS_DENIED",
+        "AUDIT_FILTER_INVALID",
     ]
     .iter()
     .map(|code| code.to_string())
@@ -656,12 +709,30 @@ fn the_error_code_enum_is_the_closed_list() {
         ApiErrorCode::CurrentPasswordInvalid,
         ApiErrorCode::PasswordPolicyFailed,
         ApiErrorCode::CsrfTokenMismatch,
+        ApiErrorCode::RecordNotFound,
+        ApiErrorCode::RecordVersionConflict,
+        ApiErrorCode::RecordArchived,
+        ApiErrorCode::RecordScopeRequired,
+        ApiErrorCode::RelatedUnitOutOfScope,
+        ApiErrorCode::AuditEventNotFound,
+        ApiErrorCode::AuditAccessDenied,
+        ApiErrorCode::AuditFilterInvalid,
     ]
     .iter()
     .map(|code| code.as_str().to_string())
     .collect();
     assert_eq!(documented, implemented, "spec and ApiErrorCode agree");
-    for absent in ["ACCESS_DENIED", "DELEGATION_NOT_ALLOWED", "DELEGATION_EXPIRED"] {
+    for absent in [
+        "ACCESS_DENIED",
+        "DELEGATION_NOT_ALLOWED",
+        "DELEGATION_EXPIRED",
+        "AUDIT_EXPORT_NOT_ALLOWED",
+        "AUDIT_RETENTION_RESTRICTS_ACCESS",
+        "RECORD_HAS_DEPENDENCIES",
+        "RECORD_STATE_RESTRICTS_CHANGE",
+        "OWNERSHIP_CHANGE_NOT_ALLOWED",
+        "ASSIGNMENT_CHANGE_NOT_ALLOWED",
+    ] {
         assert!(!documented.contains(absent), "{absent} is not a local code");
     }
     // The new codes carry their contract statuses in code.
@@ -677,6 +748,14 @@ fn the_error_code_enum_is_the_closed_list() {
         (ApiErrorCode::CurrentPasswordInvalid, 422),
         (ApiErrorCode::PasswordPolicyFailed, 422),
         (ApiErrorCode::CsrfTokenMismatch, 419),
+        (ApiErrorCode::RecordNotFound, 404),
+        (ApiErrorCode::RecordVersionConflict, 409),
+        (ApiErrorCode::RecordArchived, 409),
+        (ApiErrorCode::RecordScopeRequired, 422),
+        (ApiErrorCode::RelatedUnitOutOfScope, 403),
+        (ApiErrorCode::AuditEventNotFound, 404),
+        (ApiErrorCode::AuditAccessDenied, 403),
+        (ApiErrorCode::AuditFilterInvalid, 422),
     ] {
         assert_eq!(code.status().as_u16(), status, "{}", code.as_str());
     }
@@ -695,7 +774,7 @@ fn the_error_code_enum_is_the_closed_list() {
 #[test]
 fn response_schemas_pin_the_exact_shapes() {
     let spec = spec();
-    let cases: [(&str, &[&str]); 17] = [
+    let cases: [(&str, &[&str]); 19] = [
         (
             "TokenResponse",
             &[
@@ -823,6 +902,48 @@ fn response_schemas_pin_the_exact_shapes() {
             ],
         ),
         (
+            "Record",
+            &[
+                "id",
+                "type",
+                "title",
+                "description",
+                "status",
+                "version",
+                "creator_user_id",
+                "owner_type",
+                "owner_id",
+                "recording_unit_id",
+                "subject_unit_id",
+                "assignee_user_id",
+                "updated_by_user_id",
+                "archived_at",
+                "archived_by_user_id",
+                "created_at",
+                "updated_at",
+            ],
+        ),
+        (
+            "AuditEvent",
+            &[
+                "id",
+                "occurred_at",
+                "recorded_at",
+                "actor_type",
+                "actor_user_id",
+                "actor_name",
+                "action",
+                "subject_type",
+                "subject_id",
+                "outcome",
+                "request_id",
+                "description",
+                "changes",
+                "authority_context",
+                "ip_address",
+            ],
+        ),
+        (
             "TicketTargetUnit",
             &[
                 "id",
@@ -908,7 +1029,12 @@ fn idempotency_and_if_match_live_only_on_their_writes() {
     // writes, so the implemented 409s are exactly the writes
     // below (duplicate name, duplicate/end conflict,
     // idempotency) and the implemented 412s the three
-    // If-Match edits.
+    // If-Match edits. Records + Audit task 1 of 12 extends both
+    // headers into the planned contract: Idempotency-Key also on
+    // POST /records, and a REQUIRED version If-Match on
+    // PATCH /records/{id} whose stale answer is 409
+    // RECORD_VERSION_CONFLICT, deliberately not 412 (plan
+    // gap 11) — so that one If-Match operation documents 409.
     let spec = spec();
     assert!(
         get(&spec, "x-reserved-contract").is_none(),
@@ -974,10 +1100,11 @@ fn idempotency_and_if_match_live_only_on_their_writes() {
         [
             ("post".to_string(), "/api/v1/users".to_string()),
             ("post".to_string(), "/api/v1/roles".to_string()),
+            ("post".to_string(), "/api/v1/records".to_string()),
         ]
         .into_iter()
         .collect::<BTreeSet<_>>(),
-        "Idempotency-Key is exactly on POST /users and POST /roles"
+        "Idempotency-Key is exactly on POST /users, POST /roles and the planned POST /records"
     );
     assert_eq!(
         if_match_on,
@@ -985,10 +1112,11 @@ fn idempotency_and_if_match_live_only_on_their_writes() {
             ("put".to_string(), "/api/v1/users/{id}".to_string()),
             ("patch".to_string(), "/api/v1/roles/{role_id}".to_string()),
             ("put".to_string(), "/api/v1/roles/{role_id}/permissions".to_string()),
+            ("patch".to_string(), "/api/v1/records/{id}".to_string()),
         ]
         .into_iter()
         .collect::<BTreeSet<_>>(),
-        "If-Match is exactly on the user/role edits"
+        "If-Match is exactly on the user/role edits and the planned record edit"
     );
     // And those operations document the matching refusal.
     for (method, path, operation) in operations(&spec) {
@@ -1000,10 +1128,19 @@ fn idempotency_and_if_match_live_only_on_their_writes() {
             );
         }
         if if_match_on.contains(&(method.clone(), path.clone())) {
-            assert!(
-                get(responses, "412").is_some(),
-                "{method} {path} documents the stale-ETag refusal"
-            );
+            if (method.as_str(), path.as_str()) == ("patch", "/api/v1/records/{id}") {
+                // The record edit's stale version is 409
+                // RECORD_VERSION_CONFLICT, never 412 (gap 11).
+                assert!(
+                    get(responses, "409").is_some() && get(responses, "412").is_none(),
+                    "{method} {path} documents the version conflict as 409, not 412"
+                );
+            } else {
+                assert!(
+                    get(responses, "412").is_some(),
+                    "{method} {path} documents the stale-ETag refusal"
+                );
+            }
         }
     }
 }
@@ -1114,7 +1251,10 @@ fn planned_lists_keep_the_one_pagination_shape() {
             }
         }
     }
-    assert_eq!(lists, 9, "units, persons, target-units and the six planned lists");
+    assert_eq!(
+        lists, 12,
+        "units, persons, target-units, the six user/role lists and the three planned records/audit lists"
+    );
 }
 
 #[test]
@@ -1136,4 +1276,173 @@ fn the_spec_carries_no_examples() {
         }
     }
     walk(&spec());
+}
+
+#[test]
+fn records_audit_planned_contract_is_exact() {
+    // Records + Audit task 1 of 12: exactly the 11 planned
+    // operations, each naming its implementation task and its
+    // exact gate, and nothing else planned. Audit export and
+    // retention are deferred (plan gap 9), so no export path may
+    // appear even as PLANNED.
+    let spec = spec();
+    type PlannedGate = (
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static [&'static str],
+        &'static [&'static str],
+    );
+    let expected: [PlannedGate; 11] = [
+        ("get", "/api/v1/audit-events", "6/12", &["audit:read"], &["view_audit"]),
+        (
+            "get",
+            "/api/v1/audit-events/{id}",
+            "6/12",
+            &["audit:read"],
+            &["view_audit"],
+        ),
+        ("get", "/api/v1/records", "9/12", &["records:read"], &["manage_records"]),
+        (
+            "post",
+            "/api/v1/records",
+            "9/12",
+            &["records:write"],
+            &["manage_records"],
+        ),
+        (
+            "get",
+            "/api/v1/records/{id}",
+            "9/12",
+            &["records:read"],
+            &["manage_records"],
+        ),
+        (
+            "patch",
+            "/api/v1/records/{id}",
+            "10/12",
+            &["records:write"],
+            &["manage_records"],
+        ),
+        (
+            "get",
+            "/api/v1/records/{id}/history",
+            "11/12",
+            &["records:read"],
+            &["manage_records"],
+        ),
+        (
+            "post",
+            "/api/v1/records/{id}/archive",
+            "10/12",
+            &["records:write"],
+            &["manage_records"],
+        ),
+        (
+            "post",
+            "/api/v1/records/{id}/restore",
+            "10/12",
+            &["records:write"],
+            &["manage_records"],
+        ),
+        (
+            "post",
+            "/api/v1/records/{id}/transfer-ownership",
+            "10/12",
+            &["records:write", "records:transfer"],
+            &["manage_records", "transfer_record_ownership"],
+        ),
+        (
+            "post",
+            "/api/v1/records/{id}/assign",
+            "10/12",
+            &["records:write"],
+            &["manage_records"],
+        ),
+    ];
+    let mut seen = 0;
+    for (method, path, operation) in operations(&spec) {
+        assert!(
+            !path.contains("audit-export") && !path.contains("retention"),
+            "{method} {path}: audit export/retention is deferred, not planned"
+        );
+        if get(&operation, "x-planned").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        seen += 1;
+        let (_, _, task, abilities, permissions) = expected
+            .iter()
+            .find(|(m, p, ..)| *m == method && *p == path)
+            .unwrap_or_else(|| panic!("{method} {path} is planned but not in the Records + Audit list"));
+        assert_eq!(
+            get(&operation, "x-implementation-task").and_then(Value::as_str),
+            Some(*task),
+            "{method} {path} implementation task"
+        );
+        assert_eq!(
+            string_list(required(&operation, "x-required-abilities")),
+            abilities.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+            "{method} {path} abilities"
+        );
+        assert_eq!(
+            string_list(required(&operation, "x-required-permissions")),
+            permissions.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+            "{method} {path} permissions"
+        );
+        // Every planned operation documents its reachable
+        // refusals; the record/audit-specific codes appear in
+        // the descriptions of the operations that can answer
+        // them.
+        let responses = required(&operation, "responses");
+        let descriptions: String = responses
+            .as_mapping()
+            .expect("responses is a mapping")
+            .values()
+            .filter_map(|response| get(response, "description").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let operation_description = get(&operation, "description")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let text = format!("{operation_description} {descriptions}");
+        for code in match (method.as_str(), path.as_str()) {
+            ("get", "/api/v1/audit-events") => &["AUDIT_ACCESS_DENIED", "AUDIT_FILTER_INVALID"][..],
+            ("get", "/api/v1/audit-events/{id}") => &["AUDIT_ACCESS_DENIED", "AUDIT_EVENT_NOT_FOUND"][..],
+            ("post", "/api/v1/records") => &["RELATED_UNIT_OUT_OF_SCOPE", "RECORD_SCOPE_REQUIRED"][..],
+            ("patch", "/api/v1/records/{id}") => {
+                &["RECORD_NOT_FOUND", "RECORD_VERSION_CONFLICT", "RECORD_ARCHIVED"][..]
+            }
+            ("post", "/api/v1/records/{id}/transfer-ownership") => {
+                &["RECORD_NOT_FOUND", "RECORD_ARCHIVED", "RELATED_UNIT_OUT_OF_SCOPE"][..]
+            }
+            ("post", "/api/v1/records/{id}/assign") => &["RECORD_NOT_FOUND", "RECORD_ARCHIVED"][..],
+            // The list never answers 404 (an empty scope is an
+            // empty page); every single-record operation does.
+            ("get", "/api/v1/records") => &["AUTH_FORBIDDEN"][..],
+            _ => &["RECORD_NOT_FOUND"][..],
+        } {
+            assert!(text.contains(code), "{method} {path} documents {code}");
+        }
+    }
+    assert_eq!(seen, 11, "exactly the 11 Records + Audit operations are planned");
+
+    // The planned DTOs carry no secret-shaped field at all: no
+    // password, token or national code property on Record or
+    // AuditEvent, and the create request cannot name a creator.
+    for name in ["Record", "AuditEvent", "CreateRecordRequest"] {
+        let properties = required(schema(&spec, name), "properties")
+            .as_mapping()
+            .expect("properties is a mapping");
+        for forbidden in ["password", "current_password", "token", "n_code", "creator_user_id"] {
+            if name == "CreateRecordRequest" || forbidden != "creator_user_id" {
+                assert!(
+                    !properties.keys().any(|key| key.as_str() == Some(forbidden)),
+                    "{name} carries no {forbidden}"
+                );
+            }
+        }
+    }
+    // The one reference record type of this phase.
+    let record_type = required(required(schema(&spec, "Record"), "properties"), "type");
+    assert_eq!(string_list(required(record_type, "enum")), ["general"]);
 }

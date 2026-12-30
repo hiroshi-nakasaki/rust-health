@@ -2128,3 +2128,114 @@ stay paused. 360 tests green, clippy/fmt/frontend
 on local Postgres (35 tables). Freeze on 0.7 until Records +
 Audit planning ends; any move to 1.0 needs Hiroshi's separate
 decision.
+
+## Records + Audit section (task 1 of 12 done; tickets paused)
+
+Task 1 of 12 done 2026-12-30: contracts-first OpenAPI + vocabulary,
+no handler and no external behavior change beyond minting the new
+permission/ability vocabulary. Contracts pulled first (already up
+to date at f4a3254; records v1.1, audit v1.3, decision matrix v4.2
+stage 4). `contracts/openapi.yaml` (`info.version` 1.1.0 -> 1.2.0)
+now documents exactly 11 PLANNED operations with
+`x-planned: true` + `x-implementation-task`, following the
+user/role phase pattern: `GET /api/v1/audit-events` and `/{id}`
+(6/12); `GET`/`POST /api/v1/records`, `GET /api/v1/records/{id}`
+(9/12); `PATCH /api/v1/records/{id}`,
+`POST /api/v1/records/{id}/archive|restore|transfer-ownership|assign`
+(10/12); `GET /api/v1/records/{id}/history` (11/12). Each names
+its `x-required-abilities`/`x-required-permissions`, reachable
+errors and the one pagination shape (`per_page` default 20, cap
+100, invalid 422, never a silent clamp); no `n_code` in paths and
+no secret/token/password/full national code in any DTO (the
+create request cannot even name a creator). The record DTO is the
+general envelope with the one reference type `general`
+(title + description): owner (explicit `owner_type` user|unit),
+creator, recording unit, subject unit and assignee stay
+independent (records v1.1 section 3), `version` starts at 1 and
+increments on every effective mutation, status is
+`active`|`archived`, archived records leave the default list but
+keep show/history. The audit-event DTO carries occurred/recorded
+at, actor type/user/name, action code, subject, outcome
+(`SUCCESS`|`DENIED`|`FAILURE`), request id, description,
+normalized `changes` (`{field, before, after}`, redacted at write
+time), authority context and ip; the write-time visibility
+snapshot itself is not exposed. Audit export and retention are
+deferred and not even PLANNED (plan gap 9), so
+`AUDIT_EXPORT_NOT_ALLOWED` / `AUDIT_RETENTION_RESTRICTS_ACCESS`
+are not issued.
+
+Eight error codes joined the closed ADR-2 list
+(`src/support/api_error.rs` + the spec enum, constructors ready
+for the handler tasks; as with the user/role phase's planned
+codes, the variants are public vocabulary pinned by the contract
+test and the unit test, not dead code): `RECORD_NOT_FOUND` 404
+(missing or out of scope, identical), `RECORD_VERSION_CONFLICT`
+409, `RECORD_ARCHIVED` 409, `RECORD_SCOPE_REQUIRED` 422 (errors
+names `scope`: a unit-less record owned by another user needs a
+recording or subject unit), `RELATED_UNIT_OUT_OF_SCOPE` 403 (a
+referenced owner/recording/subject unit outside the accessible
+units, or nonexistent, identically), `AUDIT_EVENT_NOT_FOUND` 404
+(identical out of scope), `AUDIT_ACCESS_DENIED` 403 (the audit
+gate, instead of the generic `AUTH_FORBIDDEN`),
+`AUDIT_FILTER_INVALID` 422 (invalid audit filters; pagination
+stays `VALIDATION_FAILED`). Deferred with explicit decisions,
+pinned absent by the contract test: `RECORD_HAS_DEPENDENCIES`
+(no physical-delete operation in this phase),
+`RECORD_STATE_RESTRICTS_CHANGE` (no published/approved lifecycle
+state beyond active/archived), `OWNERSHIP_CHANGE_NOT_ALLOWED` /
+`ASSIGNMENT_CHANGE_NOT_ALLOWED` (the gate refusal stays
+`AUTH_FORBIDDEN` like every gated operation).
+
+Decisions recorded in the spec: record `If-Match` is REQUIRED
+and version-based (`RecordIfMatch`/`RecordETag`, quoted version;
+missing/malformed 422 naming `if_match`, stale 409
+`RECORD_VERSION_CONFLICT` — a deliberate deviation from the
+optional user/role `If-Match` and its 412, plan gap 11);
+`Idempotency-Key` on `POST /records` like users/roles; record
+visibility is `manage_records` plus one of recording unit /
+subject unit / unit owner inside the accessible units, a
+unit-less record only for its personal owner, creator or
+assignee, assignee status alone never opens a unit record, no
+admin shortcut, out of scope the same 404 (gap 12); audit
+visibility is the write-time snapshot, fail-closed, same 404;
+record history needs only `records:read` + `manage_records` and
+record visibility, not `view_audit`; archive/restore of an
+already-archived/active record and same-value patch/transfer/
+assign are no-op successes (version unchanged, no audit row),
+while edit/assign/transfer on an archived record is 409
+`RECORD_ARCHIVED`; ownership transfer requires a `reason` and is
+a DUAL gate (`records:write` + `records:transfer` abilities AND
+`manage_records` + `transfer_record_ownership` permissions,
+`x-required-permissions-mode: all`), so the special permission
+never substitutes for record visibility. Collaborator, hash
+chain, Workflow/Files/Notifications stay out; Laravel Rust stays
+frozen at 0.7.
+
+Permissions `view_audit`, `manage_records` and
+`transfer_record_ownership` were added to
+`database/seeders/permissions.rs` (21 permissions now; the first
+18 keep the h-dashboard 1:1 mapping) seeded to `admin` only —
+a recorded deviation from the 18-permission parity, fail-closed.
+Abilities in `ABILITY_PERMISSIONS` (`src/support/api_tokens.rs`)
+are attenuation-only, each from its own permission alone:
+`view_audit` -> `audit:read`, `manage_records` ->
+`records:read` + `records:write`, `transfer_record_ownership` ->
+`records:transfer`; login/refresh mint them through the same
+`api_token_abilities` (refresh rebuilds from current
+permissions), and pre-existing tokens gain them only at next
+login/refresh. Permission-count pins updated consistently
+(`tests/permissions.rs`, `tests/api_roles.rs`,
+`tests/admin_roles.rs`: 18 -> 21; admin-only seeding asserted).
+The contract test (`tests/api_contract.rs`) pins PLANNED to
+exactly these 11 (documented = implemented + PLANNED, spec
+markers exact, planned routes still answer the unknown-route
+404 envelope), the dual-gate shapes (7 total), the
+Idempotency-Key/If-Match placement (record edit 409, never 412),
+the 12 paginated lists, the exact Record/AuditEvent DTO keys and
+the deferred codes' absence. No tickets files touched; tickets
+stay paused. Next tasks implement in order: 2/12 audit schema
+evolution, 3/12 single audit writer, 4/12 request id, 5/12
+writer migration, 6/12 audit read API, 7/12 activity-log/web
+compatibility, 8/12 records schema, 9/12 records create/list/
+show, 10/12 record write operations, 11/12 history + conformance
+(PLANNED back to 0), 12/12 phase close.
