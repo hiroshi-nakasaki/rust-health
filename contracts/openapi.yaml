@@ -6287,7 +6287,6 @@ components:
                     type: string
                     enum:
                         - general
-                    default: general
                 title:
                     type: string
                     minLength: 1
