@@ -2129,7 +2129,7 @@ on local Postgres (35 tables). Freeze on 0.7 until Records +
 Audit planning ends; any move to 1.0 needs Hiroshi's separate
 decision.
 
-## Records + Audit section (tasks 1-3 of 12 done; tickets paused)
+## Records + Audit section (tasks 1-4 of 12 done; tickets paused)
 
 Task 1 of 12 done 2026-12-30: contracts-first OpenAPI + vocabulary,
 no handler and no external behavior change beyond minting the new
@@ -2446,7 +2446,63 @@ changes/old/new/authority, visibility cases + immutability
 after subject unit change and soft-delete, DENIED/FAILURE
 rows, caller rollback + writer-failure fail-closed with the
 operation rolled back, actor identity from the
-authenticated user). Next: 4/12 request id, 5/12 writer
-migration (interim `hidden` rows end there), then 6/12
-onward as listed above. Tickets stay paused; no tickets
-files.
+authenticated user). Task 4 (request id) is recorded below;
+next is 5/12 writer migration (interim `hidden` rows end
+there), then 6/12 onward as listed above. Tickets stay
+paused; no tickets files.
+
+Task 4 of 12 added the request correlation id (audit
+contract v1.3 AUD-07). One global middleware,
+`add_request_id` (`src/http/middleware/request_id.rs`),
+prepended in `src/app.rs` as the outermost layer, covers
+web routes and `/api/v1/*` alike; every inner layer keeps
+its order (auth -> rate limit -> must-change -> ability
+gate), and because the header is attached to whatever
+response comes back, error responses carry it too — proven
+for API 401/403/404/422/429 (login throttle, `Retry-After`
+kept), web guest 302, web 403 (permission and CSRF; the
+web CSRF refusal is 403, only the API logout maps it to
+419), web 404, health, readiness, `/up`, `/api/version`, a
+static file and a CORS preflight. The shared contracts
+name no header/format/cap, so the recorded local defaults
+are: header `X-Request-Id`; a client value is preserved
+exactly only when it is the single header value and passes
+the one shared rule in `src/support/request_id.rs`
+(`is_valid`: 1-128 chars, ASCII alphanumerics plus `-_.` —
+the task-3 writer rule, which the writer now calls instead
+of its own copy; no colon); missing/empty/oversized/
+malformed/duplicated/non-text values are replaced with a
+fresh UUID v4 (`laravel::str::uuid`, OS CSPRNG, no new
+dependency, Cargo files untouched) and never reflected.
+The decided id goes into the hidden per-request context
+before the request proceeds (typed `RequestId`,
+`request_id::current()`, the `api_tokens::current()`
+pattern) and the audit writer consumes it: explicit
+internal `AuditEvent::request_id` wins, else the context
+id, else null outside a request. The current writers are
+NOT migrated yet (task 5), so no production row records it
+until then; no handler/endpoint/permission added, bodies
+unchanged, the id is header-only and never in the ADR-2
+envelope, correlation only (never auth/idempotency/rate
+limit) and never logged alongside secrets. OpenAPI
+(`info.version` 1.2.0 -> 1.3.0): shared
+`components/parameters/RequestId` +
+`components/headers/RequestId`, referenced by all 50
+operations and all 274 documented responses (implemented
+and PLANNED alike); PLANNED stays exactly 11 and the
+contract test pins the header on every operation/response.
+Recorded gap: the CORS allowlist (`authorization`,
+`content-type`, `accept`) is unchanged, so a cross-origin
+browser client cannot yet send or read `X-Request-Id`;
+same-origin web and the native client are unaffected.
+Tests: 3 unit (`src/support/request_id.rs`: rule,
+resolve/duplicates, UUID v4 uniqueness), 7 feature
+(`tests/request_id.rs`: generated+unique, preserved on web
++ API incl. real-token `/me`, invalid replaced, API/web
+error coverage, AUD-07 writer sharing/override/null — the
+context reproduced via the middleware's own accessor fed
+from real responses, since no handler calls the writer
+yet) and 1 contract; duplicated/non-ASCII/control values
+cannot be constructed by the test client and are pinned
+at unit level (`resolve` over header values, `None` for
+non-text). Tickets untouched.

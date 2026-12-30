@@ -982,6 +982,46 @@ fn every_429_documents_retry_after() {
 }
 
 #[test]
+fn every_operation_documents_the_request_id_header() {
+    // Records + Audit task 4 of 12 (AUD-07): every operation
+    // accepts the optional `X-Request-Id` request header and
+    // every documented response carries it — implemented and
+    // PLANNED alike, since the middleware is global. The id
+    // is header-only: no schema gains a `request_id` property
+    // from this (the AuditEvent DTO's own field is task 6).
+    let spec = spec();
+
+    let parameter = required(required(required(&spec, "components"), "parameters"), "RequestId");
+    assert_eq!(required(parameter, "name").as_str(), Some("X-Request-Id"));
+    assert_eq!(required(parameter, "in").as_str(), Some("header"));
+    assert_eq!(
+        get(parameter, "required").and_then(Value::as_bool),
+        Some(false),
+        "the request header is optional"
+    );
+    let header = required(required(required(&spec, "components"), "headers"), "RequestId");
+    assert_eq!(required(required(header, "schema"), "maxLength").as_i64(), Some(128));
+
+    for (method, path, operation) in operations(&spec) {
+        assert!(
+            parameter_names(&spec, &operation).contains(&("X-Request-Id".to_string(), "header".to_string())),
+            "{method} {path} accepts X-Request-Id"
+        );
+        let responses = required(&operation, "responses")
+            .as_mapping()
+            .expect("responses is a mapping");
+        for (status, response) in responses {
+            let headers = required(response, "headers");
+            assert!(
+                get(headers, "X-Request-Id").is_some(),
+                "{method} {path} {} carries X-Request-Id",
+                status.as_str().unwrap_or("?")
+            );
+        }
+    }
+}
+
+#[test]
 fn logout_documents_the_cookie_branch() {
     // #2448: logout is the one operation with a 419 (CSRF on the
     // session-closing branch) and a Clear-Site-Data response

@@ -2,7 +2,7 @@ use laravel::foundation::ApplicationBuilder;
 use laravel::{Application, inertia, model};
 use spatie_permission::{Role, service_provider};
 
-use crate::http::middleware::{HandleInertiaRequests, example_middleware};
+use crate::http::middleware::{HandleInertiaRequests, add_request_id, example_middleware};
 use crate::models::User;
 use crate::routes;
 use crate::support::api_error;
@@ -36,6 +36,12 @@ pub fn configure() -> ApplicationBuilder {
             errors.respond(api_error::respond);
         })
         .with_middleware(|middleware, _| {
+            // Records + Audit task 4 of 12: the correlation id
+            // is the outermost global middleware, so one
+            // mechanism covers web and `/api/v1` alike and
+            // error responses carry `X-Request-Id` too. Every
+            // inner layer keeps its existing order.
+            middleware.prepend(add_request_id);
             middleware.web(|web| {
                 web.append(inertia::middleware(HandleInertiaRequests))
                     .append(example_middleware);

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
     title: rust-health API
-    version: 1.2.0
+    version: 1.3.0
     description:
         "The versioned `/api/v1` contract of rust-health (API-first phase, task 9 of 12, persons added in task 11,
         ticket meta/target-units in tickets task 2, user/role management operations planned in that section's task 2 of 12 and implemented through task 11 of 12).
@@ -73,6 +73,16 @@ info:
         `RECORD_VERSION_CONFLICT`, per the records contract.
 
 
+        Every `/api/v1` operation accepts an optional `X-Request-Id` request header and every response carries
+        `X-Request-Id` (Records + Audit task 4 of 12, audit contract AUD-07; the shared contracts name no header,
+        format or cap, so these are recorded local defaults). A single supplied value of 1-128 characters from
+        `A-Za-z0-9._-` is preserved exactly; a missing, empty, oversized, malformed or duplicated value is
+        replaced with a fresh generated UUID v4 and never reflected. The id is correlation only — it never
+        influences authentication, idempotency or rate limiting — and it travels in the header only, never in
+        the error envelope body. The same middleware covers the web surface, which this document does not
+        describe.
+
+
         Records visibility (plan gap 12): `manage_records` plus one of recording unit / subject unit / unit owner
         inside the caller's accessible units; a unit-less record only for its personal owner, creator or assignee;
         no admin shortcut; out of scope is the same 404 `RECORD_NOT_FOUND`. Audit visibility is the write-time
@@ -130,9 +140,14 @@ paths:
                 check the database or any dependency.
             x-access: public
             security: []
+            parameters:
+                - $ref: '#/components/parameters/RequestId'
             responses:
                 '200':
                     description: The API is up.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -150,15 +165,23 @@ paths:
                 sync task 6 of 6, h-dashboard #2279); the shared contracts are silent on readiness probes.
             x-access: public
             security: []
+            parameters:
+                - $ref: '#/components/parameters/RequestId'
             responses:
                 '200':
                     description: The API and its database are ready.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
                                 $ref: '#/components/schemas/HealthResponse'
                 '503':
                     description: The database does not answer; the body carries no internal detail.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -185,9 +208,14 @@ paths:
                     application/json:
                         schema:
                             $ref: '#/components/schemas/LoginRequest'
+            parameters:
+                - $ref: '#/components/parameters/RequestId'
             responses:
                 '200':
                     description: A fresh bearer token, valid for 24 hours.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -196,6 +224,9 @@ paths:
                     description:
                         Credentials did not match (`AUTH_INVALID_CREDENTIALS`). Wrong password, unknown national
                         code and soft-deleted account are indistinguishable.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -204,6 +235,9 @@ paths:
                     description:
                         Validation failed (`VALIDATION_FAILED`); `errors` names each invalid field, for example a
                         malformed national code or a missing password.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -213,6 +247,8 @@ paths:
                         'Login throttle exhausted (`RATE_LIMITED`): 5 failed attempts a minute per IP or per account.
                         Wait `Retry-After` seconds.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
                     content:
@@ -245,12 +281,16 @@ paths:
             security:
                 - bearerAuth: []
                 - sessionCookie: []
+            parameters:
+                - $ref: '#/components/parameters/RequestId'
             responses:
                 '200':
                     description:
                         Logged out. The `Clear-Site-Data` header is present exactly when a web session was closed
                         (cookie branch, or both credentials), and absent on a Bearer-only logout.
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         Clear-Site-Data:
                             $ref: '#/components/headers/ClearSiteData'
                     content:
@@ -261,6 +301,9 @@ paths:
                     description:
                         No credential, or a presented token/session that is invalid, expired, revoked or soft-deleted
                         (`AUTH_UNAUTHENTICATED`); the cause is never distinguished, and no credential is terminated.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -270,6 +313,9 @@ paths:
                         'A session would have been closed but CSRF proof failed (`CSRF_TOKEN_MISMATCH`): the request
                         was not same-origin and carried no valid CSRF token. Nothing is revoked and the session stays
                         alive.'
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -279,6 +325,8 @@ paths:
                         'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait
                         `Retry-After` seconds.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
                     content:
@@ -303,9 +351,14 @@ paths:
             x-access: self
             security:
                 - bearerAuth: []
+            parameters:
+                - $ref: '#/components/parameters/RequestId'
             responses:
                 '200':
                     description: A rotated bearer token, valid for 24 hours.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -314,6 +367,9 @@ paths:
                     description:
                         'Too early to refresh (`TOKEN_REFRESH_TOO_EARLY`): the current token has more than 60 minutes
                         left and stays valid.'
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -322,6 +378,9 @@ paths:
                     description:
                         No token, or a token that is invalid, expired, revoked or replayed after rotation (`AUTH_UNAUTHENTICATED`);
                         the cause is never distinguished.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -330,6 +389,9 @@ paths:
                     description:
                         The caller must change their own password first (`PASSWORD_CHANGE_REQUIRED`); the current token
                         is not rotated and stays valid only for me/change-password/logout.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -339,6 +401,8 @@ paths:
                         'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait
                         `Retry-After` seconds.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
                     content:
@@ -360,9 +424,14 @@ paths:
             x-access: self
             security:
                 - bearerAuth: []
+            parameters:
+                - $ref: '#/components/parameters/RequestId'
             responses:
                 '200':
                     description: The caller's profile.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -371,6 +440,9 @@ paths:
                     description:
                         No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause
                         is never distinguished.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -380,6 +452,8 @@ paths:
                         'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait
                         `Retry-After` seconds.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
                     content:
@@ -409,11 +483,16 @@ paths:
                     application/json:
                         schema:
                             $ref: '#/components/schemas/ChangePasswordRequest'
+            parameters:
+                - $ref: '#/components/parameters/RequestId'
             responses:
                 '200':
                     description:
                         The password is changed, `must_change_password` is cleared and every token of the account is
                         revoked; log in again with the new password.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -422,6 +501,9 @@ paths:
                     description:
                         No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause
                         is never distinguished.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -431,6 +513,9 @@ paths:
                         `current_password`; `PASSWORD_POLICY_FAILED` when the new password is outside the policy, naming
                         `new_password`; `VALIDATION_FAILED` for structural problems such as unknown, missing or non-string
                         fields, or a non-object body naming `body`). Nothing changes and the token stays valid.'
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -441,6 +526,8 @@ paths:
                         minutes per account, shared with the web form; or the general limit of 60 authenticated requests a
                         minute per user. Wait `Retry-After` seconds.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
                     content:
@@ -466,6 +553,7 @@ paths:
             security:
                 - bearerAuth: []
             parameters:
+                - $ref: '#/components/parameters/RequestId'
                 - name: search
                   in: query
                   required: false
@@ -551,6 +639,9 @@ paths:
             responses:
                 '200':
                     description: One page of units in the caller's scope.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -559,6 +650,9 @@ paths:
                     description:
                         No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause
                         is never distinguished.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -567,12 +661,18 @@ paths:
                     description:
                         Authenticated, but the `units:read` ability or the `organization` permission is missing (`AUTH_FORBIDDEN`),
                         or the caller must change their own password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants access.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
                                 $ref: '#/components/schemas/ApiError'
                 '422':
                     description: Validation failed (`VALIDATION_FAILED`); `errors` names each invalid query parameter.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -582,6 +682,8 @@ paths:
                         'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait
                         `Retry-After` seconds.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
                     content:
@@ -605,6 +707,7 @@ paths:
             security:
                 - bearerAuth: []
             parameters:
+                - $ref: '#/components/parameters/RequestId'
                 - name: id
                   in: path
                   required: true
@@ -616,6 +719,9 @@ paths:
             responses:
                 '200':
                     description: The unit.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -624,6 +730,9 @@ paths:
                     description:
                         No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause
                         is never distinguished.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -632,6 +741,9 @@ paths:
                     description:
                         Authenticated, but the `units:read` ability or the `organization` permission is missing (`AUTH_FORBIDDEN`),
                         or the caller must change their own password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants access.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -640,6 +752,9 @@ paths:
                     description:
                         No such unit in the caller's scope (`RESOURCE_NOT_FOUND`). Out-of-scope, missing and malformed
                         ids are indistinguishable.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -649,6 +764,8 @@ paths:
                         'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait
                         `Retry-After` seconds.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
                     content:
@@ -677,6 +794,7 @@ paths:
             security:
                 - bearerAuth: []
             parameters:
+                - $ref: '#/components/parameters/RequestId'
                 - name: search
                   in: query
                   required: false
@@ -782,6 +900,9 @@ paths:
             responses:
                 '200':
                     description: One page of persons in the caller's scope.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -790,6 +911,9 @@ paths:
                     description:
                         No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause
                         is never distinguished.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -799,12 +923,18 @@ paths:
                         Authenticated, but the `persons:read` ability or both of the `kargozini` / `manage_personnel`
                         permissions are missing (`AUTH_FORBIDDEN`), or the caller must change their own password first
                         (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants access.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
                                 $ref: '#/components/schemas/ApiError'
                 '422':
                     description: Validation failed (`VALIDATION_FAILED`); `errors` names each invalid query parameter.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -814,6 +944,8 @@ paths:
                         'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait
                         `Retry-After` seconds.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
                     content:
@@ -839,6 +971,7 @@ paths:
             security:
                 - bearerAuth: []
             parameters:
+                - $ref: '#/components/parameters/RequestId'
                 - name: id
                   in: path
                   required: true
@@ -850,6 +983,9 @@ paths:
             responses:
                 '200':
                     description: The person.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -858,6 +994,9 @@ paths:
                     description:
                         No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause
                         is never distinguished.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -867,6 +1006,9 @@ paths:
                         Authenticated, but the `persons:read` ability or both of the `kargozini` / `manage_personnel`
                         permissions are missing (`AUTH_FORBIDDEN`), or the caller must change their own password first
                         (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants access.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -875,6 +1017,9 @@ paths:
                     description:
                         No such person in the caller's scope (`RESOURCE_NOT_FOUND`). Out-of-scope, missing and malformed
                         ids are indistinguishable.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -884,6 +1029,8 @@ paths:
                         'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait
                         `Retry-After` seconds.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
                     content:
@@ -905,9 +1052,14 @@ paths:
                 - create_ticket
             security:
                 - bearerAuth: []
+            parameters:
+                - $ref: '#/components/parameters/RequestId'
             responses:
                 '200':
                     description: The ticket vocabulary.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -916,6 +1068,9 @@ paths:
                     description:
                         No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause
                         is never distinguished.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -925,6 +1080,9 @@ paths:
                         Authenticated, but the `tickets:write` ability or the `create_ticket` permission is missing
                         (`AUTH_FORBIDDEN`), or the caller must change their own password first (`PASSWORD_CHANGE_REQUIRED`).
                         An ability alone never grants access.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -934,6 +1092,8 @@ paths:
                         'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait
                         `Retry-After` seconds.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
                     content:
@@ -958,6 +1118,7 @@ paths:
             security:
                 - bearerAuth: []
             parameters:
+                - $ref: '#/components/parameters/RequestId'
                 - name: search
                   in: query
                   required: false
@@ -985,6 +1146,9 @@ paths:
             responses:
                 '200':
                     description: One page of eligible destination units.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -993,6 +1157,9 @@ paths:
                     description:
                         No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause
                         is never distinguished.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -1002,12 +1169,18 @@ paths:
                         Authenticated, but the `tickets:write` ability or the `create_ticket` permission is missing
                         (`AUTH_FORBIDDEN`), or the caller must change their own password first (`PASSWORD_CHANGE_REQUIRED`).
                         An ability alone never grants access.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
                                 $ref: '#/components/schemas/ApiError'
                 '422':
                     description: Validation failed (`VALIDATION_FAILED`); `errors` names each invalid query parameter.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -1017,6 +1190,8 @@ paths:
                         'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait
                         `Retry-After` seconds.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
                     content:
@@ -1040,6 +1215,7 @@ paths:
             security:
                 - bearerAuth: []
             parameters:
+                - $ref: '#/components/parameters/RequestId'
                 - name: search
                   in: query
                   required: false
@@ -1118,6 +1294,9 @@ paths:
             responses:
                 '200':
                     description: One page of users in scope.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -1126,6 +1305,9 @@ paths:
                     description:
                         No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause
                         is never distinguished.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -1136,6 +1318,9 @@ paths:
                         confirmation is missing or wrong where this operation requires it (`STEP_UP_REQUIRED`), or the caller
                         must change their own password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants access;
                         the fresh Spatie permission is checked on every request.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -1144,6 +1329,9 @@ paths:
                     description:
                         Validation failed (`VALIDATION_FAILED`); `errors` names each invalid field. Scope refusals
                         use `SCOPE_REQUIRED` or `SCOPE_INVALID` where this operation documents them.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -1153,6 +1341,8 @@ paths:
                         'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait
                         `Retry-After` seconds.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
                     content:
@@ -1187,6 +1377,7 @@ paths:
             security:
                 - bearerAuth: []
             parameters:
+                - $ref: '#/components/parameters/RequestId'
                 - $ref: '#/components/parameters/IdempotencyKey'
             requestBody:
                 required: true
@@ -1202,12 +1393,17 @@ paths:
                             schema:
                                 $ref: '#/components/schemas/UserResponse'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         ETag:
                             $ref: '#/components/headers/ETag'
                 '401':
                     description:
                         No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause
                         is never distinguished.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -1218,6 +1414,9 @@ paths:
                         confirmation is missing or wrong where this operation requires it (`STEP_UP_REQUIRED`), or the caller
                         must change their own password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants access;
                         the fresh Spatie permission is checked on every request.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -1228,6 +1427,9 @@ paths:
                         organizational scope (`RESOURCE_NOT_FOUND`): the three are identical, so existence never leaks. A
                         referenced role or permission that does not exist answers `ROLE_NOT_FOUND` / `PERMISSION_NOT_FOUND`
                         instead."
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -1236,6 +1438,9 @@ paths:
                     description:
                         The person already has an account, or the `Idempotency-Key` was replayed with a different
                         body (`CONFLICT`).
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -1244,6 +1449,9 @@ paths:
                     description:
                         Validation failed (`VALIDATION_FAILED`); `errors` names each invalid field. Scope refusals
                         use `SCOPE_REQUIRED` or `SCOPE_INVALID` where this operation documents them.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -1253,6 +1461,8 @@ paths:
                         'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait
                         `Retry-After` seconds.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
                     content:
@@ -1278,6 +1488,7 @@ paths:
             security:
                 - bearerAuth: []
             parameters:
+                - $ref: '#/components/parameters/RequestId'
                 - name: search
                   in: query
                   required: false
@@ -1335,6 +1546,9 @@ paths:
             responses:
                 '200':
                     description: One page of person candidates in scope.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -1343,6 +1557,9 @@ paths:
                     description:
                         No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause
                         is never distinguished.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -1353,6 +1570,9 @@ paths:
                         confirmation is missing or wrong where this operation requires it (`STEP_UP_REQUIRED`), or the caller
                         must change their own password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants access;
                         the fresh Spatie permission is checked on every request.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -1361,6 +1581,9 @@ paths:
                     description:
                         Validation failed (`VALIDATION_FAILED`); `errors` names each invalid field. Scope refusals
                         use `SCOPE_REQUIRED` or `SCOPE_INVALID` where this operation documents them.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -1370,6 +1593,8 @@ paths:
                         'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait
                         `Retry-After` seconds.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
                     content:
@@ -1392,6 +1617,7 @@ paths:
             security:
                 - bearerAuth: []
             parameters:
+                - $ref: '#/components/parameters/RequestId'
                 - name: id
                   in: path
                   required: true
@@ -1408,12 +1634,17 @@ paths:
                             schema:
                                 $ref: '#/components/schemas/UserResponse'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         ETag:
                             $ref: '#/components/headers/ETag'
                 '401':
                     description:
                         No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause
                         is never distinguished.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -1424,6 +1655,9 @@ paths:
                         confirmation is missing or wrong where this operation requires it (`STEP_UP_REQUIRED`), or the caller
                         must change their own password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants access;
                         the fresh Spatie permission is checked on every request.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -1432,6 +1666,9 @@ paths:
                     description:
                         "The user does not exist, is soft-deleted (for ordinary reads), or is outside the caller's
                         organizational scope (`RESOURCE_NOT_FOUND`): the three are identical, so existence never leaks."
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -1441,6 +1678,8 @@ paths:
                         'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait
                         `Retry-After` seconds.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
                     content:
@@ -1473,6 +1712,7 @@ paths:
             security:
                 - bearerAuth: []
             parameters:
+                - $ref: '#/components/parameters/RequestId'
                 - name: id
                   in: path
                   required: true
@@ -1496,12 +1736,17 @@ paths:
                             schema:
                                 $ref: '#/components/schemas/UserResponse'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         ETag:
                             $ref: '#/components/headers/ETag'
                 '401':
                     description:
                         No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause
                         is never distinguished.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -1512,6 +1757,9 @@ paths:
                         confirmation is missing or wrong where this operation requires it (`STEP_UP_REQUIRED`), or the caller
                         must change their own password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants access;
                         the fresh Spatie permission is checked on every request.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -1522,6 +1770,9 @@ paths:
                         organizational scope (`RESOURCE_NOT_FOUND`): the three are identical, so existence never leaks. A
                         referenced role or permission that does not exist answers `ROLE_NOT_FOUND` / `PERMISSION_NOT_FOUND`
                         instead."
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -1530,6 +1781,9 @@ paths:
                     description:
                         'The `If-Match` precondition is stale (`PRECONDITION_FAILED`): the resource changed since
                         it was read. Re-read it and retry.'
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -1538,6 +1792,9 @@ paths:
                     description:
                         Validation failed (`VALIDATION_FAILED`); `errors` names each invalid field. Scope refusals
                         use `SCOPE_REQUIRED` or `SCOPE_INVALID` where this operation documents them.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -1547,6 +1804,8 @@ paths:
                         'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait
                         `Retry-After` seconds.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
                     content:
@@ -1570,6 +1829,7 @@ paths:
             security:
                 - bearerAuth: []
             parameters:
+                - $ref: '#/components/parameters/RequestId'
                 - name: id
                   in: path
                   required: true
@@ -1592,12 +1852,17 @@ paths:
                             schema:
                                 $ref: '#/components/schemas/UserResponse'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         ETag:
                             $ref: '#/components/headers/ETag'
                 '401':
                     description:
                         No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause
                         is never distinguished.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -1608,6 +1873,9 @@ paths:
                         confirmation is missing or wrong where this operation requires it (`STEP_UP_REQUIRED`), or the caller
                         must change their own password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants access;
                         the fresh Spatie permission is checked on every request.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -1616,6 +1884,9 @@ paths:
                     description:
                         "The user does not exist, is soft-deleted (for ordinary reads), or is outside the caller's
                         organizational scope (`RESOURCE_NOT_FOUND`): the three are identical, so existence never leaks."
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -1624,6 +1895,9 @@ paths:
                     description:
                         Validation failed (`VALIDATION_FAILED`); `errors` names each invalid field. Scope refusals
                         use `SCOPE_REQUIRED` or `SCOPE_INVALID` where this operation documents them.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -1633,6 +1907,8 @@ paths:
                         'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait
                         `Retry-After` seconds.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
                     content:
@@ -1656,6 +1932,7 @@ paths:
             security:
                 - bearerAuth: []
             parameters:
+                - $ref: '#/components/parameters/RequestId'
                 - name: id
                   in: path
                   required: true
@@ -1678,12 +1955,17 @@ paths:
                             schema:
                                 $ref: '#/components/schemas/UserResponse'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         ETag:
                             $ref: '#/components/headers/ETag'
                 '401':
                     description:
                         No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause
                         is never distinguished.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -1694,6 +1976,9 @@ paths:
                         confirmation is missing or wrong where this operation requires it (`STEP_UP_REQUIRED`), or the caller
                         must change their own password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants access;
                         the fresh Spatie permission is checked on every request.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -1702,6 +1987,9 @@ paths:
                     description:
                         "The user does not exist, is soft-deleted (for ordinary reads), or is outside the caller's
                         organizational scope (`RESOURCE_NOT_FOUND`): the three are identical, so existence never leaks."
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -1710,6 +1998,9 @@ paths:
                     description:
                         Validation failed (`VALIDATION_FAILED`); `errors` names each invalid field. Scope refusals
                         use `SCOPE_REQUIRED` or `SCOPE_INVALID` where this operation documents them.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -1719,6 +2010,8 @@ paths:
                         'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait
                         `Retry-After` seconds.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
                     content:
@@ -1741,6 +2034,7 @@ paths:
             security:
                 - bearerAuth: []
             parameters:
+                - $ref: '#/components/parameters/RequestId'
                 - name: id
                   in: path
                   required: true
@@ -1757,12 +2051,17 @@ paths:
                             schema:
                                 $ref: '#/components/schemas/UserResponse'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         ETag:
                             $ref: '#/components/headers/ETag'
                 '401':
                     description:
                         No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause
                         is never distinguished.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -1773,6 +2072,9 @@ paths:
                         confirmation is missing or wrong where this operation requires it (`STEP_UP_REQUIRED`), or the caller
                         must change their own password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants access;
                         the fresh Spatie permission is checked on every request.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -1782,6 +2084,9 @@ paths:
                         The user does not exist or is outside the caller's scope (`RESOURCE_NOT_FOUND`), identical
                         either way. A soft-deleted user in scope IS found here — restoring is the one operation that reads
                         deleted accounts.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -1790,6 +2095,9 @@ paths:
                     description:
                         Validation failed (`VALIDATION_FAILED`); `errors` names each invalid field. Scope refusals
                         use `SCOPE_REQUIRED` or `SCOPE_INVALID` where this operation documents them.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -1799,6 +2107,8 @@ paths:
                         'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait
                         `Retry-After` seconds.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
                     content:
@@ -1829,6 +2139,7 @@ paths:
             security:
                 - bearerAuth: []
             parameters:
+                - $ref: '#/components/parameters/RequestId'
                 - name: id
                   in: path
                   required: true
@@ -1851,12 +2162,17 @@ paths:
                             schema:
                                 $ref: '#/components/schemas/UserResponse'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         ETag:
                             $ref: '#/components/headers/ETag'
                 '401':
                     description:
                         No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause
                         is never distinguished.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -1867,6 +2183,9 @@ paths:
                         confirmation is missing or wrong where this operation requires it (`STEP_UP_REQUIRED`), or the caller
                         must change their own password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants access;
                         the fresh Spatie permission is checked on every request.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -1875,6 +2194,9 @@ paths:
                     description:
                         "The user does not exist, is soft-deleted (for ordinary reads), or is outside the caller's
                         organizational scope (`RESOURCE_NOT_FOUND`): the three are identical, so existence never leaks."
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -1883,6 +2205,9 @@ paths:
                     description:
                         Validation failed (`VALIDATION_FAILED`); `errors` names each invalid field. Scope refusals
                         use `SCOPE_REQUIRED` or `SCOPE_INVALID` where this operation documents them.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -1892,6 +2217,8 @@ paths:
                         'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait
                         `Retry-After` seconds.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
                     content:
@@ -1914,6 +2241,7 @@ paths:
             security:
                 - bearerAuth: []
             parameters:
+                - $ref: '#/components/parameters/RequestId'
                 - name: search
                   in: query
                   required: false
@@ -1963,6 +2291,9 @@ paths:
             responses:
                 '200':
                     description: One page of roles.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -1971,6 +2302,9 @@ paths:
                     description:
                         No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause
                         is never distinguished.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -1981,6 +2315,9 @@ paths:
                         confirmation is missing or wrong where this operation requires it (`STEP_UP_REQUIRED`), or the caller
                         must change their own password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants access;
                         the fresh Spatie permission is checked on every request.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -1989,6 +2326,9 @@ paths:
                     description:
                         Validation failed (`VALIDATION_FAILED`); `errors` names each invalid field. Scope refusals
                         use `SCOPE_REQUIRED` or `SCOPE_INVALID` where this operation documents them.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -1998,6 +2338,8 @@ paths:
                         'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait
                         `Retry-After` seconds.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
                     content:
@@ -2022,6 +2364,7 @@ paths:
             security:
                 - bearerAuth: []
             parameters:
+                - $ref: '#/components/parameters/RequestId'
                 - $ref: '#/components/parameters/IdempotencyKey'
             requestBody:
                 required: true
@@ -2037,12 +2380,17 @@ paths:
                             schema:
                                 $ref: '#/components/schemas/RoleResponse'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         ETag:
                             $ref: '#/components/headers/ETag'
                 '401':
                     description:
                         No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause
                         is never distinguished.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -2053,6 +2401,9 @@ paths:
                         confirmation is missing or wrong where this operation requires it (`STEP_UP_REQUIRED`), or the caller
                         must change their own password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants access;
                         the fresh Spatie permission is checked on every request.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -2061,6 +2412,9 @@ paths:
                     description:
                         The permission does not exist (`PERMISSION_NOT_FOUND`). Permissions are global and have no
                         unit scope; the `manage_roles` gate still applies.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -2069,6 +2423,9 @@ paths:
                     description:
                         A role with this name already exists, or the `Idempotency-Key` was replayed with a different
                         body (`CONFLICT`).
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -2077,6 +2434,9 @@ paths:
                     description:
                         Validation failed (`VALIDATION_FAILED`); `errors` names each invalid field. Scope refusals
                         use `SCOPE_REQUIRED` or `SCOPE_INVALID` where this operation documents them.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -2086,6 +2446,8 @@ paths:
                         'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait
                         `Retry-After` seconds.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
                     content:
@@ -2106,6 +2468,7 @@ paths:
             security:
                 - bearerAuth: []
             parameters:
+                - $ref: '#/components/parameters/RequestId'
                 - name: role_id
                   in: path
                   required: true
@@ -2122,12 +2485,17 @@ paths:
                             schema:
                                 $ref: '#/components/schemas/RoleResponse'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         ETag:
                             $ref: '#/components/headers/ETag'
                 '401':
                     description:
                         No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause
                         is never distinguished.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -2138,6 +2506,9 @@ paths:
                         confirmation is missing or wrong where this operation requires it (`STEP_UP_REQUIRED`), or the caller
                         must change their own password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants access;
                         the fresh Spatie permission is checked on every request.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -2146,6 +2517,9 @@ paths:
                     description:
                         The role does not exist (`ROLE_NOT_FOUND`). Roles are global and have no unit scope; the
                         `manage_roles` gate and the delegation ceiling still apply.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -2155,6 +2529,8 @@ paths:
                         'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait
                         `Retry-After` seconds.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
                     content:
@@ -2178,6 +2554,7 @@ paths:
             security:
                 - bearerAuth: []
             parameters:
+                - $ref: '#/components/parameters/RequestId'
                 - name: role_id
                   in: path
                   required: true
@@ -2201,12 +2578,17 @@ paths:
                             schema:
                                 $ref: '#/components/schemas/RoleResponse'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         ETag:
                             $ref: '#/components/headers/ETag'
                 '401':
                     description:
                         No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause
                         is never distinguished.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -2217,6 +2599,9 @@ paths:
                         confirmation is missing or wrong where this operation requires it (`STEP_UP_REQUIRED`), or the caller
                         must change their own password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants access;
                         the fresh Spatie permission is checked on every request.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -2225,12 +2610,18 @@ paths:
                     description:
                         The role does not exist (`ROLE_NOT_FOUND`). Roles are global and have no unit scope; the
                         `manage_roles` gate and the delegation ceiling still apply.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
                                 $ref: '#/components/schemas/ApiError'
                 '409':
                     description: A role with this name already exists (`CONFLICT`).
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -2239,6 +2630,9 @@ paths:
                     description:
                         'The `If-Match` precondition is stale (`PRECONDITION_FAILED`): the resource changed since
                         it was read. Re-read it and retry.'
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -2247,6 +2641,9 @@ paths:
                     description:
                         Validation failed (`VALIDATION_FAILED`); `errors` names each invalid field. Scope refusals
                         use `SCOPE_REQUIRED` or `SCOPE_INVALID` where this operation documents them.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -2256,6 +2653,8 @@ paths:
                         'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait
                         `Retry-After` seconds.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
                     content:
@@ -2277,6 +2676,7 @@ paths:
             security:
                 - bearerAuth: []
             parameters:
+                - $ref: '#/components/parameters/RequestId'
                 - name: role_id
                   in: path
                   required: true
@@ -2288,6 +2688,9 @@ paths:
             responses:
                 '200':
                     description: Deleted.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -2296,6 +2699,9 @@ paths:
                     description:
                         No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause
                         is never distinguished.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -2306,6 +2712,9 @@ paths:
                         confirmation is missing or wrong where this operation requires it (`STEP_UP_REQUIRED`), or the caller
                         must change their own password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants access;
                         the fresh Spatie permission is checked on every request.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -2314,6 +2723,9 @@ paths:
                     description:
                         The role does not exist (`ROLE_NOT_FOUND`). Roles are global and have no unit scope; the
                         `manage_roles` gate and the delegation ceiling still apply.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -2323,6 +2735,8 @@ paths:
                         'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait
                         `Retry-After` seconds.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
                     content:
@@ -2347,6 +2761,7 @@ paths:
             security:
                 - bearerAuth: []
             parameters:
+                - $ref: '#/components/parameters/RequestId'
                 - name: role_id
                   in: path
                   required: true
@@ -2370,12 +2785,17 @@ paths:
                             schema:
                                 $ref: '#/components/schemas/RoleResponse'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         ETag:
                             $ref: '#/components/headers/ETag'
                 '401':
                     description:
                         No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause
                         is never distinguished.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -2386,6 +2806,9 @@ paths:
                         confirmation is missing or wrong where this operation requires it (`STEP_UP_REQUIRED`), or the caller
                         must change their own password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants access;
                         the fresh Spatie permission is checked on every request.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -2395,6 +2818,9 @@ paths:
                         The role does not exist (`ROLE_NOT_FOUND`). Roles are global and have no unit scope; the
                         `manage_roles` gate and the delegation ceiling still apply. A referenced permission that does not
                         exist answers `PERMISSION_NOT_FOUND` instead.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -2403,6 +2829,9 @@ paths:
                     description:
                         'The `If-Match` precondition is stale (`PRECONDITION_FAILED`): the resource changed since
                         it was read. Re-read it and retry.'
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -2411,6 +2840,9 @@ paths:
                     description:
                         Validation failed (`VALIDATION_FAILED`); `errors` names each invalid field. Scope refusals
                         use `SCOPE_REQUIRED` or `SCOPE_INVALID` where this operation documents them.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -2420,6 +2852,8 @@ paths:
                         'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait
                         `Retry-After` seconds.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
                     content:
@@ -2443,6 +2877,7 @@ paths:
             security:
                 - bearerAuth: []
             parameters:
+                - $ref: '#/components/parameters/RequestId'
                 - name: search
                   in: query
                   required: false
@@ -2492,6 +2927,9 @@ paths:
             responses:
                 '200':
                     description: One page of permissions.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -2500,6 +2938,9 @@ paths:
                     description:
                         No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause
                         is never distinguished.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -2510,6 +2951,9 @@ paths:
                         confirmation is missing or wrong where this operation requires it (`STEP_UP_REQUIRED`), or the caller
                         must change their own password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants access;
                         the fresh Spatie permission is checked on every request.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -2518,6 +2962,9 @@ paths:
                     description:
                         Validation failed (`VALIDATION_FAILED`); `errors` names each invalid field. Scope refusals
                         use `SCOPE_REQUIRED` or `SCOPE_INVALID` where this operation documents them.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -2527,6 +2974,8 @@ paths:
                         'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait
                         `Retry-After` seconds.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
                     content:
@@ -2554,9 +3003,14 @@ paths:
                     application/json:
                         schema:
                             $ref: '#/components/schemas/CreatePermissionRequest'
+            parameters:
+                - $ref: '#/components/parameters/RequestId'
             responses:
                 '201':
                     description: The created permission.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -2565,6 +3019,9 @@ paths:
                     description:
                         No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause
                         is never distinguished.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -2575,12 +3032,18 @@ paths:
                         confirmation is missing or wrong where this operation requires it (`STEP_UP_REQUIRED`), or the caller
                         must change their own password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants access;
                         the fresh Spatie permission is checked on every request.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
                                 $ref: '#/components/schemas/ApiError'
                 '409':
                     description: A permission with this name already exists (`CONFLICT`).
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -2589,6 +3052,9 @@ paths:
                     description:
                         Validation failed (`VALIDATION_FAILED`); `errors` names each invalid field. Scope refusals
                         use `SCOPE_REQUIRED` or `SCOPE_INVALID` where this operation documents them.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -2598,6 +3064,8 @@ paths:
                         'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait
                         `Retry-After` seconds.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
                     content:
@@ -2622,6 +3090,7 @@ paths:
             security:
                 - bearerAuth: []
             parameters:
+                - $ref: '#/components/parameters/RequestId'
                 - name: id
                   in: path
                   required: true
@@ -2639,6 +3108,9 @@ paths:
             responses:
                 '200':
                     description: The updated permission.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -2647,6 +3119,9 @@ paths:
                     description:
                         No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause
                         is never distinguished.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -2657,6 +3132,9 @@ paths:
                         confirmation is missing or wrong where this operation requires it (`STEP_UP_REQUIRED`), or the caller
                         must change their own password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants access;
                         the fresh Spatie permission is checked on every request.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -2665,12 +3143,18 @@ paths:
                     description:
                         The permission does not exist (`PERMISSION_NOT_FOUND`). Permissions are global and have no
                         unit scope; the `manage_roles` gate still applies.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
                                 $ref: '#/components/schemas/ApiError'
                 '409':
                     description: A permission with this name already exists (`CONFLICT`).
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -2679,6 +3163,9 @@ paths:
                     description:
                         Validation failed (`VALIDATION_FAILED`); `errors` names each invalid field. Scope refusals
                         use `SCOPE_REQUIRED` or `SCOPE_INVALID` where this operation documents them.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -2688,6 +3175,8 @@ paths:
                         'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait
                         `Retry-After` seconds.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
                     content:
@@ -2712,6 +3201,7 @@ paths:
             security:
                 - bearerAuth: []
             parameters:
+                - $ref: '#/components/parameters/RequestId'
                 - name: id
                   in: path
                   required: true
@@ -2723,6 +3213,9 @@ paths:
             responses:
                 '200':
                     description: Deleted.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -2731,6 +3224,9 @@ paths:
                     description:
                         No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause
                         is never distinguished.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -2741,6 +3237,9 @@ paths:
                         confirmation is missing or wrong where this operation requires it (`STEP_UP_REQUIRED`), or the caller
                         must change their own password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants access;
                         the fresh Spatie permission is checked on every request.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -2749,6 +3248,9 @@ paths:
                     description:
                         The permission does not exist (`PERMISSION_NOT_FOUND`). Permissions are global and have no
                         unit scope; the `manage_roles` gate still applies.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -2758,6 +3260,8 @@ paths:
                         'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait
                         `Retry-After` seconds.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
                     content:
@@ -2780,6 +3284,7 @@ paths:
             security:
                 - bearerAuth: []
             parameters:
+                - $ref: '#/components/parameters/RequestId'
                 - name: user_id
                   in: path
                   required: true
@@ -2820,6 +3325,9 @@ paths:
             responses:
                 '200':
                     description: One page of role assignments.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -2828,6 +3336,9 @@ paths:
                     description:
                         No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause
                         is never distinguished.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -2838,6 +3349,9 @@ paths:
                         confirmation is missing or wrong where this operation requires it (`STEP_UP_REQUIRED`), or the caller
                         must change their own password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants access;
                         the fresh Spatie permission is checked on every request.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -2846,6 +3360,9 @@ paths:
                     description:
                         "The user does not exist, is soft-deleted (for ordinary reads), or is outside the caller's
                         organizational scope (`RESOURCE_NOT_FOUND`): the three are identical, so existence never leaks."
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -2854,6 +3371,9 @@ paths:
                     description:
                         Validation failed (`VALIDATION_FAILED`); `errors` names each invalid field. Scope refusals
                         use `SCOPE_REQUIRED` or `SCOPE_INVALID` where this operation documents them.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -2863,6 +3383,8 @@ paths:
                         'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait
                         `Retry-After` seconds.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
                     content:
@@ -2895,6 +3417,7 @@ paths:
             security:
                 - bearerAuth: []
             parameters:
+                - $ref: '#/components/parameters/RequestId'
                 - name: user_id
                   in: path
                   required: true
@@ -2912,6 +3435,9 @@ paths:
             responses:
                 '201':
                     description: The created assignment.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -2920,6 +3446,9 @@ paths:
                     description:
                         No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause
                         is never distinguished.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -2930,6 +3459,9 @@ paths:
                         confirmation is missing or wrong where this operation requires it (`STEP_UP_REQUIRED`), or the caller
                         must change their own password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants access;
                         the fresh Spatie permission is checked on every request.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -2939,12 +3471,18 @@ paths:
                         "The user does not exist, is soft-deleted (for ordinary reads), or is outside the caller's
                         organizational scope (`RESOURCE_NOT_FOUND`): the three are identical, so existence never leaks. A
                         referenced role that does not exist answers `ROLE_NOT_FOUND` instead."
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
                                 $ref: '#/components/schemas/ApiError'
                 '409':
                     description: The user already holds an active assignment of this role (`ROLE_ASSIGNMENT_CONFLICT`).
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -2953,6 +3491,9 @@ paths:
                     description:
                         Validation failed (`VALIDATION_FAILED`); `errors` names each invalid field. Scope refusals
                         use `SCOPE_REQUIRED` or `SCOPE_INVALID` where this operation documents them.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -2962,6 +3503,8 @@ paths:
                         'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait
                         `Retry-After` seconds.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
                     content:
@@ -2991,6 +3534,7 @@ paths:
             security:
                 - bearerAuth: []
             parameters:
+                - $ref: '#/components/parameters/RequestId'
                 - name: assignment_id
                   in: path
                   required: true
@@ -3008,6 +3552,9 @@ paths:
             responses:
                 '200':
                     description: The ended assignment.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -3016,6 +3563,9 @@ paths:
                     description:
                         No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause
                         is never distinguished.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -3026,6 +3576,9 @@ paths:
                         confirmation is missing or wrong where this operation requires it (`STEP_UP_REQUIRED`), or the caller
                         must change their own password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants access;
                         the fresh Spatie permission is checked on every request.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -3034,12 +3587,18 @@ paths:
                     description:
                         The assignment does not exist, or its user is outside the caller's scope (`RESOURCE_NOT_FOUND`),
                         identical either way.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
                                 $ref: '#/components/schemas/ApiError'
                 '409':
                     description: The assignment has already ended (`ROLE_ASSIGNMENT_CONFLICT`).
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -3048,6 +3607,9 @@ paths:
                     description:
                         Validation failed (`VALIDATION_FAILED`); `errors` names each invalid field. Scope refusals
                         use `SCOPE_REQUIRED` or `SCOPE_INVALID` where this operation documents them.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -3057,6 +3619,8 @@ paths:
                         'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait
                         `Retry-After` seconds.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
                     content:
@@ -3091,6 +3655,7 @@ paths:
             security:
                 - bearerAuth: []
             parameters:
+                - $ref: '#/components/parameters/RequestId'
                 - name: user_id
                   in: path
                   required: true
@@ -3108,6 +3673,9 @@ paths:
             responses:
                 '201':
                     description: The created grant.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -3116,6 +3684,9 @@ paths:
                     description:
                         No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause
                         is never distinguished.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -3126,6 +3697,9 @@ paths:
                         confirmation is missing or wrong where this operation requires it (`STEP_UP_REQUIRED`), or the caller
                         must change their own password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants access;
                         the fresh Spatie permission is checked on every request.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -3135,12 +3709,18 @@ paths:
                         "The user does not exist, is soft-deleted (for ordinary reads), or is outside the caller's
                         organizational scope (`RESOURCE_NOT_FOUND`): the three are identical, so existence never leaks. A
                         referenced permission that does not exist answers `PERMISSION_NOT_FOUND` instead."
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
                                 $ref: '#/components/schemas/ApiError'
                 '409':
                     description: The user already holds an active direct grant of this permission (`CONFLICT`).
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -3149,6 +3729,9 @@ paths:
                     description:
                         Validation failed (`VALIDATION_FAILED`); `errors` names each invalid field. Scope refusals
                         use `SCOPE_REQUIRED` or `SCOPE_INVALID` where this operation documents them.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -3158,6 +3741,8 @@ paths:
                         'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait
                         `Retry-After` seconds.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
                     content:
@@ -3187,6 +3772,7 @@ paths:
             security:
                 - bearerAuth: []
             parameters:
+                - $ref: '#/components/parameters/RequestId'
                 - name: grant_id
                   in: path
                   required: true
@@ -3204,6 +3790,9 @@ paths:
             responses:
                 '200':
                     description: The ended grant.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -3212,6 +3801,9 @@ paths:
                     description:
                         No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause
                         is never distinguished.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -3222,6 +3814,9 @@ paths:
                         confirmation is missing or wrong where this operation requires it (`STEP_UP_REQUIRED`), or the caller
                         must change their own password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants access;
                         the fresh Spatie permission is checked on every request.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -3230,12 +3825,18 @@ paths:
                     description:
                         The grant does not exist, or its user is outside the caller's scope (`RESOURCE_NOT_FOUND`),
                         identical either way.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
                                 $ref: '#/components/schemas/ApiError'
                 '409':
                     description: The grant has already ended (`CONFLICT`).
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -3244,6 +3845,9 @@ paths:
                     description:
                         Validation failed (`VALIDATION_FAILED`); `errors` names each invalid field. Scope refusals
                         use `SCOPE_REQUIRED` or `SCOPE_INVALID` where this operation documents them.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -3253,6 +3857,8 @@ paths:
                         'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait
                         `Retry-After` seconds.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
                     content:
@@ -3277,6 +3883,7 @@ paths:
             security:
                 - bearerAuth: []
             parameters:
+                - $ref: '#/components/parameters/RequestId'
                 - name: user_id
                   in: path
                   required: true
@@ -3288,6 +3895,9 @@ paths:
             responses:
                 '200':
                     description: The effective access.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -3296,6 +3906,9 @@ paths:
                     description:
                         No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause
                         is never distinguished.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -3306,6 +3919,9 @@ paths:
                         confirmation is missing or wrong where this operation requires it (`STEP_UP_REQUIRED`), or the caller
                         must change their own password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants access;
                         the fresh Spatie permission is checked on every request.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -3314,6 +3930,9 @@ paths:
                     description:
                         "The user does not exist, is soft-deleted (for ordinary reads), or is outside the caller's
                         organizational scope (`RESOURCE_NOT_FOUND`): the three are identical, so existence never leaks."
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -3323,6 +3942,8 @@ paths:
                         'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait
                         `Retry-After` seconds.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
                     content:
@@ -3346,6 +3967,7 @@ paths:
             security:
                 - bearerAuth: []
             parameters:
+                - $ref: '#/components/parameters/RequestId'
                 - name: type
                   in: query
                   required: false
@@ -3409,6 +4031,9 @@ paths:
             responses:
                 '200':
                     description: One page of activity log entries, newest first.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -3417,6 +4042,9 @@ paths:
                     description:
                         No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause
                         is never distinguished.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -3427,6 +4055,9 @@ paths:
                         confirmation is missing or wrong where this operation requires it (`STEP_UP_REQUIRED`), or the caller
                         must change their own password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants access;
                         the fresh Spatie permission is checked on every request.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -3435,6 +4066,9 @@ paths:
                     description:
                         Validation failed (`VALIDATION_FAILED`); `errors` names each invalid field. Scope refusals
                         use `SCOPE_REQUIRED` or `SCOPE_INVALID` where this operation documents them.
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -3444,6 +4078,8 @@ paths:
                         'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait
                         `Retry-After` seconds.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
                     content:
@@ -3475,6 +4111,7 @@ paths:
             security:
                 - bearerAuth: []
             parameters:
+                - $ref: '#/components/parameters/RequestId'
                 - name: actor_user_id
                   in: query
                   required: false
@@ -3564,6 +4201,9 @@ paths:
             responses:
                 '200':
                     description: 'One page of audit events, newest first.'
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -3572,6 +4212,9 @@ paths:
                     description:
                         'No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause is never
                         distinguished.'
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -3582,6 +4225,9 @@ paths:
                         contract's own code instead of the generic `AUTH_FORBIDDEN`), or the caller must change their own
                         password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants access; the fresh Spatie
                         permission is checked on every request."
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -3590,6 +4236,9 @@ paths:
                     description:
                         'A filter is invalid (`AUDIT_FILTER_INVALID`, `errors` names each invalid filter), or pagination is
                         invalid (`VALIDATION_FAILED`).'
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -3599,6 +4248,8 @@ paths:
                         'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait `Retry-
                         After` seconds.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
                     content:
@@ -3627,6 +4278,7 @@ paths:
             security:
                 - bearerAuth: []
             parameters:
+                - $ref: '#/components/parameters/RequestId'
                 - name: id
                   in: path
                   required: true
@@ -3638,6 +4290,9 @@ paths:
             responses:
                 '200':
                     description: 'The audit event.'
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -3646,6 +4301,9 @@ paths:
                     description:
                         'No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause is never
                         distinguished.'
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -3656,6 +4314,9 @@ paths:
                         contract's own code instead of the generic `AUTH_FORBIDDEN`), or the caller must change their own
                         password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants access; the fresh Spatie
                         permission is checked on every request."
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -3663,6 +4324,9 @@ paths:
                 '404':
                     description: "The audit event does not exist or is outside the caller's snapshot visibility scope
                         (`AUDIT_EVENT_NOT_FOUND`), identical either way, so existence never leaks. There is no admin shortcut."
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -3672,6 +4336,8 @@ paths:
                         'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait `Retry-
                         After` seconds.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
                     content:
@@ -3702,6 +4368,7 @@ paths:
             security:
                 - bearerAuth: []
             parameters:
+                - $ref: '#/components/parameters/RequestId'
                 - name: search
                   in: query
                   required: false
@@ -3818,6 +4485,9 @@ paths:
             responses:
                 '200':
                     description: 'One page of visible records.'
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -3826,6 +4496,9 @@ paths:
                     description:
                         'No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause is never
                         distinguished.'
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -3835,12 +4508,18 @@ paths:
                         'Authenticated, but the `records:read` + `manage_records` gate is not met (`AUTH_FORBIDDEN`), or the
                         caller must change their own password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants
                         access; the fresh Spatie permission is checked on every request.'
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
                                 $ref: '#/components/schemas/ApiError'
                 '422':
                     description: 'Validation failed (`VALIDATION_FAILED`); `errors` names each invalid field.'
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -3850,6 +4529,8 @@ paths:
                         'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait `Retry-
                         After` seconds.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
                     content:
@@ -3882,6 +4563,7 @@ paths:
             security:
                 - bearerAuth: []
             parameters:
+                - $ref: '#/components/parameters/RequestId'
                 - $ref: '#/components/parameters/IdempotencyKey'
             requestBody:
                 required: true
@@ -3893,6 +4575,8 @@ paths:
                 '201':
                     description: 'The created record, `version` 1 and `status` `active`.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         ETag:
                             $ref: '#/components/headers/RecordETag'
                     content:
@@ -3903,6 +4587,9 @@ paths:
                     description:
                         'No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause is never
                         distinguished.'
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -3913,12 +4600,18 @@ paths:
                         caller must change their own password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants
                         access; the fresh Spatie permission is checked on every request. A referenced unit outside the caller's
                         accessible units is `RELATED_UNIT_OUT_OF_SCOPE`."
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
                                 $ref: '#/components/schemas/ApiError'
                 '409':
                     description: 'The `Idempotency-Key` was already used with a different body (`CONFLICT`).'
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -3927,6 +4620,9 @@ paths:
                     description:
                         'Validation failed (`VALIDATION_FAILED`); `errors` names each invalid field. A unit-less record owned by
                         another user without a recording or subject unit is `RECORD_SCOPE_REQUIRED` naming `scope`.'
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -3936,6 +4632,8 @@ paths:
                         'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait `Retry-
                         After` seconds.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
                     content:
@@ -3966,6 +4664,7 @@ paths:
             security:
                 - bearerAuth: []
             parameters:
+                - $ref: '#/components/parameters/RequestId'
                 - name: id
                   in: path
                   required: true
@@ -3978,6 +4677,8 @@ paths:
                 '200':
                     description: 'The record.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         ETag:
                             $ref: '#/components/headers/RecordETag'
                     content:
@@ -3988,6 +4689,9 @@ paths:
                     description:
                         'No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause is never
                         distinguished.'
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -3997,6 +4701,9 @@ paths:
                         'Authenticated, but the `records:read` + `manage_records` gate is not met (`AUTH_FORBIDDEN`), or the
                         caller must change their own password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants
                         access; the fresh Spatie permission is checked on every request.'
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -4005,6 +4712,9 @@ paths:
                     description:
                         "The record does not exist or is outside the caller's visibility scope (`RECORD_NOT_FOUND`), identical
                         either way, so existence never leaks. There is no admin shortcut."
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -4014,6 +4724,8 @@ paths:
                         'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait `Retry-
                         After` seconds.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
                     content:
@@ -4045,6 +4757,7 @@ paths:
             security:
                 - bearerAuth: []
             parameters:
+                - $ref: '#/components/parameters/RequestId'
                 - name: id
                   in: path
                   required: true
@@ -4064,6 +4777,8 @@ paths:
                 '200':
                     description: 'The edited record, with its new `version`.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         ETag:
                             $ref: '#/components/headers/RecordETag'
                     content:
@@ -4074,6 +4789,9 @@ paths:
                     description:
                         'No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause is never
                         distinguished.'
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -4083,6 +4801,9 @@ paths:
                         'Authenticated, but the `records:write` + `manage_records` gate is not met (`AUTH_FORBIDDEN`), or the
                         caller must change their own password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants
                         access; the fresh Spatie permission is checked on every request.'
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -4091,6 +4812,9 @@ paths:
                     description:
                         "The record does not exist or is outside the caller's visibility scope (`RECORD_NOT_FOUND`), identical
                         either way, so existence never leaks. There is no admin shortcut."
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -4098,6 +4822,9 @@ paths:
                 '409':
                     description: 'The `If-Match` version is stale (`RECORD_VERSION_CONFLICT`), or the record is archived
                         (`RECORD_ARCHIVED`). Nothing changes.'
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -4106,6 +4833,9 @@ paths:
                     description:
                         'Validation failed (`VALIDATION_FAILED`); `errors` names each invalid field. A missing or malformed `If-
                         Match` names `if_match`.'
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -4115,6 +4845,8 @@ paths:
                         'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait `Retry-
                         After` seconds.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
                     content:
@@ -4143,6 +4875,7 @@ paths:
             security:
                 - bearerAuth: []
             parameters:
+                - $ref: '#/components/parameters/RequestId'
                 - name: id
                   in: path
                   required: true
@@ -4172,6 +4905,9 @@ paths:
             responses:
                 '200':
                     description: "One page of the record's audit events, newest first."
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -4180,6 +4916,9 @@ paths:
                     description:
                         'No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause is never
                         distinguished.'
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -4189,6 +4928,9 @@ paths:
                         'Authenticated, but the `records:read` + `manage_records` gate is not met (`AUTH_FORBIDDEN`), or the
                         caller must change their own password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants
                         access; the fresh Spatie permission is checked on every request.'
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -4197,12 +4939,18 @@ paths:
                     description:
                         "The record does not exist or is outside the caller's visibility scope (`RECORD_NOT_FOUND`), identical
                         either way, so existence never leaks. There is no admin shortcut."
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
                                 $ref: '#/components/schemas/ApiError'
                 '422':
                     description: 'Validation failed (`VALIDATION_FAILED`); `errors` names each invalid field.'
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -4212,6 +4960,8 @@ paths:
                         'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait `Retry-
                         After` seconds.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
                     content:
@@ -4240,6 +4990,7 @@ paths:
             security:
                 - bearerAuth: []
             parameters:
+                - $ref: '#/components/parameters/RequestId'
                 - name: id
                   in: path
                   required: true
@@ -4252,6 +5003,8 @@ paths:
                 '200':
                     description: 'The record, archived.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         ETag:
                             $ref: '#/components/headers/RecordETag'
                     content:
@@ -4262,6 +5015,9 @@ paths:
                     description:
                         'No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause is never
                         distinguished.'
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -4271,6 +5027,9 @@ paths:
                         'Authenticated, but the `records:write` + `manage_records` gate is not met (`AUTH_FORBIDDEN`), or the
                         caller must change their own password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants
                         access; the fresh Spatie permission is checked on every request.'
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -4279,12 +5038,18 @@ paths:
                     description:
                         "The record does not exist or is outside the caller's visibility scope (`RECORD_NOT_FOUND`), identical
                         either way, so existence never leaks. There is no admin shortcut."
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
                                 $ref: '#/components/schemas/ApiError'
                 '422':
                     description: 'Validation failed (`VALIDATION_FAILED`); `errors` names each invalid field.'
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -4294,6 +5059,8 @@ paths:
                         'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait `Retry-
                         After` seconds.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
                     content:
@@ -4321,6 +5088,7 @@ paths:
             security:
                 - bearerAuth: []
             parameters:
+                - $ref: '#/components/parameters/RequestId'
                 - name: id
                   in: path
                   required: true
@@ -4333,6 +5101,8 @@ paths:
                 '200':
                     description: 'The record, restored to `active`.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         ETag:
                             $ref: '#/components/headers/RecordETag'
                     content:
@@ -4343,6 +5113,9 @@ paths:
                     description:
                         'No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause is never
                         distinguished.'
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -4352,6 +5125,9 @@ paths:
                         'Authenticated, but the `records:write` + `manage_records` gate is not met (`AUTH_FORBIDDEN`), or the
                         caller must change their own password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants
                         access; the fresh Spatie permission is checked on every request.'
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -4360,12 +5136,18 @@ paths:
                     description:
                         "The record does not exist or is outside the caller's visibility scope (`RECORD_NOT_FOUND`), identical
                         either way, so existence never leaks. There is no admin shortcut."
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
                                 $ref: '#/components/schemas/ApiError'
                 '422':
                     description: 'Validation failed (`VALIDATION_FAILED`); `errors` names each invalid field.'
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -4375,6 +5157,8 @@ paths:
                         'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait `Retry-
                         After` seconds.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
                     content:
@@ -4409,6 +5193,7 @@ paths:
             security:
                 - bearerAuth: []
             parameters:
+                - $ref: '#/components/parameters/RequestId'
                 - name: id
                   in: path
                   required: true
@@ -4427,6 +5212,8 @@ paths:
                 '200':
                     description: 'The record with its new owner.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         ETag:
                             $ref: '#/components/headers/RecordETag'
                     content:
@@ -4437,6 +5224,9 @@ paths:
                     description:
                         'No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause is never
                         distinguished.'
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -4447,6 +5237,9 @@ paths:
                         password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants access; the fresh Spatie
                         permission is checked on every request. A new unit owner outside the caller's accessible units is
                         `RELATED_UNIT_OUT_OF_SCOPE`."
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -4455,18 +5248,27 @@ paths:
                     description:
                         "The record does not exist or is outside the caller's visibility scope (`RECORD_NOT_FOUND`), identical
                         either way, so existence never leaks. There is no admin shortcut."
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
                                 $ref: '#/components/schemas/ApiError'
                 '409':
                     description: 'The record is archived (`RECORD_ARCHIVED`). Nothing changes.'
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
                                 $ref: '#/components/schemas/ApiError'
                 '422':
                     description: 'Validation failed (`VALIDATION_FAILED`); `errors` names each invalid field.'
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -4476,6 +5278,8 @@ paths:
                         'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait `Retry-
                         After` seconds.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
                     content:
@@ -4505,6 +5309,7 @@ paths:
             security:
                 - bearerAuth: []
             parameters:
+                - $ref: '#/components/parameters/RequestId'
                 - name: id
                   in: path
                   required: true
@@ -4523,6 +5328,8 @@ paths:
                 '200':
                     description: 'The record with its new assignee.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         ETag:
                             $ref: '#/components/headers/RecordETag'
                     content:
@@ -4533,6 +5340,9 @@ paths:
                     description:
                         'No token, or a token that is invalid, expired or revoked (`AUTH_UNAUTHENTICATED`); the cause is never
                         distinguished.'
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -4542,6 +5352,9 @@ paths:
                         'Authenticated, but the `records:write` + `manage_records` gate is not met (`AUTH_FORBIDDEN`), or the
                         caller must change their own password first (`PASSWORD_CHANGE_REQUIRED`). An ability alone never grants
                         access; the fresh Spatie permission is checked on every request.'
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -4550,18 +5363,27 @@ paths:
                     description:
                         "The record does not exist or is outside the caller's visibility scope (`RECORD_NOT_FOUND`), identical
                         either way, so existence never leaks. There is no admin shortcut."
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
                                 $ref: '#/components/schemas/ApiError'
                 '409':
                     description: 'The record is archived (`RECORD_ARCHIVED`). Nothing changes.'
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
                                 $ref: '#/components/schemas/ApiError'
                 '422':
                     description: 'Validation failed (`VALIDATION_FAILED`); `errors` names each invalid field.'
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -4571,6 +5393,8 @@ paths:
                         'General limit exhausted (`RATE_LIMITED`): 60 authenticated requests a minute per user. Wait `Retry-
                         After` seconds.'
                     headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
                     content:
@@ -4623,7 +5447,30 @@ components:
                 type: string
                 enum:
                     - '"cache"'
+        RequestId:
+            description:
+                'The correlation id of this request (AUD-07): the valid client-supplied `X-Request-Id` preserved
+                exactly, or a generated UUID v4 when the supplied value was missing, empty, oversized, malformed
+                or duplicated. Header only, never in the response body.'
+            schema:
+                type: string
+                minLength: 1
+                maxLength: 128
+                pattern: '^[A-Za-z0-9._-]+$'
     parameters:
+        RequestId:
+            name: X-Request-Id
+            in: header
+            required: false
+            description: 'Optional correlation id (AUD-07). A single value of 1-128 characters from `A-Za-z0-9._-` is
+                preserved exactly and echoed in the response `X-Request-Id` header; a missing, empty, oversized,
+                malformed or duplicated value is replaced with a generated UUID v4 and never reflected. It is
+                correlation only and never influences authentication, idempotency or rate limiting.'
+            schema:
+                type: string
+                minLength: 1
+                maxLength: 128
+                pattern: '^[A-Za-z0-9._-]+$'
         IdempotencyKey:
             name: Idempotency-Key
             in: header

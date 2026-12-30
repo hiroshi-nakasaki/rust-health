@@ -5,6 +5,7 @@ pub mod api_tokens;
 pub mod audit_writer;
 pub mod authorization;
 pub mod national_code;
+pub mod request_id;
 pub mod tickets;
 pub mod unit_deletion;
 pub mod user_role_management;

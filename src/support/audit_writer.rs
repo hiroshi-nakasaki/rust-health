@@ -36,6 +36,7 @@ use laravel::time::Timestamp;
 use serde_json::{Map, Value, json};
 
 use crate::models::{ActivityLog, User};
+use crate::support::request_id;
 
 /// Why the writer refused an event. Carried inside
 /// `laravel::Error` (like the user/role `GuardError`) so it can
@@ -575,24 +576,6 @@ fn normalize_changes(old_values: &Value, new_values: &Value) -> Result<(Value, V
     Ok((Value::Object(old), Value::Object(new), Value::Array(changes)))
 }
 
-/// The request-id format the writer accepts from its internal
-/// caller: bounded, URL-safe-ish characters only. The task-4
-/// middleware will generate/validate ids; until then this is
-/// an optional internal input, and a malformed one is refused
-/// (fail-closed) rather than stored.
-fn validate_request_id(request_id: &str) -> Result<(), AuditWriteError> {
-    let valid = !request_id.is_empty()
-        && request_id.len() <= 128
-        && request_id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
-    if valid {
-        Ok(())
-    } else {
-        Err(AuditWriteError::InvalidRequestId)
-    }
-}
-
 /// One event to write. Built only through this builder: the
 /// actor and action are typed, the description comes from
 /// the registry, and there is no field a client payload could
@@ -641,8 +624,11 @@ impl AuditEvent {
         self
     }
 
-    /// Optional internal correlation id (task 4 threads the
-    /// real one; this task only accepts the input).
+    /// Optional explicit internal correlation id. When set it
+    /// wins over the current request's id; when left `None`
+    /// the writer records the request context's id (task 4),
+    /// or null outside a request. A malformed explicit id is
+    /// refused at write time, never stored.
     pub fn request_id(mut self, request_id: Option<String>) -> Self {
         self.request_id = request_id;
         self
@@ -737,11 +723,20 @@ pub async fn write(event: AuditEvent) -> laravel::Result<ActivityLog> {
         Ok(normalized) => normalized,
         Err(error) => return refuse(error),
     };
-    if let Some(request_id) = &event.request_id
-        && let Err(error) = validate_request_id(request_id)
-    {
-        return refuse(error);
-    }
+    // Correlation (AUD-07): an explicit internal id wins,
+    // otherwise the current request's id from the task-4
+    // middleware context, otherwise null. The explicit form
+    // is judged by the one shared format rule; a context id
+    // already passed it in the middleware.
+    let effective_request_id = match &event.request_id {
+        Some(explicit) => {
+            if !request_id::is_valid(explicit) {
+                return refuse(AuditWriteError::InvalidRequestId);
+            }
+            Some(explicit.clone())
+        }
+        None => request_id::current().map(request_id::RequestId::into_string),
+    };
     let (visibility, visibility_unit_ids) = visibility_snapshot(&event.actor, event.subject).await?;
     let (subject_type, subject_id) = match event.subject {
         Some(subject) => {
@@ -764,7 +759,7 @@ pub async fn write(event: AuditEvent) -> laravel::Result<ActivityLog> {
         old_values: Some(old_values),
         new_values: Some(new_values),
         changes,
-        request_id: event.request_id,
+        request_id: effective_request_id,
         authority_context: event.actor.authority.as_ref().map(|a| a.to_json()),
         ip_address: event.ip_address,
         user_agent: event.user_agent,
@@ -982,11 +977,14 @@ mod tests {
     }
 
     #[test]
-    fn request_id_format_is_validated() {
-        assert!(validate_request_id("req-01HXYZ_abc.def").is_ok());
+    fn request_id_format_is_the_shared_rule() {
+        // The writer judges an explicit id by the one shared
+        // rule in `support::request_id` (task 4); the rule
+        // itself is pinned there.
+        assert!(request_id::is_valid("req-01HXYZ_abc.def"));
         for bad in ["", "has space", "slash/id", "semi;colon"] {
-            assert_eq!(validate_request_id(bad), Err(AuditWriteError::InvalidRequestId));
+            assert!(!request_id::is_valid(bad), "{bad:?}");
         }
-        assert!(validate_request_id(&"x".repeat(129)).is_err());
+        assert!(!request_id::is_valid(&"x".repeat(129)));
     }
 }
