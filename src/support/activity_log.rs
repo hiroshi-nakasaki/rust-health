@@ -1,47 +1,65 @@
-//! Reading the audit trail (user/role management task 11 of
-//! 12) — the one scoped query behind `GET /api/v1/activity-log`
-//! and the web `/admin/activity-log`, so the two surfaces cannot
-//! diverge on visibility. Writing goes through the single
-//! Audit writer (Records + Audit task 5 of 12 migrated the
-//! auth listeners and the user/role service onto it, and
-//! added the DENIED rows — a denied admin mutation with an
-//! in-scope subject appears here like any other entry, while
-//! a failed-login row has no actor and no subject and stays
-//! invisible to this query); this module only reads, and the
-//! trail stays append-only: no update or delete path exists
-//! here or in any handler.
+//! Reading the audit trail on the legacy surfaces — the one
+//! scoped query behind `GET /api/v1/activity-log` and the web
+//! `/admin/activity-log`, so the two surfaces cannot diverge
+//! on visibility. Writing goes through the single Audit
+//! writer (`support::audit_writer`); this module only reads,
+//! and the trail stays append-only: no update or delete path
+//! exists here or in any handler (the database trigger from
+//! task 2 is the last line).
 //!
-//! Visibility is fail-closed on the subject, with no admin
-//! shortcut (the task-4 scope rule): an entry about a user
-//! (`subject_type = "User"`) is visible only when that user is
-//! in the viewer's scope — the person's `u_id` or one of the
-//! user's `user_units` memberships inside
-//! `accessible_unit_ids`, soft-deleted accounts included (the
-//! trail is history). An empty scope therefore sees no
-//! user-subject entries at all. Role- and permission-subject
-//! entries are about global entities and are visible to the
-//! `manage_users` holder the gate already required — the
-//! recorded default of the task, since otherwise role auditing
-//! would be practically hidden. Subject-less entries (login /
-//! logout, which name no subject) are visible only when their
-//! actor is in scope, and any other subject type is hidden:
-//! an unclassified entry never leaks by default.
+//! Records + Audit task 7 of 12 reconciled this query with
+//! the Audit store: it now applies exactly the task-6
+//! visibility condition (`support::audit_events`, shared, not
+//! copied) — the write-time snapshot is a ceiling and the
+//! current/final owner must still be in scope (upstream
+//! h-dashboard #2473/#2474; the shared contracts are silent,
+//! recorded as an explicit gap), `global` role/permission
+//! events are visible to every gate holder, `hidden` and
+//! unknown-subject events (including `Record`, whose rule
+//! lands in tasks 8-11) are never visible, there is no admin
+//! shortcut, and an empty unit scope sees no unit-scoped
+//! entries (the global role/permission entries only, exactly
+//! like task 6 and like this query before). The legacy gate
+//! is unchanged by design: `manage_users` + `users:read` on
+//! the API, `manage_users` on the web — it is NOT widened or
+//! narrowed to `view_audit`/`audit:read`, which stay the
+//! general audit-events surface.
 //!
-//! The DTO is exactly the contract's `ActivityLogEntry`:
-//! `old_values` / `new_values` carry ids and role/permission
-//! names only, because that is all the writers ever record —
-//! no password, token or full national code can appear here.
+//! Recorded conflict and chosen default: before this task
+//! the legacy query judged visibility from the subject's
+//! CURRENT units alone, so it demonstrably showed classes of
+//! rows the reconciled rule hides — rows stored with
+//! `visibility = 'hidden'` whose subject/actor is currently
+//! in scope (the interim rows written between tasks 2 and 5
+//! under the DB default, and any directly-inserted row), and
+//! rows whose subject moved INTO the viewer's scope after
+//! the event (snapshot never named the viewer's units). The
+//! chosen default is fail-closed: those rows no longer
+//! appear on the legacy/web surfaces either, matching the
+//! general audit API; nothing is widened, and a subject or
+//! actor who moved away, is gone or is unit-less has no
+//! provable final owner and stays hidden. This narrowing is
+//! deliberate and recorded here, in the README and in
+//! AGENTS.md rather than silent.
+//!
+//! The DTO is exactly the contract's `ActivityLogEntry`
+//! (unchanged keys); `outcome` and `request_id` ride along
+//! `#[serde(skip)]` for the web list only and never enter
+//! the API body. `old_values` / `new_values` are re-masked
+//! on read (`audit_writer::mask_values_for_read`) so no
+//! secret, token, password or full national code can leave
+//! even on a legacy or directly-inserted row.
 
 use std::collections::BTreeMap;
 
 use laravel::db::{self, col};
 use laravel::pagination::Paginator;
-use laravel::prelude::*;
 use laravel::time::Timestamp;
 use serde::Serialize;
 
-use crate::models::{Person, Unit, User};
-use crate::support::access;
+use crate::models::User;
+use crate::support::audit_events;
+use crate::support::audit_writer::{self, AuditAction};
 
 /// The filters both surfaces share — exactly the documented
 /// query parameters of `GET /api/v1/activity-log`. The API
@@ -76,59 +94,37 @@ pub struct ActivityLogEntry {
     pub new_values: Option<serde_json::Value>,
     pub ip_address: Option<String>,
     pub created_at: Timestamp,
+    /// Web list only (task 7): never serialized into the API
+    /// DTO, whose keys are the contract's exactly.
+    #[serde(skip)]
+    pub outcome: String,
+    /// Web list only (task 7), like `outcome`.
+    #[serde(skip)]
+    pub request_id: Option<String>,
 }
 
-/// The Persian label of an audit type, for the web list. An
+/// The Persian label of an audit type, for the web list —
+/// the registry's own description, so every registered code
+/// (including `identity.login_failed`, `audit.read`,
+/// `user.access_changed` and the not-yet-emitted `record.*`
+/// codes) is labelled and a future code cannot drift. An
 /// unknown type shows as itself rather than hiding the entry.
 pub fn activity_type_label(activity_type: &str) -> &str {
-    match activity_type {
-        "login" => "ورود به سیستم",
-        "identity.login_failed" => "ورود ناموفق",
-        "audit.read" => "مشاهده سوابق حسابرسی",
-        "logout" => "خروج از سیستم",
-        "password_change" => "تغییر رمز عبور",
-        "user.created" => "ساخت حساب کاربری",
-        "user.updated" => "ویرایش حساب کاربری",
-        "user.password_reset" => "بازنشانی رمز عبور کاربر",
-        "user.deactivated" => "غیرفعال‌سازی حساب کاربری",
-        "user.restored" => "بازیابی حساب کاربری",
-        "user.roles_changed" => "تغییر نقش‌های کاربر",
-        "user.permissions_changed" => "تغییر مجوزهای مستقیم کاربر",
-        "user.units_changed" => "تغییر عضویت واحدی کاربر",
-        "user.access_changed" => "ویرایش دسترسی کاربر",
-        "user.role_assignment_created" => "انتساب نقش به کاربر",
-        "user.role_assignment_ended" => "پایان انتساب نقش کاربر",
-        "user.permission_grant_created" => "اعطای مجوز مستقیم به کاربر",
-        "user.permission_grant_ended" => "پایان اعطای مجوز مستقیم کاربر",
-        "role.created" => "ساخت نقش",
-        "role.updated" => "ویرایش نقش",
-        "role.deleted" => "حذف نقش",
-        "permission.created" => "ساخت مجوز",
-        "permission.updated" => "ویرایش مجوز",
-        "permission.deleted" => "حذف مجوز",
-        other => other,
+    match AuditAction::from_code(activity_type) {
+        Ok(action) => action.description(),
+        Err(_) => activity_type,
     }
 }
 
-/// The user ids inside the viewer's organizational scope: the
-/// person's `u_id` OR a `user_units` membership inside
-/// `accessible_unit_ids` — the task-4 rule, soft-deleted
-/// accounts included. Empty when the viewer has no scope.
-async fn scoped_user_ids(viewer: &User) -> laravel::Result<Vec<i64>> {
-    let accessible_ids = access::accessible_unit_ids(viewer).await?;
-    if accessible_ids.is_empty() {
-        return Ok(Vec::new());
+/// The Persian label of an outcome, for the web list. An
+/// unknown outcome shows as itself.
+pub fn outcome_label(outcome: &str) -> &str {
+    match outcome {
+        "SUCCESS" => "موفق",
+        "DENIED" => "رد شده",
+        "FAILURE" => "ناموفق",
+        other => other,
     }
-    let mut ids: Vec<i64> = User::query()
-        .filter(
-            User::person.exists_where(Person::u_id.is_in(accessible_ids.clone()))
-                | User::units.exists_where(Unit::id.is_in(accessible_ids)),
-        )
-        .pluck(User::id)
-        .await?;
-    ids.sort_unstable();
-    ids.dedup();
-    Ok(ids)
 }
 
 #[derive(db::FromRow)]
@@ -143,25 +139,23 @@ struct ActivityLogRow {
     new_values: Option<serde_json::Value>,
     ip_address: Option<String>,
     created_at: Timestamp,
+    outcome: String,
+    request_id: Option<String>,
 }
 
 /// One page of the viewer's visible entries, newest first
 /// (`created_at` then `id`, both descending — the documented
-/// order). The caller owns the gate (`manage_users`, fresh)
-/// and the page size; the paginator reads `page` from the
-/// request like every other list.
+/// legacy order, unchanged). The caller owns the gate
+/// (`manage_users`, fresh) and the page size; the paginator
+/// reads `page` from the request like every other list.
 pub async fn scoped_page(
     viewer: &User,
     filters: &ActivityLogFilters,
     per_page: u64,
 ) -> laravel::Result<Paginator<ActivityLogEntry>> {
-    let scoped_ids = scoped_user_ids(viewer).await?;
-
-    // Fail-closed subject visibility (module docs). `is_in`
-    // on an empty scoped set matches nothing.
-    let visible = col("subject_type").is_in(["Role", "Permission"])
-        | (col("subject_type").eq("User") & col("subject_id").is_in(scoped_ids.clone()))
-        | (col("subject_type").is_null() & col("user_id").is_in(scoped_ids));
+    // The shared task-6 visibility condition (module docs):
+    // snapshot ceiling + current/final owner, fail-closed.
+    let visible = audit_events::visibility_condition(viewer).await?;
 
     let mut builder = db::table("activity_logs")
         .select([
@@ -175,6 +169,8 @@ pub async fn scoped_page(
             col("new_values").alias("new_values"),
             col("ip_address").alias("ip_address"),
             col("created_at").alias("created_at"),
+            col("outcome").alias("outcome"),
+            col("request_id").alias("request_id"),
         ])
         .filter(visible);
     if let Some(activity_type) = &filters.activity_type {
@@ -231,12 +227,51 @@ pub async fn scoped_page(
             subject_type: row.subject_type,
             subject_id: row.subject_id,
             description: row.description,
-            old_values: row.old_values,
-            new_values: row.new_values,
+            old_values: audit_writer::mask_values_for_read(row.old_values.as_ref()),
+            new_values: audit_writer::mask_values_for_read(row.new_values.as_ref()),
             ip_address: row.ip_address,
             created_at: row.created_at,
+            outcome: row.outcome,
+            request_id: row.request_id,
         })
         .collect();
 
     Ok(Paginator::new(entries, total, per_page, current_page).with_query_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_registered_action_has_a_persian_label() {
+        // Task 7 of 12: the web list labels every registry
+        // code, including the ones not emitted yet.
+        for action in AuditAction::ALL {
+            assert_eq!(activity_type_label(action.as_str()), action.description());
+            assert_ne!(activity_type_label(action.as_str()), action.as_str());
+        }
+        for code in [
+            "identity.login_failed",
+            "audit.read",
+            "user.access_changed",
+            "record.created",
+            "record.updated",
+            "record.archived",
+            "record.restored",
+            "record.ownership_transferred",
+            "record.assigned",
+        ] {
+            assert_ne!(activity_type_label(code), code, "{code} is labelled");
+        }
+        assert_eq!(activity_type_label("unit.updated"), "unit.updated");
+    }
+
+    #[test]
+    fn outcome_labels_cover_the_typed_outcomes() {
+        assert_eq!(outcome_label("SUCCESS"), "موفق");
+        assert_eq!(outcome_label("DENIED"), "رد شده");
+        assert_eq!(outcome_label("FAILURE"), "ناموفق");
+        assert_eq!(outcome_label("OTHER"), "OTHER");
+    }
 }

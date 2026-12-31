@@ -1,9 +1,15 @@
-// Admin activity log (user/role management task 11 of 12):
-// read-only, scoped fail-closed exactly like the API (the
-// server decides visibility; this page only renders what it
-// receives). Persian event labels, actor, subject, an old/new
-// summary of ids and role/permission names only, ip and time.
-// There are deliberately no edit or delete buttons.
+// Admin activity log (user/role management task 11 of 12;
+// Records + Audit task 7 of 12): read-only, scoped
+// fail-closed exactly like the legacy API (the server
+// decides visibility; this page only renders what it
+// receives). Persian event labels for every registered
+// action code (including identity.login_failed, audit.read,
+// user.access_changed and the not-yet-emitted record.*
+// codes, supplied by the server from the registry), actor,
+// subject, outcome, request id, an old/new summary of ids
+// and role/permission names only (re-masked on read by the
+// server), ip and time. There are deliberately no edit or
+// delete buttons.
 import { Form, Head, Link } from '@inertiajs/react';
 import { AdminNav, Pagination, inputClass, labelClass, type Paginator } from '../../../components/AdminNamedForms';
 
@@ -20,6 +26,9 @@ interface ActivityEntry {
     new_values: Record<string, unknown> | null;
     ip_address: string | null;
     created_at: string;
+    outcome: string;
+    outcome_label: string;
+    request_id: string | null;
 }
 
 interface AppliedFilters {
@@ -47,6 +56,7 @@ const subjectLabels: Record<string, string> = {
     User: 'کاربر',
     Role: 'نقش',
     Permission: 'مجوز',
+    Record: 'رکورد',
 };
 
 // Only ids and role/permission names ever travel in old/new
@@ -190,7 +200,18 @@ export default function Index({ entries, filters, type_options }: Props) {
                         <table className="w-full text-sm">
                             <thead>
                                 <tr className="border-b border-zinc-200 bg-zinc-50 text-zinc-500">
-                                    {['#', 'رویداد', 'انجام‌دهنده', 'موضوع', 'قبل', 'بعد', 'IP', 'زمان'].map((label) => (
+                                    {[
+                                        '#',
+                                        'رویداد',
+                                        'انجام‌دهنده',
+                                        'موضوع',
+                                        'نتیجه',
+                                        'شناسه درخواست',
+                                        'قبل',
+                                        'بعد',
+                                        'IP',
+                                        'زمان',
+                                    ].map((label) => (
                                         <th
                                             key={label}
                                             scope="col"
@@ -226,6 +247,18 @@ export default function Index({ entries, filters, type_options }: Props) {
                                             {entry.subject_type
                                                 ? `${subjectLabels[entry.subject_type] ?? entry.subject_type} #${entry.subject_id ?? '—'}`
                                                 : '—'}
+                                        </td>
+                                        <td className="px-4 py-3 whitespace-nowrap">
+                                            <span className="font-medium">{entry.outcome_label}</span>
+                                            <span dir="ltr" className="block text-left text-xs text-zinc-400">
+                                                {entry.outcome}
+                                            </span>
+                                        </td>
+                                        <td
+                                            dir="ltr"
+                                            className="max-w-48 px-4 py-3 text-left text-xs break-words text-zinc-500"
+                                        >
+                                            {entry.request_id ?? '—'}
                                         </td>
                                         <td
                                             dir="ltr"

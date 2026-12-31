@@ -2129,7 +2129,7 @@ on local Postgres (35 tables). Freeze on 0.7 until Records +
 Audit planning ends; any move to 1.0 needs Hiroshi's separate
 decision.
 
-## Records + Audit section (tasks 1-6 of 12 done; tickets paused)
+## Records + Audit section (tasks 1-7 of 12 done; tickets paused)
 
 Task 1 of 12 done 2026-12-30: contracts-first OpenAPI + vocabulary,
 no handler and no external behavior change beyond minting the new
@@ -2740,3 +2740,96 @@ tests green, clippy/fmt/frontend clean, PLANNED exactly 9,
 Laravel Rust frozen at 0.7. Next: 7/12 activity-log/web
 compatibility, 8-11 records, 12 phase close. Tickets stay
 paused; no tickets files.
+
+Task 7 of 12 done 2026-12-31: activity-log legacy + web
+compatibility on the same Audit store. `GET
+/api/v1/activity-log` and web `/admin/activity-log` keep
+working on `activity_logs` (no parallel store, no rename)
+with the legacy gate unchanged by recorded default — API
+`users:read` + fresh `manage_users`, web fresh
+`manage_users`, never widened or narrowed to
+`audit:read`/`view_audit` (the task-6 general surface) —
+and the existing filters, newest-first (`created_at`, id)
+order, pagination and `ActivityLogEntry` DTO keys exactly
+as before; PLANNED stays exactly 9 and no endpoint was
+added. OpenAPI got a documentation-only touch (the
+activity-log description now states the reconciled
+visibility, the `audit.read` recording and the fail-closed
+500, a `500` response was documented, `info.version`
+1.4.0 -> 1.4.1; no schema shape change).
+
+Visibility is now the one shared task-6 condition
+(`audit_events::visibility_condition`, made `pub(crate)`
+and called by `support::activity_log::scoped_page` instead
+of its old current-units-only rule): snapshot ceiling +
+current/final owner, global role/permission events for
+every gate holder, `hidden`/unknown/`Record` subjects
+never, no admin shortcut, empty unit scope sees the global
+events only (the notes' "empty scope = empty list" read
+against task 6 and the pre-existing legacy behavior, both
+of which show the global entries to an empty scope).
+Recorded conflict and chosen default: the old legacy rule
+demonstrably showed `hidden` rows whose subject/actor is
+currently in scope (the interim task-2-to-5 rows under the
+DB default and any directly-inserted row) and
+moved-into-scope rows; the fail-closed default was chosen,
+so those rows vanish from the legacy/web surfaces too and
+nothing is widened — recorded in the module docs, README
+fa+en and here, not silent. Seeded rows in
+`tests/api_activity_log.rs` / `tests/admin_roles.rs` now
+carry the writer's snapshot, and their counting assertions
+account for the `audit.read` rows each successful read
+writes (including the page-2 window shifting by page 1's
+own read).
+
+Web: type labels and filter options are derived from the
+`AuditAction` registry itself (`activity_type_label`
+delegates to the registry description), so
+`identity.login_failed`, `audit.read`,
+`user.access_changed` and the not-yet-emitted `record.*`
+codes are all labelled and filterable with no drift;
+outcome (plus Persian label) and request_id are new list
+columns, carried `#[serde(skip)]` on the entry and exposed
+only in the web row props, never in the API DTO (least
+invasive fit, recorded). Filters, pagination (20, options
+10/20/50) and `autoComplete="off"` are unchanged; the web
+list stays lenient (an invalid filter field is dropped and
+the scoped list served — there is no web 422 surface for
+this page, pinned in the compat test). `old_values` /
+`new_values` are re-masked on read on both surfaces
+(`audit_writer::mask_values_for_read`: writer allowlist +
+sensitive-key rules, non-object reads as null).
+
+`audit.read` (plan gap 8): exactly one row per successful
+legacy API list read and per successful web list read,
+through the single writer via the generalized
+`audit_events::record_read` (surface `api`/`web`, authority
+`manage_users` — which distinguishes a legacy read from a
+general read's `view_audit` without a new field; changes
+only surface/read_kind/result_count, request id from the
+task-4 context, actor from the authenticated context),
+written after the fetch so its own row is never in its own
+response and never recurses. None on guest (401 API / 302
+web), 403 (including `acting_as` on the API) or 422 (API);
+write failure is fail-closed on both surfaces (API 500
+`SERVER_ERROR` with no data; web 500 with no list — the
+handler reports and aborts 500, trigger-tested). No
+update/delete path anywhere: only GET routes exist for
+`/api/v1/activity-log`, `/api/v1/audit-events[/{id}]` and
+`/admin/activity-log`, no handler or UI control edits or
+deletes an entry (the web page's only button submits the
+filter form), the only `create!(ActivityLog` in `src/` is
+the writer, and the `000014` append-only trigger stays the
+last line. Tests: 4 new integration tests in
+`tests/activity_log_compat.rs` (visibility matrix incl.
+moved-away/moved-in/gone/unit-less/hidden/global-user/
+unknown/Record/DENIED, exactly-one `audit.read` + stored
+fields + request-id correlation, masking with secret scan,
+refusals write none, 405s, trigger-tested fail-closed
+write on both surfaces, web labels/options/outcome/
+request_id), 1 contract test pinning the legacy gate/DTO/
+500 documentation, 3 unit tests (registry labels, outcome
+labels, old/new read masking); 420 tests green, clippy/fmt/
+frontend clean, PLANNED exactly 9, Laravel Rust frozen at
+0.7. Next: 8/12 records schema, 9-11 records, 12 phase
+close. Tickets stay paused; no tickets files.

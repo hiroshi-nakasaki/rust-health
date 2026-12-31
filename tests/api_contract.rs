@@ -1544,3 +1544,80 @@ fn audit_events_read_contract_is_implemented_exactly() {
     }
     assert_eq!(seen, 2, "exactly the audit-events list/show pair");
 }
+
+#[test]
+fn legacy_activity_log_contract_is_unchanged_but_reconciled() {
+    // Records + Audit task 7 of 12: the legacy activity log
+    // keeps its exact gate (`users:read` + `manage_users`,
+    // never `audit:read`/`view_audit`), its DTO and its
+    // read-only shape, and now documents the reconciled
+    // visibility, the `audit.read` recording and its
+    // fail-closed 500. PLANNED stays exactly 9 (pinned by
+    // the accounting test above); no update/delete operation
+    // for activity-log entries exists on any surface.
+    let spec = spec();
+    let mut seen = 0;
+    for (method, path, operation) in operations(&spec) {
+        if path == "/api/v1/activity-log" {
+            assert_eq!(method, "get", "{path} is read-only");
+            seen += 1;
+            assert!(
+                get(&operation, "x-planned").is_none() && get(&operation, "x-implementation-task").is_none(),
+                "{method} {path} carries no planned markers"
+            );
+            assert_eq!(
+                string_list(required(&operation, "x-required-abilities")),
+                ["users:read".to_string()],
+                "{method} {path} abilities unchanged"
+            );
+            assert_eq!(
+                string_list(required(&operation, "x-required-permissions")),
+                ["manage_users".to_string()],
+                "{method} {path} permissions unchanged"
+            );
+            let responses = required(&operation, "responses");
+            for status in ["200", "401", "403", "422", "429", "500"] {
+                assert!(get(responses, status).is_some(), "{method} {path} documents {status}");
+            }
+            let description = get(&operation, "description")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            for phrase in [
+                "audit.read",
+                "SERVER_ERROR",
+                "snapshot is a ceiling",
+                "no update or delete",
+            ] {
+                assert!(description.contains(phrase), "{method} {path} documents {phrase:?}");
+            }
+        }
+    }
+    assert_eq!(seen, 1, "exactly the legacy activity-log list");
+
+    // The DTO keys are exactly the contracted eleven: the
+    // web-only outcome/request_id never enter the API body.
+    let entry = schema(&spec, "ActivityLogEntry");
+    let mut keys: Vec<&str> = required(entry, "properties")
+        .as_mapping()
+        .expect("properties is a mapping")
+        .keys()
+        .filter_map(Value::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "actor_name",
+            "actor_user_id",
+            "created_at",
+            "description",
+            "id",
+            "ip_address",
+            "new_values",
+            "old_values",
+            "subject_id",
+            "subject_type",
+            "type",
+        ]
+    );
+}

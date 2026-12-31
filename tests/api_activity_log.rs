@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use app::models::{ActivityLog, Person, Unit, UnitType, User, UserUnit};
 use app::support::api_tokens::{self, USERS_READ, USERS_WRITE};
 use app::support::national_code;
-use laravel::db::{self, col, values};
+use laravel::db::{self, Json, col, values};
 use laravel::model::{create, joined};
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
@@ -14,15 +14,16 @@ use spatie_permission::PermissionRegistrar;
 // the last PLANNED operation (PLANNED 1 -> 0). Gate
 // `users:read` + fresh `manage_users`, fail-closed without a
 // current token (`acting_as` included), inside the task-9 order
-// auth -> rate limit -> must-change -> ability. Visibility is
-// fail-closed on the subject with no admin shortcut:
-// user-subject entries only inside the caller's scope,
-// role/permission-subject entries visible to the
-// `manage_users` holder (the recorded default), subject-less
-// entries only when their actor is in scope, anything else
-// hidden. Strict filters/pagination (422, never a silent
-// clamp), the exact contract DTO, read-only. Real tokens
-// (`.token(...)`) throughout.
+// auth -> rate limit -> must-change -> ability. Visibility was
+// fail-closed on the subject with no admin shortcut; Records +
+// Audit task 7 of 12 reconciled it with the task-6
+// snapshot-ceiling + final-owner rule (seeded rows below carry
+// the writer's snapshot, and every successful read now writes
+// exactly one `audit.read` row that later reads in this file
+// must count — the full matrix lives in
+// `tests/activity_log_compat.rs`). Strict filters/pagination
+// (422, never a silent clamp), the exact contract DTO,
+// read-only. Real tokens (`.token(...)`) throughout.
 
 const ENTRY_KEYS: [&str; 11] = [
     "actor_name",
@@ -105,11 +106,17 @@ async fn attach_to(user: &User, unit_id: i64) -> laravel::Result<()> {
     Ok(())
 }
 
+/// Seed one row with the visibility snapshot the Audit
+/// writer would have taken (task 7: the legacy query judges
+/// the snapshot ceiling + final owner, so a row seeded
+/// without a snapshot is `hidden` and stays invisible).
 async fn insert_log(
     actor_id: Option<i64>,
     activity_type: &str,
     subject_type: Option<&str>,
     subject_id: Option<i64>,
+    visibility: &str,
+    units: Vec<i64>,
 ) -> laravel::Result<ActivityLog> {
     create!(ActivityLog {
         user_id: actor_id,
@@ -121,8 +128,21 @@ async fn insert_log(
         new_values: Some(json!({ "role_id": 3, "name": "after_name" })),
         ip_address: Some("127.0.0.1".to_string()),
         user_agent: Some("test".to_string()),
+        visibility: visibility.to_string(),
+        visibility_unit_ids: Json(units),
     })
     .await
+}
+
+/// The `audit.read` rows written so far, newest first — every
+/// successful read in this file adds exactly one (task 7).
+async fn audit_read_ids_desc() -> laravel::Result<Vec<i64>> {
+    let mut ids: Vec<i64> = ActivityLog::query()
+        .filter(ActivityLog::activity_type.eq("audit.read"))
+        .pluck(ActivityLog::id)
+        .await?;
+    ids.sort_unstable_by(|a, b| b.cmp(a));
+    Ok(ids)
 }
 
 fn assert_envelope(response: &TestResponse, status: u16, code: &str) {
@@ -243,20 +263,62 @@ async fn scope_filters_pagination_and_exact_dto(app: Application) -> laravel::Re
         .await?;
     let calendar = calendar.expect("calendar permission");
 
-    let user_in = insert_log(Some(viewer.id), "user.created", Some("User"), Some(in_scope.id)).await?;
-    let user_out = insert_log(Some(viewer.id), "user.created", Some("User"), Some(out_scope.id)).await?;
-    let user_member = insert_log(Some(viewer.id), "user.updated", Some("User"), Some(member.id)).await?;
-    let role_row = insert_log(Some(viewer.id), "role.created", Some("Role"), Some(expert)).await?;
+    let user_in = insert_log(
+        Some(viewer.id),
+        "user.created",
+        Some("User"),
+        Some(in_scope.id),
+        "units",
+        vec![root.id],
+    )
+    .await?;
+    let user_out = insert_log(
+        Some(viewer.id),
+        "user.created",
+        Some("User"),
+        Some(out_scope.id),
+        "units",
+        vec![outside.id],
+    )
+    .await?;
+    let user_member = insert_log(
+        Some(viewer.id),
+        "user.updated",
+        Some("User"),
+        Some(member.id),
+        "units",
+        vec![outside.id, root.id],
+    )
+    .await?;
+    let role_row = insert_log(
+        Some(viewer.id),
+        "role.created",
+        Some("Role"),
+        Some(expert),
+        "global",
+        vec![],
+    )
+    .await?;
     let permission_row = insert_log(
         Some(viewer.id),
         "permission.created",
         Some("Permission"),
         Some(calendar),
+        "global",
+        vec![],
     )
     .await?;
-    let login_in = insert_log(Some(in_scope.id), "login", None, None).await?;
-    let login_out = insert_log(Some(out_scope.id), "login", None, None).await?;
-    let unit_row = insert_log(Some(viewer.id), "unit.updated", Some("Unit"), Some(root.id)).await?;
+    let login_in = insert_log(Some(in_scope.id), "login", None, None, "units", vec![root.id]).await?;
+    let login_out = insert_log(Some(out_scope.id), "login", None, None, "units", vec![outside.id]).await?;
+    let unit_row = insert_log(
+        Some(viewer.id),
+        "unit.updated",
+        Some("Unit"),
+        Some(root.id),
+        "units",
+        vec![root.id],
+    )
+    .await?;
 
     let response = app.get("/api/v1/activity-log").token(&token).await;
     let ids = entry_ids(&response);
@@ -307,19 +369,24 @@ async fn scope_filters_pagination_and_exact_dto(app: Application) -> laravel::Re
         .token(&token)
         .await;
     assert!(entry_ids(&filtered).is_empty(), "filters never widen the scope");
+    // The actor filter also matches the `audit.read` rows
+    // the successful reads above wrote (task 7: exactly one
+    // per successful read, actor = the viewer, newest first).
+    let reads_so_far = audit_read_ids_desc().await?;
+    assert_eq!(reads_so_far.len(), 4, "one audit.read per successful read");
     let filtered = app
         .get(format!("/api/v1/activity-log?actor_user_id={}", viewer.id))
         .token(&token)
         .await;
-    assert_eq!(
-        entry_ids(&filtered),
-        vec![permission_row.id, role_row.id, user_member.id, user_in.id]
-    );
+    let mut expected = reads_so_far;
+    expected.extend([permission_row.id, role_row.id, user_member.id, user_in.id]);
+    assert_eq!(entry_ids(&filtered), expected);
     let filtered = app
         .get("/api/v1/activity-log?from=2020-01-01T00:00:00Z&to=2999-01-01T00:00:00Z")
         .token(&token)
         .await;
-    assert_eq!(entry_ids(&filtered).len(), 5);
+    // 5 seeded entries + the 5 `audit.read` rows so far.
+    assert_eq!(entry_ids(&filtered).len(), 10);
     let filtered = app
         .get("/api/v1/activity-log?to=2020-01-01T00:00:00Z")
         .token(&token)
@@ -327,11 +394,19 @@ async fn scope_filters_pagination_and_exact_dto(app: Application) -> laravel::Re
     assert!(entry_ids(&filtered).is_empty());
 
     // Pagination: one v1 shape, page 2 continues the order.
+    // The newest entries are the `audit.read` rows of the
+    // successful reads above (7 so far, task 7), so the
+    // pages walk through them first: 5 seeded + 7 reads.
+    let reads = audit_read_ids_desc().await?;
+    assert_eq!(reads.len(), 7);
     let page_one = app.get("/api/v1/activity-log?per_page=2").token(&token).await;
-    assert_eq!(entry_ids(&page_one), vec![login_in.id, permission_row.id]);
-    assert_eq!(page_one.json()["meta"]["last_page"], 3);
+    assert_eq!(entry_ids(&page_one), vec![reads[0], reads[1]]);
+    assert_eq!(page_one.json()["meta"]["total"], 12);
+    assert_eq!(page_one.json()["meta"]["last_page"], 6);
+    // Page 2 is fetched after page 1's own `audit.read`
+    // landed at the head, shifting the window by one.
     let page_two = app.get("/api/v1/activity-log?per_page=2&page=2").token(&token).await;
-    assert_eq!(entry_ids(&page_two), vec![role_row.id, user_member.id]);
+    assert_eq!(entry_ids(&page_two), vec![reads[1], reads[2]]);
 
     // Invalid values are 422 naming the field, never clamped.
     for (query, field) in [

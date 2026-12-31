@@ -105,7 +105,8 @@ fn refuse<T>(error: AuditWriteError) -> laravel::Result<T> {
 /// this code and never appears with outcome SUCCESS.
 /// `audit.read` is emitted since task 6 (one row per
 /// successful `GET /api/v1/audit-events` list/detail read;
-/// task 7 extends it to the legacy/web reads). The remaining
+/// task 7 extended it to the legacy API and web list reads).
+/// The remaining
 /// variants are not emitted yet: `record.*` (tasks 9-11).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AuditAction {
@@ -497,10 +498,14 @@ const ALLOWED_FIELDS: &[&str] = &[
     // `surface` is `web` or `api`.
     "reason_category",
     "surface",
-    // Audit read (task 6): which read surface answered
-    // (`list` | `detail`), how many events it returned, and
-    // for a detail read the event id that was read. Never
-    // the filter values or the returned content.
+    // Audit read (tasks 6-7): which read surface answered
+    // (`surface` is `api` or `web`; `read_kind` is `list` |
+    // `detail`), how many events it returned, and for a
+    // detail read the event id that was read. Never the
+    // filter values or the returned content. The legacy
+    // activity-log read is told apart from the general
+    // audit-events read by its authority (`manage_users`
+    // vs `view_audit`), not by a new field.
     "read_kind",
     "result_count",
     "audit_event_id",
@@ -672,6 +677,21 @@ pub fn mask_changes_for_read(changes: &Value) -> Value {
             })
             .collect(),
     )
+}
+
+/// Re-mask a stored `old_values` / `new_values` object for
+/// the legacy activity-log read DTO (task 7 of 12): the same
+/// allowlist + sensitive-key rules as the writer, applied on
+/// read so a legacy or directly-inserted row cannot leak a
+/// secret, token, password or full national code through
+/// `GET /api/v1/activity-log` or the web list. A non-object
+/// stored value (never produced by the writer) reads as
+/// `null`, fail-closed; `null` stays `null`.
+pub fn mask_values_for_read(values: Option<&Value>) -> Option<Value> {
+    match values {
+        Some(Value::Object(_)) => Some(sanitize(values.expect("object checked"))),
+        _ => None,
+    }
 }
 
 /// Re-mask a stored `authority_context` for the read DTO
@@ -1137,6 +1157,38 @@ mod tests {
         }
         assert_eq!(mask_changes_for_read(&json!({ "name": "x" })), json!([]));
         assert_eq!(mask_changes_for_read(&Value::Null), json!([]));
+    }
+
+    #[test]
+    fn read_masking_sanitizes_old_new_values() {
+        // Task 7 of 12: the legacy DTO's old/new objects are
+        // re-masked on read with the writer's own rules.
+        let stored = json!({
+            "role_id": 3,
+            "name": "after_name",
+            "password": "hunter2",
+            "n_code": "0012345678",
+            "must_change_password": "not-a-boolean",
+            "unit_memberships": [{ "unit_id": 3, "token": "abc" }],
+            "title": "free text",
+        });
+        let masked = mask_values_for_read(Some(&stored)).expect("object stays an object");
+        assert_eq!(
+            masked,
+            json!({
+                "role_id": 3,
+                "name": "after_name",
+                "unit_memberships": [{ "unit_id": 3 }],
+            })
+        );
+        for leaked in ["hunter2", "0012345678", "abc", "free text"] {
+            assert!(!masked.to_string().contains(leaked), "leaked {leaked}");
+        }
+        assert_eq!(mask_values_for_read(None), None);
+        assert_eq!(mask_values_for_read(Some(&json!({}))), Some(json!({})));
+        // A non-object stored value is never passed through.
+        assert_eq!(mask_values_for_read(Some(&json!(["secret"]))), None);
+        assert_eq!(mask_values_for_read(Some(&json!("secret"))), None);
     }
 
     #[test]

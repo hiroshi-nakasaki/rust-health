@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
     title: rust-health API
-    version: 1.4.0
+    version: 1.4.1
     description:
         "The versioned `/api/v1` contract of rust-health (API-first phase, task 9 of 12, persons added in task 11,
         ticket meta/target-units in tickets task 2, user/role management operations planned in that section's task 2 of 12 and implemented through task 11 of 12).
@@ -3964,9 +3964,20 @@ paths:
             operationId: listActivityLog
             summary: List activity log entries
             description:
-                "Requires `users:read` + `manage_users`. Entries are scoped on their subject: an entry about a user
-                is visible only when that user is in the caller's scope. Passwords, tokens and full national codes are never
-                recorded, so they can never appear here; `old_values`/`new_values` carry ids and role/permission names only."
+                "Requires `users:read` + `manage_users` (the legacy gate, unchanged in Records + Audit task 7 of 12 —
+                not `audit:read`/`view_audit`, which gate the general `GET /api/v1/audit-events` instead). Entries come from
+                the same Audit store and carry the task-6 visibility rule: the write-time snapshot is a ceiling and the
+                subject's current (final) units must still intersect the caller's accessible units, never widened beyond
+                the snapshot and fail-closed when the final owner is unprovable (upstream h-dashboard #2473/#2474, a
+                recorded gap); global role/permission entries are visible to every gate holder, hidden and unknown-subject
+                entries never, no admin shortcut, and an empty unit scope sees the global entries only. This deliberately
+                narrows the pre-task-7 legacy rule, which judged current units alone and so showed `hidden` rows and
+                moved-into-scope rows that now stay hidden (recorded conflict, fail-closed default). A successful read is
+                itself audited: exactly one `audit.read` event (authority `manage_users`, surface `api`) is written before
+                the answer, a refused read writes none, and a failed write answers 500 `SERVER_ERROR` with no data.
+                Passwords, tokens and full national codes never appear here; `old_values`/`new_values` carry ids and
+                role/permission names only and are re-masked on read. There is no update or delete operation for
+                activity-log entries on any surface (append-only, audit v1.3 section 7)."
             x-required-abilities:
                 - users:read
             x-required-permissions:
@@ -4089,6 +4100,17 @@ paths:
                             $ref: '#/components/headers/RequestId'
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '500':
+                    description:
+                        The read succeeded but recording it (`audit.read`) failed, so the read fails closed with
+                        `SERVER_ERROR` and returns no data (Records + Audit task 7 of 12).
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:

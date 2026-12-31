@@ -54,14 +54,20 @@
 //! so the writer snapshots it from the reader's own units
 //! (`units`, or `hidden` when the reader has none — a
 //! global-only reader's reads are still recorded, just not
-//! visible through this API); its authority is the
-//! `view_audit` permission and its `changes` carry only the
-//! surface, the read kind, the returned count and, for a
-//! detail read, the event id read — never filter values or
-//! returned content. A failed `audit.read` write is
-//! fail-closed (the recorded default): the read answers 500
-//! `SERVER_ERROR` and returns no data, so a sensitive read
-//! never succeeds without its trail.
+//! visible through this API); its authority is the gate
+//! permission that admitted the read (`view_audit` here,
+//! `manage_users` on the legacy/web surfaces since task 7,
+//! which is also how a legacy read is told apart from a
+//! general one) and its `changes` carry only the surface
+//! (`api` | `web`), the read kind, the returned count and,
+//! for a detail read, the event id read — never filter
+//! values or returned content. A failed `audit.read` write
+//! is fail-closed (the recorded default): the read answers
+//! 500 and returns no data, so a sensitive read never
+//! succeeds without its trail. The visibility condition is
+//! shared with the legacy activity-log query
+//! (`support::activity_log`, task 7) so the surfaces cannot
+//! diverge on who sees what.
 
 use std::collections::BTreeMap;
 
@@ -161,7 +167,7 @@ async fn current_scoped_user_ids(accessible_ids: &[i64]) -> laravel::Result<Vec<
 /// scope for a unit-scoped event; `hidden` and unknown
 /// subjects never match. `is_in` / `db::any` on an empty set
 /// match nothing, so an empty scope sees `global` only.
-async fn visibility_condition(viewer: &User) -> laravel::Result<db::Condition> {
+pub(crate) async fn visibility_condition(viewer: &User) -> laravel::Result<db::Condition> {
     let accessible_ids = access::accessible_unit_ids(viewer).await?;
     let current_user_ids = current_scoped_user_ids(&accessible_ids).await?;
 
@@ -331,21 +337,27 @@ impl AuditReadKind {
 /// Fail-closed: any writer error propagates and the handler
 /// returns no data. `event_id` is the event read on a detail
 /// read, `None` on a list read; `result_count` is how many
-/// events the response carries.
+/// events the response carries. `surface` is `api` or `web`
+/// and `authority_permission` the gate permission that
+/// admitted the read (`view_audit` for the general API,
+/// `manage_users` for the legacy API / web list, task 7).
+#[allow(clippy::too_many_arguments)]
 pub async fn record_read(
     viewer: &User,
     kind: AuditReadKind,
     event_id: Option<i64>,
     result_count: u64,
+    surface: &'static str,
+    authority_permission: &'static str,
     ip_address: Option<String>,
     user_agent: Option<String>,
 ) -> laravel::Result<()> {
-    let authority = match AuthorityContext::permission("view_audit") {
+    let authority = match AuthorityContext::permission(authority_permission) {
         Ok(authority) => authority,
         Err(error) => return Err(laravel::Error::new(500, error)),
     };
     let mut new_values = json!({
-        "surface": "api",
+        "surface": surface,
         "read_kind": kind.as_str(),
         "result_count": result_count,
     });

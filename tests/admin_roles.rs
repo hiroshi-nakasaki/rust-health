@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use app::models::{ActivityLog, Person, Unit, UnitType, User, UserUnit};
 use app::support::{api_tokens, national_code};
-use laravel::db::{self, col};
+use laravel::db::{self, Json, col};
 use laravel::model::{create, joined};
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
@@ -713,11 +713,17 @@ async fn permission_crud_is_admin_gated_with_reserved_names(app: Application) ->
     Ok(())
 }
 
+/// Seed one row with the visibility snapshot the Audit
+/// writer would have taken (Records + Audit task 7: the
+/// legacy/web query judges the snapshot ceiling + final
+/// owner, so a row without a snapshot stays invisible).
 async fn insert_log(
     actor_id: Option<i64>,
     activity_type: &str,
     subject_type: Option<&str>,
     subject_id: Option<i64>,
+    visibility: &str,
+    units: Vec<i64>,
 ) -> laravel::Result<ActivityLog> {
     create!(ActivityLog {
         user_id: actor_id,
@@ -729,6 +735,8 @@ async fn insert_log(
         new_values: Some(json!({ "name": "after_name" })),
         ip_address: Some("127.0.0.1".to_string()),
         user_agent: Some("test".to_string()),
+        visibility: visibility.to_string(),
+        visibility_unit_ids: Json(units),
     })
     .await
 }
@@ -745,19 +753,53 @@ async fn activity_log_web_is_scoped_filtered_and_read_only(app: Application) -> 
     let expert = role_id("expert").await?.expect("expert");
     let calendar = permission_id("calendar").await?;
 
-    let user_in = insert_log(Some(viewer.id), "user.created", Some("User"), Some(in_scope.id)).await?;
-    let user_out = insert_log(Some(viewer.id), "user.created", Some("User"), Some(out_scope.id)).await?;
-    let role_row = insert_log(Some(viewer.id), "role.created", Some("Role"), Some(expert)).await?;
+    let user_in = insert_log(
+        Some(viewer.id),
+        "user.created",
+        Some("User"),
+        Some(in_scope.id),
+        "units",
+        vec![root.id],
+    )
+    .await?;
+    let user_out = insert_log(
+        Some(viewer.id),
+        "user.created",
+        Some("User"),
+        Some(out_scope.id),
+        "units",
+        vec![outside.id],
+    )
+    .await?;
+    let role_row = insert_log(
+        Some(viewer.id),
+        "role.created",
+        Some("Role"),
+        Some(expert),
+        "global",
+        vec![],
+    )
+    .await?;
     let permission_row = insert_log(
         Some(viewer.id),
         "permission.created",
         Some("Permission"),
         Some(calendar),
+        "global",
+        vec![],
     )
     .await?;
-    let login_in = insert_log(Some(in_scope.id), "login", None, None).await?;
-    let login_out = insert_log(Some(out_scope.id), "login", None, None).await?;
-    let unit_row = insert_log(Some(viewer.id), "unit.updated", Some("Unit"), Some(root.id)).await?;
+    let login_in = insert_log(Some(in_scope.id), "login", None, None, "units", vec![root.id]).await?;
+    let login_out = insert_log(Some(out_scope.id), "login", None, None, "units", vec![outside.id]).await?;
+    let unit_row = insert_log(
+        Some(viewer.id),
+        "unit.updated",
+        Some("Unit"),
+        Some(root.id),
+        "units",
+        vec![root.id],
+    )
+    .await?;
 
     let response = app.get("/admin/activity-log").acting_as(&viewer).await;
     let ids = row_ids(&response, "entries.data");
@@ -777,7 +819,11 @@ async fn activity_log_web_is_scoped_filtered_and_read_only(app: Application) -> 
             })
         });
 
-    // Filters narrow the scoped set.
+    // Filters narrow the scoped set. (Each successful read
+    // also writes one `audit.read` row, task 7; the exact
+    // assertions below use filters that exclude it, and the
+    // empty-scope/admin reads cannot see it — its snapshot
+    // is the viewer's root unit.)
     let filtered = app
         .get("/admin/activity-log?type=role.created")
         .acting_as(&viewer)

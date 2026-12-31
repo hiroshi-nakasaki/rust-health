@@ -26,11 +26,16 @@
 //! Roles and permissions are global entities with no unit
 //! scope. The activity log is scoped fail-closed through the
 //! shared query (`support::activity_log`), identical to the
-//! API: user-subject entries only inside the viewer's scope,
-//! no admin shortcut, role/permission-subject entries visible
-//! to the `manage_users` holder. It is read-only — no edit or
-//! delete route or button exists. Passwords and full national
-//! codes never reach these pages.
+//! legacy API and, since Records + Audit task 7, reconciled
+//! with the task-6 snapshot-ceiling + final-owner rule: no
+//! admin shortcut, global role/permission entries visible to
+//! the `manage_users` holder, hidden entries never. It is
+//! read-only — no edit or delete route or button exists. A
+//! successful list read writes exactly one `audit.read` row
+//! (surface `web`, authority `manage_users`); a refused read
+//! writes none and a failed write fails the page closed
+//! (500, no entries). Passwords and full national codes
+//! never reach these pages.
 
 use laravel::auth::Authenticated;
 use laravel::db::{self, col};
@@ -46,6 +51,8 @@ use crate::http::handlers::admin::{NamedOption, named_options, require_permissio
 use crate::http::handlers::api;
 use crate::models::User;
 use crate::support::activity_log::{self, ActivityLogEntry, ActivityLogFilters};
+use crate::support::audit_events::{self, AuditReadKind};
+use crate::support::audit_writer::AuditAction;
 use crate::support::authorization;
 use crate::support::user_role_management::{self, GuardError, PermissionInput, RoleInput, StepUpAction};
 
@@ -794,13 +801,18 @@ pub struct AppliedActivityFilters {
     pub per_page: u64,
 }
 
-/// One log row as the page receives it: the contract DTO plus
-/// the Persian type label.
+/// One log row as the page receives it: the contract DTO
+/// plus the Persian type label and, since task 7, the
+/// outcome (with its Persian label) and the request id —
+/// web-only fields, never part of the API DTO.
 #[derive(Serialize)]
 pub struct ActivityRow {
     #[serde(flatten)]
     pub entry: ActivityLogEntry,
     pub type_label: String,
+    pub outcome: String,
+    pub outcome_label: String,
+    pub request_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -824,12 +836,20 @@ fn parse_instant(raw: &str) -> Option<Timestamp> {
 }
 
 /// The activity log (`GET /admin/activity-log`), read-only
-/// behind fresh `manage_users`, with the API's exact scope and
+/// behind fresh `manage_users` (unchanged in task 7 — not
+/// `view_audit`), with the legacy API's exact scope and
 /// filters and the admin lists' pagination (20, options
-/// 10/20/50). No edit or delete affordance exists.
+/// 10/20/50). No edit or delete affordance exists. A
+/// successful read writes exactly one `audit.read` row
+/// before the page is rendered; a guest (302), a 403 or a
+/// validation refusal writes none, and a failed
+/// `audit.read` write fails closed: the error is reported
+/// and the page answers 500 with no entries, never a silent
+/// un-audited list.
 pub async fn activity_log_index(
     Authenticated(user): Authenticated<User>,
     Query(filters): Query<ActivityFilters>,
+    request: Request,
 ) -> laravel::Result<Page> {
     require_permissions(&user, &["manage_users"]).await?;
 
@@ -857,11 +877,30 @@ pub async fn activity_log_index(
 
     let page = activity_log::scoped_page(&user, &shared, per_page).await?;
     let (total, current_page) = (page.total(), page.current_page());
-    let rows: Vec<ActivityRow> = page
-        .into_items()
+    let items = page.into_items();
+    let context = api::audit_context(&request);
+    if let Err(error) = audit_events::record_read(
+        &user,
+        AuditReadKind::List,
+        None,
+        items.len() as u64,
+        "web",
+        "manage_users",
+        context.ip_address,
+        context.user_agent,
+    )
+    .await
+    {
+        laravel::report(error);
+        return Err(laravel::abort(500));
+    }
+    let rows: Vec<ActivityRow> = items
         .into_iter()
         .map(|entry| ActivityRow {
             type_label: activity_log::activity_type_label(&entry.activity_type).to_string(),
+            outcome_label: activity_log::outcome_label(&entry.outcome).to_string(),
+            outcome: entry.outcome.clone(),
+            request_id: entry.request_id.clone(),
             entry,
         })
         .collect();
@@ -869,35 +908,18 @@ pub async fn activity_log_index(
         .with_path("/admin/activity-log")
         .appends(&applied);
 
-    let type_options: Vec<TypeOption> = [
-        "login",
-        "logout",
-        "password_change",
-        "user.created",
-        "user.updated",
-        "user.password_reset",
-        "user.deactivated",
-        "user.restored",
-        "user.roles_changed",
-        "user.permissions_changed",
-        "user.units_changed",
-        "user.role_assignment_created",
-        "user.role_assignment_ended",
-        "user.permission_grant_created",
-        "user.permission_grant_ended",
-        "role.created",
-        "role.updated",
-        "role.deleted",
-        "permission.created",
-        "permission.updated",
-        "permission.deleted",
-    ]
-    .into_iter()
-    .map(|value| TypeOption {
-        label: activity_log::activity_type_label(value).to_string(),
-        value: value.to_string(),
-    })
-    .collect();
+    // Every registered action code is filterable, including
+    // `identity.login_failed`, `audit.read`,
+    // `user.access_changed` and the not-yet-emitted
+    // `record.*` codes (task 7) — derived from the registry
+    // so the options cannot drift from the writer.
+    let type_options: Vec<TypeOption> = AuditAction::ALL
+        .into_iter()
+        .map(|action| TypeOption {
+            label: action.description().to_string(),
+            value: action.as_str().to_string(),
+        })
+        .collect();
 
     Ok(inertia::render(
         "admin/activity-log/Index",

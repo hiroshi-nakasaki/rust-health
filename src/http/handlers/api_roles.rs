@@ -1498,14 +1498,21 @@ fn parse_activity_log_query(request: &Request) -> Result<(ActivityLogFilters, u6
 
 /// `GET /api/v1/activity-log` — one page of audit entries,
 /// newest first, behind `users:read` + fresh `manage_users`
-/// (the route gate; fail-closed without a current token, so
-/// `acting_as` is refused too) and inside the task-9 order
-/// auth -> rate limit -> must-change -> ability. Visibility is
-/// the shared scoped query (`support::activity_log`):
-/// user-subject entries only inside the caller's scope, no
-/// admin shortcut, role/permission-subject entries visible to
-/// the `manage_users` holder. Read-only: no edit or delete
-/// operation exists for the trail.
+/// (the route gate, unchanged in Records + Audit task 7 —
+/// not `audit:read`/`view_audit`; fail-closed without a
+/// current token, so `acting_as` is refused too) and inside
+/// the task-9 order auth -> rate limit -> must-change ->
+/// ability. Visibility is the shared scoped query
+/// (`support::activity_log`), reconciled in task 7 with the
+/// task-6 snapshot-ceiling + final-owner rule, fail-closed
+/// with no admin shortcut (the recorded narrowing of the
+/// old current-units-only rule is in that module). A
+/// successful read writes exactly one `audit.read` row
+/// (authority `manage_users`, surface `api`) before
+/// answering; a refused read (401/403/422) writes none, and
+/// a failed `audit.read` write answers 500 `SERVER_ERROR`
+/// with no data, like the general audit API. Read-only: no
+/// edit or delete operation exists for the trail.
 pub async fn activity_log_index(
     Authenticated(user): Authenticated<User>,
     request: Request,
@@ -1516,7 +1523,18 @@ pub async fn activity_log_index(
     };
     let page = activity_log::scoped_page(&user, &filters, per_page).await?;
     let mut body = pagination_json(&page, json!([]));
-    body["data"] = json!(page.into_items());
+    let entries = page.into_items();
+    record_audit_read(
+        &user,
+        &request,
+        AuditReadKind::List,
+        None,
+        entries.len() as u64,
+        "api",
+        "manage_users",
+    )
+    .await?;
+    body["data"] = json!(entries);
     Ok(Json(body))
 }
 
@@ -1694,12 +1712,15 @@ fn parse_audit_events_query(request: &Request) -> Result<(AuditEventFilters, u64
 /// Record a successful audit read, fail-closed: a failed
 /// `audit.read` write answers 500 `SERVER_ERROR` and the
 /// handler returns no data (see `support::audit_events`).
+#[allow(clippy::too_many_arguments)]
 async fn record_audit_read(
     user: &User,
     request: &Request,
     kind: AuditReadKind,
     event_id: Option<i64>,
     result_count: u64,
+    surface: &'static str,
+    authority_permission: &'static str,
 ) -> laravel::Result<()> {
     let context = audit_context(request);
     if let Err(error) = audit_events::record_read(
@@ -1707,6 +1728,8 @@ async fn record_audit_read(
         kind,
         event_id,
         result_count,
+        surface,
+        authority_permission,
         context.ip_address,
         context.user_agent,
     )
@@ -1740,7 +1763,16 @@ pub async fn audit_events_index(
     let page = audit_events::scoped_page(&user, &filters, per_page).await?;
     let mut body = pagination_json(&page, json!([]));
     let events = page.into_items();
-    record_audit_read(&user, &request, AuditReadKind::List, None, events.len() as u64).await?;
+    record_audit_read(
+        &user,
+        &request,
+        AuditReadKind::List,
+        None,
+        events.len() as u64,
+        "api",
+        "view_audit",
+    )
+    .await?;
     body["data"] = json!(events);
     Ok(Json(body))
 }
@@ -1762,6 +1794,6 @@ pub async fn audit_events_show(
     let Some(event) = audit_events::scoped_one(&user, id).await? else {
         return Err(ApiError::audit_event_not_found().into_error());
     };
-    record_audit_read(&user, &request, AuditReadKind::Detail, Some(id), 1).await?;
+    record_audit_read(&user, &request, AuditReadKind::Detail, Some(id), 1, "api", "view_audit").await?;
     Ok(Json(json!({ "data": event })))
 }
