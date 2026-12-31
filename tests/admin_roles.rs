@@ -125,12 +125,16 @@ async fn role_permission_names(role_id: i64) -> laravel::Result<Vec<String>> {
     Ok(names)
 }
 
+/// SUCCESS rows only: since Records + Audit task 5 of 12 a
+/// refused sensitive mutation also writes a DENIED row
+/// (pinned in `tests/audit_migration.rs`); this helper counts
+/// the successful-mutation trail it always counted.
 async fn audit_count(activity_type: &str) -> laravel::Result<usize> {
     Ok(ActivityLog::query()
         .get()
         .await?
         .into_iter()
-        .filter(|row| row.activity_type == activity_type)
+        .filter(|row| row.activity_type == activity_type && row.outcome == "SUCCESS")
         .count())
 }
 
@@ -414,7 +418,11 @@ async fn role_crud_step_up_ceiling_reserved_and_self_edit(app: Application) -> l
         .await
         .assert_forbidden();
     assert!(role_id("superuser").await?.is_none());
-    assert_eq!(audit_count("role.created").await?, 2, "refusals write no audit");
+    assert_eq!(
+        audit_count("role.created").await?,
+        2,
+        "refusals write no SUCCESS audit (DENIED rows: tests/audit_migration.rs)"
+    );
 
     // Neutral relabel of expert: no step-up, holder token
     // survives, exactly one audit row.

@@ -21,8 +21,8 @@
 //! reflected. The decided id is placed in the hidden
 //! per-request context before the request proceeds, so the
 //! audit writer records it on every event of this request
-//! (task 5 migrates the current writers onto that writer;
-//! until then only writer callers see it).
+//! (since task 5 that is every production audit row: auth
+//! listeners, user/role service, DENIED events).
 //!
 //! Correlation only: the id never influences authentication,
 //! idempotency or rate limiting, and it is not logged here.

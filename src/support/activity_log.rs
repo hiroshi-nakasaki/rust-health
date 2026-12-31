@@ -1,10 +1,15 @@
 //! Reading the audit trail (user/role management task 11 of
 //! 12) — the one scoped query behind `GET /api/v1/activity-log`
 //! and the web `/admin/activity-log`, so the two surfaces cannot
-//! diverge on visibility. Writing stays where it was (the
-//! task-3 service and the auth listeners); this module only
-//! reads, and the trail stays append-only: no update or delete
-//! path exists here or in any handler.
+//! diverge on visibility. Writing goes through the single
+//! Audit writer (Records + Audit task 5 of 12 migrated the
+//! auth listeners and the user/role service onto it, and
+//! added the DENIED rows — a denied admin mutation with an
+//! in-scope subject appears here like any other entry, while
+//! a failed-login row has no actor and no subject and stays
+//! invisible to this query); this module only reads, and the
+//! trail stays append-only: no update or delete path exists
+//! here or in any handler.
 //!
 //! Visibility is fail-closed on the subject, with no admin
 //! shortcut (the task-4 scope rule): an entry about a user
@@ -78,6 +83,7 @@ pub struct ActivityLogEntry {
 pub fn activity_type_label(activity_type: &str) -> &str {
     match activity_type {
         "login" => "ورود به سیستم",
+        "identity.login_failed" => "ورود ناموفق",
         "logout" => "خروج از سیستم",
         "password_change" => "تغییر رمز عبور",
         "user.created" => "ساخت حساب کاربری",
@@ -88,6 +94,7 @@ pub fn activity_type_label(activity_type: &str) -> &str {
         "user.roles_changed" => "تغییر نقش‌های کاربر",
         "user.permissions_changed" => "تغییر مجوزهای مستقیم کاربر",
         "user.units_changed" => "تغییر عضویت واحدی کاربر",
+        "user.access_changed" => "ویرایش دسترسی کاربر",
         "user.role_assignment_created" => "انتساب نقش به کاربر",
         "user.role_assignment_ended" => "پایان انتساب نقش کاربر",
         "user.permission_grant_created" => "اعطای مجوز مستقیم به کاربر",

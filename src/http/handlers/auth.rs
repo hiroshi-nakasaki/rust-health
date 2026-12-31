@@ -24,7 +24,7 @@ use laravel::rate_limit::{self, Limit};
 use laravel::time::ToSpan;
 use laravel::validation::{Field, RuleError, ValidRequest, ValidationRule, invalid};
 
-use crate::events::{LoginLockout, PasswordChanged, UserLoggedIn, UserLoggedOut};
+use crate::events::{LoginFailed, LoginLockout, PasswordChanged, UserLoggedIn, UserLoggedOut};
 use crate::http::handlers::welcome;
 use crate::models::User;
 use crate::support::{api_tokens, national_code};
@@ -89,8 +89,9 @@ pub async fn login(auth: Auth<User>, form: ValidRequest<Login>) -> laravel::Resu
     let ip_key = format!("login:ip:{}", form.request().ip_network());
     let account_key = format!("login:account:{n_code}");
 
-    check_login_limit(&ip_key, ip, false).await?;
-    check_login_limit(&account_key, ip, true).await?;
+    let user_agent = form.request().header("user-agent").map(str::to_string);
+    check_login_limit(&ip_key, ip, false, user_agent.clone()).await?;
+    check_login_limit(&account_key, ip, true, user_agent.clone()).await?;
 
     // Credentials are checked manually, exactly like the API login
     // (`handlers::api::login`), not with `Auth::validate`/`attempt`:
@@ -120,6 +121,20 @@ pub async fn login(auth: Auth<User>, form: ValidRequest<Login>) -> laravel::Resu
     let Some(user) = user.filter(|user| password_matches && user.deleted_at.is_none()) else {
         rate_limit::hit(&ip_key, LOGIN_LIMIT).await?;
         rate_limit::hit(&account_key, LOGIN_LIMIT).await?;
+        // One DENIED `identity.login_failed` audit row (task 5,
+        // plan gap 2), with no national code, no password and
+        // no account attribution. A failing listener is
+        // reported, never propagated: the generic error below
+        // is identical for a wrong password, an unknown code
+        // and a soft-deleted account, audit failure or not.
+        let failed = LoginFailed {
+            ip,
+            user_agent,
+            surface: "web",
+        };
+        if let Err(error) = failed.dispatch().await {
+            laravel::report(error);
+        }
         invalid!(n_code => "نام کاربری یا رمز عبور اشتباه است.");
     };
 
@@ -308,9 +323,16 @@ pub async fn change_password(
 }
 
 /// Refuse the attempt with a 429 when a login budget is exhausted, and
-/// fire the lockout event first. A failing listener must not turn the
-/// lockout into a 500, so its error is reported, not propagated.
-async fn check_login_limit(key: &str, ip: IpAddr, account_limited: bool) -> laravel::Result<()> {
+/// fire the lockout event first (its listener writes the DENIED
+/// `identity.login_failed` row, reason `locked_out`). A failing
+/// listener must not turn the lockout into a 500, so its error is
+/// reported, not propagated.
+async fn check_login_limit(
+    key: &str,
+    ip: IpAddr,
+    account_limited: bool,
+    user_agent: Option<String>,
+) -> laravel::Result<()> {
     match rate_limit::check(key, LOGIN_LIMIT).await? {
         Ok(_) => Ok(()),
         Err(too_many) => {
@@ -318,6 +340,8 @@ async fn check_login_limit(key: &str, ip: IpAddr, account_limited: bool) -> lara
                 ip,
                 account_limited,
                 retry_after_secs: too_many.retry_after().as_secs(),
+                user_agent,
+                surface: "web",
             };
             if let Err(error) = event.dispatch().await {
                 laravel::report(error);

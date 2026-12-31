@@ -150,12 +150,16 @@ fn ids(response: &TestResponse) -> Vec<i64> {
     captured
 }
 
+/// SUCCESS rows only: since Records + Audit task 5 of 12 a
+/// refused sensitive mutation also writes a DENIED row
+/// (pinned in `tests/audit_migration.rs`); this helper counts
+/// the successful-mutation trail it always counted.
 async fn audits_of_type(activity_type: &str) -> laravel::Result<Vec<ActivityLog>> {
     Ok(ActivityLog::query()
         .get()
         .await?
         .into_iter()
-        .filter(|row| row.activity_type == activity_type)
+        .filter(|row| row.activity_type == activity_type && row.outcome == "SUCCESS")
         .collect())
 }
 
@@ -604,7 +608,9 @@ async fn create_refusals_mutate_nothing(app: Application) -> laravel::Result<()>
         .await
         .assert_redirect_back_with_errors(&["unit_ids"]);
 
-    // Nothing above created an account or an audit row.
+    // Nothing above created an account or a SUCCESS audit row
+    // (403 refusals write DENIED rows since Records + Audit
+    // task 5 of 12; pinned in tests/audit_migration.rs).
     assert!(
         User::query()
             .filter(User::n_code.eq(person.n_code.clone()))

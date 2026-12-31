@@ -2129,7 +2129,7 @@ on local Postgres (35 tables). Freeze on 0.7 until Records +
 Audit planning ends; any move to 1.0 needs Hiroshi's separate
 decision.
 
-## Records + Audit section (tasks 1-4 of 12 done; tickets paused)
+## Records + Audit section (tasks 1-5 of 12 done; tickets paused)
 
 Task 1 of 12 done 2026-12-30: contracts-first OpenAPI + vocabulary,
 no handler and no external behavior change beyond minting the new
@@ -2506,3 +2506,126 @@ yet) and 1 contract; duplicated/non-ASCII/control values
 cannot be constructed by the test client and are pinned
 at unit level (`resolve` over header values, `None` for
 non-text). Tickets untouched.
+
+Task 5 of 12 migrated every current writer onto the single
+Audit writer and added the DENIED events; no new endpoint,
+PLANNED stays exactly 11, Laravel Rust frozen at 0.7, DTO
+`ActivityLogEntry` and both activity-log read paths
+unchanged (only two web labels added for the new codes).
+Grep proof: the only `create!(ActivityLog` in `src/` is in
+`src/support/audit_writer.rs`; the old direct inserts in
+`src/listeners/mod.rs` and
+`src/support/user_role_management.rs` (`record_audit`) are
+gone, replaced by `audit_writer::write` calls — no
+double-write anywhere. Each mutation still writes exactly
+one row in its transaction (fail-closed: a writer failure
+rolls the mutation back, pinned by the existing
+audit-failure rollback test), a no-op writes none, `type`
+strings and Persian descriptions are the registry's (the
+service's duplicate `AuditEvent::description` was deleted;
+`AuditEvent::as_str` now delegates to the registry action),
+ip/user_agent are preserved, and every new row carries
+normalized `actor_type`/`outcome`/`authority_context`/
+`changes`, the real write-time visibility snapshot (the
+DB-default `hidden` interim period is over) and
+`request_id` from the task-4 context (explicit > context >
+null). Auth listeners load the `User` (the events carry
+only `user_id`): login/logout no subject (snapshot from the
+actor's units), `password_change` subject the user.
+Recorded authority rule: the permission gating the
+mutation's domain — `manage_users` for `user.*` (including
+the dual-gate create/full-sync/assignment/grant, which
+record the `user.*` half), `manage_roles` for
+`role.*`/`permission.*` — and for the self-service identity
+events (login/logout/`password_change`, web listener and
+service alike) the system origin `identity.session` /
+`identity.self_service` via the new
+`AuthorityContext::system` constructor; being the
+authenticated account owner is the whole authority there.
+Login/logout `old_values`/`new_values` are now `{}` (the
+writer's normalized empty object) instead of NULL; the DTO
+shape is unchanged.
+
+Failed login (plan gap 2): web and API credential failure
+and lockout/rate-limiting each write exactly one
+`identity.login_failed` row, outcome DENIED, through a new
+`LoginFailed` event and the existing `LoginLockout` event
+(now carrying user agent + surface) into the listeners. No
+user actor (system actor `identity.login`), no subject, so
+`visibility='hidden'`/`[]` fail-closed; no national code,
+no password, and wrong-password / unknown-account /
+soft-deleted rows and responses are indistinguishable. The
+only payload is the coarse `reason_category`
+(`invalid_credentials` | `locked_out`) plus `surface`
+(`web` | `api`) in `changes`/`new_values` — both fields
+joined the writer allowlist in this task. Ordinary
+validation errors (422) write no event. A failed
+login-failed write is reported, never propagated: the
+generic 401/form error and the 429 are byte-identical
+whether the audit write succeeds or not (tested with a
+failing-insert trigger).
+
+Sensitive access denial: one middleware,
+`audit_denied_admin_mutations`
+(`src/http/middleware/audit_denied.rs`), mounted as a group
+outside every layer that can refuse with 403 and inside
+the authentication layer that knows the actor — API inside
+the token guard + general rate limit, wrapping must-change
+and the ability gates; web inside `Authenticate` + the
+must-change redirect, wrapping both admin permission
+groups. A 403 from any inner layer (ability/permission
+gate, must-change, API step-up, scope-out-of-authority,
+service guards: ceiling, admin reservation, self-edit,
+last admin) on a user/role management mutation writes
+exactly one DENIED row with the attempted action code;
+no inner layer records its own, so there is no
+double-write. The attempted action/subject come from the
+route shape (mapping unit-tested against the route table;
+assignment/grant-end subjects resolve through the record's
+user, a missing record records no subject). No event for
+ordinary validation (422), out-of-scope/missing 404
+(recording it would leak existence — the planner default),
+GET reads/forms, CSRF refusals (the web CSRF layer runs
+outside this middleware; forgery refusal is not access
+denial), unauthenticated requests, or the web step-up form
+error (not a 403 — recorded surface difference; API
+step-up is 403 and does record). The row's
+`reason_category` is the coarse `forbidden` plus `surface`;
+which inner layer refused is not distinguished. The DENIED
+write is best-effort by recorded decision: the operation
+was already refused, so a write failure is reported
+(`laravel::report`) and the original 403 returns
+byte-identical, never a 500 (tested with a failing-insert
+trigger). One new registry code, added only through the
+typed registry: `user.access_changed` (30 codes now), used
+solely for the DENIED full-sync user edit
+(`PUT /users/{id}`, `PUT /admin/users/{id}`), whose success
+writes the per-aspect rows; it is never emitted with
+SUCCESS. DENIED rows with an in-scope subject appear in
+the existing activity-log DTO like any other entry;
+failed-login rows (no actor, no subject) stay invisible to
+`scoped_page`. External behavior otherwise unchanged:
+responses, ADR-2 envelope, 5/minute web+API login throttle
+(separate keys), token revocation, step-up/ceiling rules.
+Tests: 12 new integration tests in
+`tests/audit_migration.rs` (normalized login/logout/
+password-change rows with supplied request ids and unit
+visibility; one normalized row per representative service
+mutation incl. assignment/grant and service
+`password_change`; failed login web+API identical
+responses/rows, 422 none, soft-deleted same row; web+API
+lockout exactly one `locked_out` row; API gate + web gate
+403 one DENIED row each; service-guard 403 one row;
+validation + out-of-scope 404 none; DENIED and
+login-failed write failures keep the 403/401) and 3
+route-mapping unit tests in the middleware. The
+audit-count helpers in `tests/admin_roles.rs`,
+`tests/admin_users.rs`, `tests/api_roles.rs`,
+`tests/api_users.rs` and `tests/user_role_parity.rs` now
+count SUCCESS rows only (they always counted the
+successful-mutation trail; DENIED rows are pinned in the
+new file, and the parity test now expects exactly the 4
+DENIED rows its 4 refusals write). 405 tests green. Next:
+6/12 audit-events read API, 7/12 activity-log/web
+compatibility + `audit.read`, 8-11 records, 12 phase
+close. Tickets stay paused; no tickets files.

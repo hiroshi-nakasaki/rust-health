@@ -3,7 +3,9 @@ use laravel::prelude::*;
 use spatie_permission::{MiddlewareKind, PermissionMiddleware, PermissionRegistrar};
 
 use crate::http::handlers::{admin, admin_roles, auth, personnel, units, welcome};
-use crate::http::middleware::{clear_site_data_on_logout, redirect_if_password_change_required};
+use crate::http::middleware::{
+    audit_denied_admin_mutations, clear_site_data_on_logout, redirect_if_password_change_required,
+};
 use crate::models::User;
 
 pub fn routes(route: &mut Router) {
@@ -49,62 +51,70 @@ pub fn routes(route: &mut Router) {
             // re-check both grants fresh from the database.
             // Guests are redirected to /login by `Authenticate`;
             // signed-in users without the grant get 403.
-            route
-                .middleware(PermissionMiddleware::<User>::new(
-                    PermissionRegistrar::default(),
-                    MiddlewareKind::Permission,
-                    ["manage_users"],
-                ))
-                .group(|route| {
-                    route.get("/admin", admin::index);
-                    route.get("/admin/users", admin::users_index);
-                    // Activity log (task 11 of 12): read-only,
-                    // fresh `manage_users`, scoped like the API.
-                    route.get("/admin/activity-log", admin_roles::activity_log_index);
-                    route.post("/admin/users/{id}/reset-password", admin::users_reset_password);
-                    route.post("/admin/users/{id}/deactivate", admin::users_deactivate);
-                    route.post("/admin/users/{id}/restore", admin::users_restore);
+            // Records + Audit task 5 of 12: the DENIED audit
+            // middleware wraps both admin permission groups,
+            // inside `Authenticate` (which knows the actor)
+            // and the must-change redirect, so a 403 on a
+            // sensitive user/role mutation writes exactly one
+            // DENIED row (see `http::middleware::audit_denied`).
+            route.middleware(audit_denied_admin_mutations).group(|route| {
+                route
+                    .middleware(PermissionMiddleware::<User>::new(
+                        PermissionRegistrar::default(),
+                        MiddlewareKind::Permission,
+                        ["manage_users"],
+                    ))
+                    .group(|route| {
+                        route.get("/admin", admin::index);
+                        route.get("/admin/users", admin::users_index);
+                        // Activity log (task 11 of 12): read-only,
+                        // fresh `manage_users`, scoped like the API.
+                        route.get("/admin/activity-log", admin_roles::activity_log_index);
+                        route.post("/admin/users/{id}/reset-password", admin::users_reset_password);
+                        route.post("/admin/users/{id}/deactivate", admin::users_deactivate);
+                        route.post("/admin/users/{id}/restore", admin::users_restore);
 
-                    route
-                        .middleware(PermissionMiddleware::<User>::new(
-                            PermissionRegistrar::default(),
-                            MiddlewareKind::Permission,
-                            ["manage_roles"],
-                        ))
-                        .group(|route| {
-                            route.get("/admin/users/create", admin::users_create);
-                            route.post("/admin/users", admin::users_store);
-                            route.get("/admin/users/{id}/edit", admin::users_edit);
-                            route.put("/admin/users/{id}", admin::users_update);
-                        });
-                });
+                        route
+                            .middleware(PermissionMiddleware::<User>::new(
+                                PermissionRegistrar::default(),
+                                MiddlewareKind::Permission,
+                                ["manage_roles"],
+                            ))
+                            .group(|route| {
+                                route.get("/admin/users/create", admin::users_create);
+                                route.post("/admin/users", admin::users_store);
+                                route.get("/admin/users/{id}/edit", admin::users_edit);
+                                route.put("/admin/users/{id}", admin::users_update);
+                            });
+                    });
 
-            // Admin role/permission pages (user/role management
-            // task 11 of 12): global entities behind fresh
-            // `manage_roles` alone (no unit scope, no
-            // `manage_users` half); permission create/delete/
-            // rename additionally needs the `admin` role, judged
-            // in the service. Guests 302 to /login, no grant 403.
-            route
-                .middleware(PermissionMiddleware::<User>::new(
-                    PermissionRegistrar::default(),
-                    MiddlewareKind::Permission,
-                    ["manage_roles"],
-                ))
-                .group(|route| {
-                    route.get("/admin/roles", admin_roles::roles_index);
-                    route.get("/admin/roles/create", admin_roles::roles_create);
-                    route.post("/admin/roles", admin_roles::roles_store);
-                    route.get("/admin/roles/{id}/edit", admin_roles::roles_edit);
-                    route.put("/admin/roles/{id}", admin_roles::roles_update);
-                    route.delete("/admin/roles/{id}", admin_roles::roles_destroy);
-                    route.get("/admin/permissions", admin_roles::permissions_index);
-                    route.get("/admin/permissions/create", admin_roles::permissions_create);
-                    route.post("/admin/permissions", admin_roles::permissions_store);
-                    route.get("/admin/permissions/{id}/edit", admin_roles::permissions_edit);
-                    route.put("/admin/permissions/{id}", admin_roles::permissions_update);
-                    route.delete("/admin/permissions/{id}", admin_roles::permissions_destroy);
-                });
+                // Admin role/permission pages (user/role management
+                // task 11 of 12): global entities behind fresh
+                // `manage_roles` alone (no unit scope, no
+                // `manage_users` half); permission create/delete/
+                // rename additionally needs the `admin` role, judged
+                // in the service. Guests 302 to /login, no grant 403.
+                route
+                    .middleware(PermissionMiddleware::<User>::new(
+                        PermissionRegistrar::default(),
+                        MiddlewareKind::Permission,
+                        ["manage_roles"],
+                    ))
+                    .group(|route| {
+                        route.get("/admin/roles", admin_roles::roles_index);
+                        route.get("/admin/roles/create", admin_roles::roles_create);
+                        route.post("/admin/roles", admin_roles::roles_store);
+                        route.get("/admin/roles/{id}/edit", admin_roles::roles_edit);
+                        route.put("/admin/roles/{id}", admin_roles::roles_update);
+                        route.delete("/admin/roles/{id}", admin_roles::roles_destroy);
+                        route.get("/admin/permissions", admin_roles::permissions_index);
+                        route.get("/admin/permissions/create", admin_roles::permissions_create);
+                        route.post("/admin/permissions", admin_roles::permissions_store);
+                        route.get("/admin/permissions/{id}/edit", admin_roles::permissions_edit);
+                        route.put("/admin/permissions/{id}", admin_roles::permissions_update);
+                        route.delete("/admin/permissions/{id}", admin_roles::permissions_destroy);
+                    });
+            });
 
             // Personnel section (step 4 of 10): reading (list, create form,
             // edit form) needs `kargozini` or `manage_personnel` — the same

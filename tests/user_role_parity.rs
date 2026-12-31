@@ -146,12 +146,16 @@ async fn permission_id(name: &str) -> laravel::Result<i64> {
     Ok(id.expect("permission is seeded"))
 }
 
+/// SUCCESS rows only: since Records + Audit task 5 of 12 a
+/// refused sensitive mutation also writes a DENIED row
+/// (pinned in `tests/audit_migration.rs`); this helper counts
+/// the successful-mutation trail it always counted.
 async fn audit_count(activity_type: &str) -> laravel::Result<usize> {
     Ok(ActivityLog::query()
         .get()
         .await?
         .into_iter()
-        .filter(|row| row.activity_type == activity_type)
+        .filter(|row| row.activity_type == activity_type && row.outcome == "SUCCESS")
         .count())
 }
 
@@ -440,7 +444,8 @@ async fn web_and_api_decide_the_same_allow_deny_inputs(app: Application) -> lara
     // DENY, both surfaces: a non-admin manager granting the
     // reserved admin role, or a permission above their own
     // ceiling. API: 403 AUTH_FORBIDDEN. Web edit: 403. State
-    // and audit unchanged either way.
+    // unchanged either way; since Records + Audit task 5 of
+    // 12 each refusal writes exactly one DENIED audit row.
     let audits_before = ActivityLog::query().get().await?.len();
     assert_envelope(
         &app.post(format!("/api/v1/users/{}/role-assignments", target.id))
@@ -491,8 +496,8 @@ async fn web_and_api_decide_the_same_allow_deny_inputs(app: Application) -> lara
     );
     assert_eq!(
         ActivityLog::query().get().await?.len(),
-        audits_before,
-        "denied mutations write no audit row"
+        audits_before + 4,
+        "four denied mutations, one DENIED audit row each"
     );
 
     // DENY, both surfaces: out-of-scope, missing and

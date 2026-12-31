@@ -743,12 +743,16 @@ async fn account_count(person: &Person) -> laravel::Result<u64> {
         .await
 }
 
+/// SUCCESS rows only: since Records + Audit task 5 of 12 a
+/// refused sensitive mutation also writes a DENIED row
+/// (pinned in `tests/audit_migration.rs`); this helper counts
+/// the successful-mutation trail it always counted.
 async fn user_created_audits() -> laravel::Result<Vec<ActivityLog>> {
     Ok(ActivityLog::query()
         .get()
         .await?
         .into_iter()
-        .filter(|row| row.activity_type == "user.created")
+        .filter(|row| row.activity_type == "user.created" && row.outcome == "SUCCESS")
         .collect())
 }
 
@@ -1334,7 +1338,7 @@ async fn audit_rows_for(subject_id: i64) -> laravel::Result<Vec<ActivityLog>> {
         .get()
         .await?
         .into_iter()
-        .filter(|row| row.subject_id == Some(subject_id))
+        .filter(|row| row.subject_id == Some(subject_id) && row.outcome == "SUCCESS")
         .collect();
     rows.sort_by_key(|row| row.id);
     Ok(rows)

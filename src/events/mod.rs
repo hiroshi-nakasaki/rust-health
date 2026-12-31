@@ -10,12 +10,36 @@ pub struct ExampleEvent {
 /// Fired when a login attempt is refused because the per-IP or
 /// per-account budget is exhausted — the Laravel PHP `Lockout` event.
 /// Carries no national code and no password, only the client address,
-/// which limit tripped, and how long to wait.
+/// which limit tripped, and how long to wait. Since Records +
+/// Audit task 5 of 12 the listener also writes the DENIED
+/// `identity.login_failed` audit row (reason `locked_out`), so
+/// the event carries the request metadata that row records:
+/// user agent and surface (`web` or `api`).
 #[derive(Event)]
 pub struct LoginLockout {
     pub ip: IpAddr,
     pub account_limited: bool,
     pub retry_after_secs: u64,
+    pub user_agent: Option<String>,
+    pub surface: &'static str,
+}
+
+/// Fired when a login attempt fails credential checking (wrong
+/// password, unknown national code, or a soft-deleted account —
+/// deliberately indistinguishable, Records + Audit task 5 of
+/// 12, plan gap 2). Carries no national code, no password and
+/// no user id: the listener writes one DENIED
+/// `identity.login_failed` audit row with no actor user and no
+/// subject, so neither the response nor the stored row can
+/// disclose whether the account exists. `reason` is the coarse
+/// category only (`invalid_credentials`); lockouts travel
+/// through [`LoginLockout`] with reason `locked_out`. Ordinary
+/// validation failures (422) never fire this event.
+#[derive(Event)]
+pub struct LoginFailed {
+    pub ip: IpAddr,
+    pub user_agent: Option<String>,
+    pub surface: &'static str,
 }
 
 /// Fired after a user signs in with n_code + password, mirroring

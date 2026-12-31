@@ -57,13 +57,20 @@
 //!   and the loser re-reads the committed state.
 //!
 //! Every mutation writes exactly one `activity_logs` row in the
-//! same transaction (append-only: this module exposes no update
-//! or delete for the trail, and no log reading — that is task
-//! 11). Old/new values carry only ids, role/permission names and
-//! boolean flags — never a password, never a full national code,
-//! never settings or label content. A no-op sync (desired state
-//! already current) is not a mutation: it writes no audit row
-//! and revokes nothing, and reports `changed: false`.
+//! same transaction, through the single Audit writer
+//! (`support::audit_writer`, Records + Audit task 5 of 12 —
+//! this module inserts into `activity_logs` nowhere else), so
+//! each row carries the normalized actor/outcome/authority/
+//! changes, the request id from the task-4 context and the
+//! real write-time visibility snapshot instead of the old
+//! database-default `hidden`. Append-only: this module exposes
+//! no update or delete for the trail, and no log reading —
+//! that is task 11. Old/new values carry only ids, role/
+//! permission names and boolean flags — never a password,
+//! never a full national code, never settings or label
+//! content. A no-op sync (desired state already current) is
+//! not a mutation: it writes no audit row and revokes
+//! nothing, and reports `changed: false`.
 //!
 //! Effective access changes call
 //! [`api_tokens::revoke_all_for_access_change`] for every
@@ -112,9 +119,10 @@ use laravel::model::create;
 use serde_json::{Value, json};
 use spatie_permission::{Permission, PermissionRegistrar, Role};
 
-use crate::models::{ActivityLog, Person, User};
+use crate::models::{Person, User};
 use crate::support::api_error::ApiErrorCode;
 use crate::support::api_tokens;
+use crate::support::audit_writer::{AuditAction, AuditActor, AuditOutcome, AuditSubject, AuthorityContext};
 use crate::support::authorization::{GUARD, USER_MORPH};
 
 /// The boxed future every mutation and helper in this module
@@ -179,52 +187,59 @@ pub enum AuditEvent {
 
 impl AuditEvent {
     pub const fn as_str(self) -> &'static str {
+        self.action().as_str()
+    }
+
+    /// The typed registry action this event writes through
+    /// the single Audit writer (task 5). The stored `type`
+    /// string and the Persian `description` both come from
+    /// the registry, exactly as before.
+    const fn action(self) -> AuditAction {
         match self {
-            Self::UserCreated => "user.created",
-            Self::UserUpdated => "user.updated",
-            Self::UserPasswordReset => "user.password_reset",
-            Self::UserDeactivated => "user.deactivated",
-            Self::UserRestored => "user.restored",
-            Self::UserRolesChanged => "user.roles_changed",
-            Self::UserPermissionsChanged => "user.permissions_changed",
-            Self::UserUnitsChanged => "user.units_changed",
-            Self::RoleCreated => "role.created",
-            Self::RoleUpdated => "role.updated",
-            Self::RoleDeleted => "role.deleted",
-            Self::RoleAssignmentCreated => "user.role_assignment_created",
-            Self::RoleAssignmentEnded => "user.role_assignment_ended",
-            Self::PermissionGrantCreated => "user.permission_grant_created",
-            Self::PermissionGrantEnded => "user.permission_grant_ended",
-            Self::PermissionCreated => "permission.created",
-            Self::PermissionUpdated => "permission.updated",
-            Self::PermissionDeleted => "permission.deleted",
-            Self::PasswordChanged => "password_change",
+            Self::UserCreated => AuditAction::UserCreated,
+            Self::UserUpdated => AuditAction::UserUpdated,
+            Self::UserPasswordReset => AuditAction::UserPasswordReset,
+            Self::UserDeactivated => AuditAction::UserDeactivated,
+            Self::UserRestored => AuditAction::UserRestored,
+            Self::UserRolesChanged => AuditAction::UserRolesChanged,
+            Self::UserPermissionsChanged => AuditAction::UserPermissionsChanged,
+            Self::UserUnitsChanged => AuditAction::UserUnitsChanged,
+            Self::RoleCreated => AuditAction::RoleCreated,
+            Self::RoleUpdated => AuditAction::RoleUpdated,
+            Self::RoleDeleted => AuditAction::RoleDeleted,
+            Self::RoleAssignmentCreated => AuditAction::UserRoleAssignmentCreated,
+            Self::RoleAssignmentEnded => AuditAction::UserRoleAssignmentEnded,
+            Self::PermissionGrantCreated => AuditAction::UserPermissionGrantCreated,
+            Self::PermissionGrantEnded => AuditAction::UserPermissionGrantEnded,
+            Self::PermissionCreated => AuditAction::PermissionCreated,
+            Self::PermissionUpdated => AuditAction::PermissionUpdated,
+            Self::PermissionDeleted => AuditAction::PermissionDeleted,
+            Self::PasswordChanged => AuditAction::PasswordChange,
         }
     }
 
-    /// The Persian `description`, like the login/logout rows.
-    const fn description(self) -> &'static str {
+    /// The authority recorded on the row: the permission that
+    /// gates the mutation's domain (`manage_users` for
+    /// `user.*`, `manage_roles` for `role.*`/`permission.*`).
+    /// Dual-gate mutations (create, full-sync edit,
+    /// assignment/grant) record the `user.*` half; the other
+    /// half is the same on every such row and the outcome plus
+    /// action already name the operation. The self-service
+    /// password change has no panel permission — its authority
+    /// is the identity system rule, like the web listener's
+    /// row for the same action.
+    fn authority(self) -> AuthorityContext {
         match self {
-            Self::UserCreated => "ساخت حساب کاربری",
-            Self::UserUpdated => "ویرایش حساب کاربری",
-            Self::UserPasswordReset => "بازنشانی رمز عبور کاربر",
-            Self::UserDeactivated => "غیرفعال‌سازی حساب کاربری",
-            Self::UserRestored => "بازیابی حساب کاربری",
-            Self::UserRolesChanged => "تغییر نقش‌های کاربر",
-            Self::UserPermissionsChanged => "تغییر مجوزهای مستقیم کاربر",
-            Self::UserUnitsChanged => "تغییر عضویت واحدی کاربر",
-            Self::RoleCreated => "ساخت نقش",
-            Self::RoleUpdated => "ویرایش نقش",
-            Self::RoleDeleted => "حذف نقش",
-            Self::RoleAssignmentCreated => "انتساب نقش به کاربر",
-            Self::RoleAssignmentEnded => "پایان انتساب نقش کاربر",
-            Self::PermissionGrantCreated => "اعطای مجوز مستقیم به کاربر",
-            Self::PermissionGrantEnded => "پایان اعطای مجوز مستقیم کاربر",
-            Self::PermissionCreated => "ساخت مجوز",
-            Self::PermissionUpdated => "ویرایش مجوز",
-            Self::PermissionDeleted => "حذف مجوز",
-            // Same description the web listener writes.
-            Self::PasswordChanged => "تغییر رمز عبور",
+            Self::PasswordChanged => AuthorityContext::system("identity.self_service"),
+            Self::RoleCreated
+            | Self::RoleUpdated
+            | Self::RoleDeleted
+            | Self::PermissionCreated
+            | Self::PermissionUpdated
+            | Self::PermissionDeleted => {
+                AuthorityContext::permission("manage_roles").expect("static permission name is valid")
+            }
+            _ => AuthorityContext::permission("manage_users").expect("static permission name is valid"),
         }
     }
 }
@@ -790,14 +805,23 @@ async fn ensure_last_admin_survives_inner(target_id: i64) -> laravel::Result<()>
     Ok(())
 }
 
-/// Write the one audit row for a mutation, in its transaction.
+/// Write the one audit row for a mutation, in its transaction,
+/// through the single Audit writer (Records + Audit task 5 of
+/// 12). The actor `User` is loaded inside the transaction —
+/// the writer builds the actor from the authenticated model,
+/// never from the raw id the mutations carry — and the
+/// subject string the callers pass becomes the typed subject.
 /// `old_values`/`new_values` are built by callers from ids,
-/// role/permission names and booleans only.
+/// role/permission names and booleans only; the writer
+/// sanitizes and normalizes them into `changes` and snapshots
+/// visibility from the subject as it is at write time. A
+/// writer failure propagates, so the mutation rolls back with
+/// it (fail-closed, exactly like the old direct insert).
 #[allow(clippy::too_many_arguments)]
 fn record_audit<'a>(
     actor_id: i64,
     event: AuditEvent,
-    subject_type: &'a str,
+    subject_type: &'static str,
     subject_id: i64,
     old_values: Value,
     new_values: Value,
@@ -818,23 +842,33 @@ fn record_audit<'a>(
 async fn record_audit_inner(
     actor_id: i64,
     event: AuditEvent,
-    subject_type: &str,
+    subject_type: &'static str,
     subject_id: i64,
     old_values: Value,
     new_values: Value,
     context: &AuditContext,
 ) -> laravel::Result<()> {
-    boxed(create!(ActivityLog {
-        user_id: Some(actor_id),
-        activity_type: event.as_str().to_string(),
-        subject_type: Some(subject_type.to_string()),
-        subject_id: Some(subject_id),
-        description: event.description().to_string(),
-        old_values: Some(old_values),
-        new_values: Some(new_values),
-        ip_address: context.ip_address.clone(),
-        user_agent: context.user_agent.clone(),
-    }))
+    let actor = boxed(User::query().find_or_fail(actor_id)).await?;
+    let subject = match subject_type {
+        "User" => AuditSubject::User(subject_id),
+        "Role" => AuditSubject::Role(subject_id),
+        "Permission" => AuditSubject::Permission(subject_id),
+        // No caller passes another subject type today; a future
+        // one snapshots `hidden` fail-closed through `Other`
+        // rather than leaking under a guessed rule. The stored
+        // type string is the caller's, as before.
+        _ => AuditSubject::Other(subject_type, subject_id),
+    };
+    boxed(crate::support::audit_writer::write(
+        crate::support::audit_writer::AuditEvent::new(
+            AuditActor::authenticated(&actor).with_authority(event.authority()),
+            event.action(),
+            AuditOutcome::Success,
+        )
+        .subject(subject)
+        .changes(old_values, new_values)
+        .request_metadata(context.ip_address.clone(), context.user_agent.clone()),
+    ))
     .await?;
     Ok(())
 }

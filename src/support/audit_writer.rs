@@ -8,11 +8,14 @@
 //! sensitive keys removed at every depth, and the write-time
 //! visibility snapshot of migration `000014`.
 //!
-//! This task builds the writer only: no handler, no endpoint,
-//! and the current writers (auth listeners, user/role service)
-//! are NOT migrated onto it yet — that is task 5, so rows they
-//! still write keep the database-default `visibility =
-//! 'hidden'` interim approximation until then. The DTO
+//! Task 5 of 12 migrated every current writer onto [`write`]
+//! (auth listeners, the user/role service, the failed-login
+//! DENIED events and the sensitive-admin-mutation DENIED
+//! middleware), so no production code inserts into
+//! `activity_logs` anywhere else and the database-default
+//! `visibility = 'hidden'` interim period is over: every new
+//! row carries the normalized actor/outcome/authority/changes
+//! and the real write-time visibility snapshot. The DTO
 //! (`ActivityLogEntry`), `GET /api/v1/activity-log` and the
 //! web `/admin/activity-log` read paths are untouched, and
 //! PLANNED stays exactly 11.
@@ -84,10 +87,19 @@ fn refuse<T>(error: AuditWriteError) -> laravel::Result<T> {
 /// exactly (auth listeners + user/role service, extracted
 /// 2026-12-30); the legacy undotted `login` / `logout` /
 /// `password_change` codes stay as they are — history is not
-/// renamed. The remaining variants are new in this task and
-/// are not emitted by any writer yet: `identity.login_failed`
-/// (task 5), `audit.read` (tasks 6-7) and `record.*`
-/// (tasks 9-11).
+/// renamed. `identity.login_failed` is emitted since task 5
+/// (failed login and lockout, outcome DENIED, no actor user
+/// and no subject, so it snapshots `hidden` fail-closed and
+/// never discloses whether the account exists).
+/// `user.access_changed` was added in task 5 for exactly one
+/// purpose: the DENIED event of the full-sync user edit
+/// (`PUT /users/{id}`), whose success writes the per-aspect
+/// `user.roles_changed` / `user.permissions_changed` /
+/// `user.units_changed` rows — a refused attempt has no
+/// single aspect, so it records the attempted operation under
+/// this code and never appears with outcome SUCCESS. The
+/// remaining variants are not emitted yet: `audit.read`
+/// (tasks 6-7) and `record.*` (tasks 9-11).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AuditAction {
     // Current vocabulary — auth listeners.
@@ -103,6 +115,7 @@ pub enum AuditAction {
     UserRolesChanged,
     UserPermissionsChanged,
     UserUnitsChanged,
+    UserAccessChanged,
     UserRoleAssignmentCreated,
     UserRoleAssignmentEnded,
     UserPermissionGrantCreated,
@@ -126,7 +139,7 @@ pub enum AuditAction {
 
 impl AuditAction {
     /// Every registered action, in registry order.
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 30] = [
         Self::Login,
         Self::Logout,
         Self::PasswordChange,
@@ -138,6 +151,7 @@ impl AuditAction {
         Self::UserRolesChanged,
         Self::UserPermissionsChanged,
         Self::UserUnitsChanged,
+        Self::UserAccessChanged,
         Self::UserRoleAssignmentCreated,
         Self::UserRoleAssignmentEnded,
         Self::UserPermissionGrantCreated,
@@ -172,6 +186,7 @@ impl AuditAction {
             Self::UserRolesChanged => "user.roles_changed",
             Self::UserPermissionsChanged => "user.permissions_changed",
             Self::UserUnitsChanged => "user.units_changed",
+            Self::UserAccessChanged => "user.access_changed",
             Self::UserRoleAssignmentCreated => "user.role_assignment_created",
             Self::UserRoleAssignmentEnded => "user.role_assignment_ended",
             Self::UserPermissionGrantCreated => "user.permission_grant_created",
@@ -211,6 +226,7 @@ impl AuditAction {
             Self::UserRolesChanged => "تغییر نقش‌های کاربر",
             Self::UserPermissionsChanged => "تغییر مجوزهای مستقیم کاربر",
             Self::UserUnitsChanged => "تغییر عضویت واحدی کاربر",
+            Self::UserAccessChanged => "ویرایش دسترسی کاربر",
             Self::UserRoleAssignmentCreated => "انتساب نقش به کاربر",
             Self::UserRoleAssignmentEnded => "پایان انتساب نقش کاربر",
             Self::UserPermissionGrantCreated => "اعطای مجوز مستقیم به کاربر",
@@ -288,6 +304,17 @@ impl AuthorityContext {
 
     fn system_origin(origin: &'static str) -> Self {
         Self::SystemOrigin(origin.to_string())
+    }
+
+    /// The authority is an internal system rule rather than a
+    /// role/permission the actor holds — for the self-service
+    /// identity events (login, logout, own password change),
+    /// where being the authenticated account owner is the
+    /// whole authority. `origin` is a compile-time literal,
+    /// like the system/service actor origins, so it cannot be
+    /// client input.
+    pub fn system(origin: &'static str) -> Self {
+        Self::system_origin(origin)
     }
 
     /// A role/permission name as stored in the database:
@@ -456,6 +483,13 @@ const ALLOWED_FIELDS: &[&str] = &[
     "unit_memberships",
     "unit_id",
     "is_primary",
+    // DENIED events (task 5): the coarse refusal category and
+    // the surface, never the submitted identifier or content.
+    // `reason_category` values are a closed internal set
+    // (`invalid_credentials`, `locked_out`, `forbidden`);
+    // `surface` is `web` or `api`.
+    "reason_category",
+    "surface",
     // Record envelope (tasks 9-11): ids, status, version only.
     "status",
     "version",
@@ -816,8 +850,10 @@ mod tests {
         ] {
             assert!(AuditAction::from_code(code).is_ok(), "{code}");
         }
-        // New in this task, grouped dotted format.
+        // New codes, grouped dotted format (`user.access_changed`
+        // added in task 5 for the DENIED full-sync edit).
         for code in [
+            "user.access_changed",
             "identity.login_failed",
             "audit.read",
             "record.created",

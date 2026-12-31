@@ -64,7 +64,7 @@ use laravel::validation::ValidRequest;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use crate::events::{LoginLockout, UserLoggedIn, UserLoggedOut};
+use crate::events::{LoginFailed, LoginLockout, UserLoggedIn, UserLoggedOut};
 use crate::http::handlers::auth::{
     DUMMY_PASSWORD_HASH, NationalCode, change_password_limit, change_password_throttle_key,
 };
@@ -171,8 +171,9 @@ pub async fn login(form: ValidRequest<ApiLogin>) -> laravel::Result<Json<serde_j
     let ip_key = format!("api-login:ip:{}", form.request().ip_network());
     let account_key = format!("api-login:account:{n_code}");
 
-    check_login_limit(&ip_key, ip, false).await?;
-    check_login_limit(&account_key, ip, true).await?;
+    let user_agent = form.request().header("user-agent").map(str::to_string);
+    check_login_limit(&ip_key, ip, false, user_agent.clone()).await?;
+    check_login_limit(&account_key, ip, true, user_agent.clone()).await?;
 
     let user = User::query().filter(User::n_code.eq(&n_code)).first().await?;
 
@@ -193,6 +194,20 @@ pub async fn login(form: ValidRequest<ApiLogin>) -> laravel::Result<Json<serde_j
     let Some(user) = user.filter(|user| password_matches && user.deleted_at.is_none()) else {
         rate_limit::hit(&ip_key, API_LOGIN_LIMIT).await?;
         rate_limit::hit(&account_key, API_LOGIN_LIMIT).await?;
+        // One DENIED `identity.login_failed` audit row (task 5,
+        // plan gap 2), with no national code, no password and
+        // no account attribution. A failing listener is
+        // reported, never propagated: the 401 below is
+        // identical for a wrong password, an unknown code and
+        // a soft-deleted account, audit failure or not.
+        let failed = LoginFailed {
+            ip,
+            user_agent,
+            surface: "api",
+        };
+        if let Err(error) = failed.dispatch().await {
+            laravel::report(error);
+        }
         return Err(ApiError::invalid_credentials().into_error());
     };
 
@@ -3244,7 +3259,12 @@ pub async fn tickets_target_units(
 /// Refuse the attempt with a 429 when an API login budget is
 /// exhausted, firing the same lockout event as the web login. A
 /// failing listener must not turn the lockout into a 500.
-async fn check_login_limit(key: &str, ip: IpAddr, account_limited: bool) -> laravel::Result<()> {
+async fn check_login_limit(
+    key: &str,
+    ip: IpAddr,
+    account_limited: bool,
+    user_agent: Option<String>,
+) -> laravel::Result<()> {
     match rate_limit::check(key, API_LOGIN_LIMIT).await? {
         Ok(_) => Ok(()),
         Err(too_many) => {
@@ -3253,6 +3273,8 @@ async fn check_login_limit(key: &str, ip: IpAddr, account_limited: bool) -> lara
                 ip,
                 account_limited,
                 retry_after_secs,
+                user_agent,
+                surface: "api",
             };
             if let Err(error) = event.dispatch().await {
                 laravel::report(error);

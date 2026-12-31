@@ -200,12 +200,16 @@ async fn permission_id(name: &str) -> laravel::Result<i64> {
     Ok(id.expect("permission is seeded"))
 }
 
+/// SUCCESS rows only: since Records + Audit task 5 of 12 a
+/// refused sensitive mutation also writes a DENIED row
+/// (pinned in `tests/audit_migration.rs`); this helper counts
+/// the successful-mutation trail it always counted.
 async fn audit_count(activity_type: &str) -> laravel::Result<usize> {
     Ok(ActivityLog::query()
         .get()
         .await?
         .into_iter()
-        .filter(|row| row.activity_type == activity_type)
+        .filter(|row| row.activity_type == activity_type && row.outcome == "SUCCESS")
         .count())
 }
 
