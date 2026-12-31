@@ -2129,7 +2129,7 @@ on local Postgres (35 tables). Freeze on 0.7 until Records +
 Audit planning ends; any move to 1.0 needs Hiroshi's separate
 decision.
 
-## Records + Audit section (tasks 1-7 of 12 done; tickets paused)
+## Records + Audit section (tasks 1-8 of 12 done; tickets paused)
 
 Task 1 of 12 done 2026-12-30: contracts-first OpenAPI + vocabulary,
 no handler and no external behavior change beyond minting the new
@@ -2833,3 +2833,66 @@ labels, old/new read masking); 420 tests green, clippy/fmt/
 frontend clean, PLANNED exactly 9, Laravel Rust frozen at
 0.7. Next: 8/12 records schema, 9-11 records, 12 phase
 close. Tickets stay paused; no tickets files.
+
+Task 8 of 12 done 2027-01-01: Record core schema + ownership /
+assignment history tables, schema and models only — no
+handler, route or DTO, no `contracts/openapi.yaml` change,
+PLANNED stays exactly 9 and the records routes still answer
+404 (create/list/show task 9, writes task 10, history
+task 11). Forward migration `000015` creates `records` with
+the section-3 concepts as independent columns: `type` CHECK
+only `general` (default `general`; future types widen the
+CHECK with their own forward migration — explicit gap),
+`title` NOT NULL, nullable `description`, `status`
+`active|archived` (default `active`), bigint `version`
+default 1 CHECK >= 1 (task-10 `If-Match`), `creator_user_id`
+NOT NULL FK RESTRICT (Creator is historical and immutable),
+`owner_type` `user|unit` + `owner_id` NOT NULL with no FK —
+the owner is polymorphic and its referential integrity is
+validated in the service layer of tasks 9/10 (explicit gap,
+pinned in tests: the database alone accepts a dangling owner
+id), nullable `recording_unit_id` / `subject_unit_id` FKs to
+`units` RESTRICT (independent concepts, neither silently
+rewritten), nullable `assignee_user_id` / `archived_by` SET
+NULL, nullable `archived_at` with the consistency CHECK
+(archived exactly when `archived_at` is set; `archived_by`
+may be NULL on an archived record after that account is
+hard-deleted), timestamps, and the scope indexes (recording
+unit, subject unit, (owner_type, owner_id), creator,
+assignee, (status, created_at)). `record_ownership_history`
+(from-owner pair nullable for the initial row at creation,
+to-owner pair NOT NULL with the owner-type CHECK,
+`changed_by_user_id` NOT NULL RESTRICT, nullable `reason`,
+`created_at` only) and `record_assignment_history` (nullable
+from/to assignee FKs RESTRICT so the historical id survives,
+same actor/reason/created_at shape) both index
+(record_id, created_at), reference `records` RESTRICT, and
+are append-only at the database level — BEFORE UPDATE OR
+DELETE triggers rejecting every rewrite, the `000014`
+`activity_logs` pattern. Collaborator has no table in this
+phase (explicit plan deferral until Workflow/Files).
+Models `Record` / `RecordOwnershipHistory` /
+`RecordAssignmentHistory` in `src/models/record.rs` with
+relations (creator, recording/subject unit, assignee,
+`archived_by_user` — the relation cannot share the
+`archived_by` column name — both histories, history record /
+changed_by / from/to assignee), constants
+(`TYPE_GENERAL`, `STATUSES`, `OWNER_TYPES`), `is_archived()`
+and factories (real creator via `for_(Record::creator, ..)`;
+the polymorphic owner pair is a documented `owner_id: 0`
+placeholder callers override). Fresh migration (16
+migrations) and upgrade over existing data (rewound to the
+pre-`000015` state with sample rows; only `000015` ran, data
+preserved) both proven on local Postgres, schema inspected
+with psql. Tests: 7 new in `tests/records_schema.rs`
+(defaults + relations round-trip incl. factory, CHECK
+rejections on record and history owner types, archived
+consistency both ways, invalid FKs + RESTRICT deletes +
+dangling-owner gap, SET NULL assignee/archived_by,
+append-only UPDATE+DELETE on both histories, schema
+inspection of columns/FK delete rules/CHECKs/indexes/
+triggers/no-collaborator-table); 427 tests green,
+clippy/fmt/frontend clean, PLANNED exactly 9, Laravel Rust
+frozen at 0.7. Next: 9/12 records create/list/show, 10-11
+records writes/history, 12 phase close. Tickets stay paused;
+no tickets files.

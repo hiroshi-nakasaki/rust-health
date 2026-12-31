@@ -6,6 +6,7 @@ mod idempotency_key;
 mod notification_outbox;
 mod person;
 mod radif;
+mod record;
 mod region;
 mod semat;
 mod tahsil;
@@ -24,6 +25,10 @@ pub use idempotency_key::{IdempotencyKey, IdempotencyKeyFactory};
 pub use notification_outbox::{NotificationOutbox, NotificationOutboxFactory};
 pub use person::{Person, PersonFactory, PersonPolicy};
 pub use radif::{Radif, RadifFactory};
+pub use record::{
+    Record, RecordAssignmentHistory, RecordAssignmentHistoryFactory, RecordFactory, RecordOwnershipHistory,
+    RecordOwnershipHistoryFactory,
+};
 pub use region::{Region, RegionFactory};
 pub use semat::{Semat, SematFactory};
 pub use tahsil::{Tahsil, TahsilFactory};
