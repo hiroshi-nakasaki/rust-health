@@ -10,7 +10,7 @@ mod request_id;
 use laravel::http::{Next, middleware};
 use laravel::prelude::*;
 
-pub use api_access::require_api_access;
+pub use api_access::{require_api_access, require_audit_access};
 pub use api_logout::{authenticate_api_logout, require_api_logout_csrf};
 pub use api_rate_limit::require_api_rate_limit;
 pub use audit_denied::audit_denied_admin_mutations;

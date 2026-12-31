@@ -84,6 +84,7 @@ pub fn activity_type_label(activity_type: &str) -> &str {
     match activity_type {
         "login" => "ورود به سیستم",
         "identity.login_failed" => "ورود ناموفق",
+        "audit.read" => "مشاهده سوابق حسابرسی",
         "logout" => "خروج از سیستم",
         "password_change" => "تغییر رمز عبور",
         "user.created" => "ساخت حساب کاربری",

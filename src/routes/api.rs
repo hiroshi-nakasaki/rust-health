@@ -7,7 +7,7 @@ use serde_json::json;
 use crate::http::handlers::{api, api_roles};
 use crate::http::middleware::{
     audit_denied_admin_mutations, authenticate_api_logout, require_api_access, require_api_logout_csrf,
-    require_api_rate_limit, require_password_changed,
+    require_api_rate_limit, require_audit_access, require_password_changed,
 };
 use crate::support::api_tokens::{
     ApiTokenGuard, PERSONS_READ, ROLES_READ, ROLES_WRITE, TICKETS_WRITE, UNITS_READ, USERS_READ, USERS_WRITE,
@@ -233,6 +233,20 @@ pub fn routes(route: &mut Router) {
                         route
                             .get("/activity-log", api_roles::activity_log_index)
                             .middleware(require_api_access(USERS_READ, &["manage_users"]));
+                        // Records + Audit task 6 of 12: the
+                        // general audit read pair behind the
+                        // independent audit gate (`audit:read`
+                        // + fresh `view_audit`, refusal `403
+                        // AUDIT_ACCESS_DENIED`), in the same
+                        // auth -> rate limit -> must-change ->
+                        // gate order. Read-only: no edit or
+                        // delete route exists for audit events.
+                        route
+                            .get("/audit-events", api_roles::audit_events_index)
+                            .middleware(require_audit_access);
+                        route
+                            .get("/audit-events/{id}", api_roles::audit_events_show)
+                            .middleware(require_audit_access);
                         route
                             .get("/tickets/meta", api::tickets_meta)
                             .middleware(require_api_access(TICKETS_WRITE, &["create_ticket"]));

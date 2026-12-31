@@ -44,9 +44,11 @@ use crate::http::handlers::api::{
 };
 use crate::models::{IdempotencyKey, User};
 use crate::support::activity_log::{self, ActivityLogFilters};
-use crate::support::api_error::ApiError;
-use crate::support::authorization;
+use crate::support::api_error::{ApiError, ApiErrorCode};
+use crate::support::audit_events::{self, AuditEventFilters, AuditReadKind};
+use crate::support::audit_writer::AuditAction;
 use crate::support::user_role_management::{self, PermissionInput, RoleInput, StepUpAction};
+use crate::support::{authorization, request_id};
 
 // ---------------------------------------------------------------------
 // DTOs and row loading. Explicit DTOs, exactly the contracted
@@ -1516,4 +1518,250 @@ pub async fn activity_log_index(
     let mut body = pagination_json(&page, json!([]));
     body["data"] = json!(page.into_items());
     Ok(Json(body))
+}
+
+// ---------------------------------------------------------------------
+// General audit events (Records + Audit task 6 of 12).
+// ---------------------------------------------------------------------
+
+/// The documented query parameters of `GET /api/v1/audit-events`.
+const AUDIT_EVENT_PARAMS: [&str; 11] = [
+    "actor_user_id",
+    "actor_type",
+    "action",
+    "subject_type",
+    "subject_id",
+    "outcome",
+    "request_id",
+    "from",
+    "to",
+    "page",
+    "per_page",
+];
+
+/// Strict query of `GET /api/v1/audit-events`: exactly the
+/// documented parameters, each validated against the contract
+/// (`contracts/openapi.yaml` `listAuditEvents`). An invalid
+/// filter is 422 `AUDIT_FILTER_INVALID` naming the field and
+/// an invalid `page`/`per_page` (default 20, cap 100) is 422
+/// `VALIDATION_FAILED` like every list — never a silent clamp
+/// or fallback. Recorded strictness beyond the spec's letter,
+/// fail-closed for a sensitive search: an unknown parameter
+/// (a typo must not silently widen the search) and a
+/// duplicated parameter are filter errors naming the
+/// parameter, `action` must be a registered audit action code,
+/// `subject_type` one of the known subject vocabulary
+/// (`User`/`Role`/`Permission`/`Record`), `subject_id`
+/// requires `subject_type`, `request_id` must pass the shared
+/// correlation-id format rule, and an inverted `from`/`to`
+/// range names both fields. When filter and pagination
+/// errors coincide, the answer is `AUDIT_FILTER_INVALID` and
+/// `errors` names every invalid field.
+fn parse_audit_events_query(request: &Request) -> Result<(AuditEventFilters, u64), ApiError> {
+    let params = query_params(request);
+    let mut filter_errors: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut pagination_errors: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+    // Unknown and duplicated parameters (the raw query, since
+    // `query_params` keeps only the last value).
+    if let Some(query) = request.uri().query() {
+        let mut seen: Vec<String> = Vec::new();
+        for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+            let key = pair.split_once('=').map_or(pair, |(key, _)| key).to_string();
+            if seen.contains(&key) {
+                push_invalid(&mut filter_errors, &key);
+            } else {
+                seen.push(key);
+            }
+        }
+    }
+    for key in params.keys() {
+        if !AUDIT_EVENT_PARAMS.contains(&key.as_str()) {
+            push_invalid(&mut filter_errors, key);
+        }
+    }
+
+    if let Some(page) = params.get("page")
+        && page
+            .parse::<u64>()
+            .map_or(true, |page| page == 0 || page > u64::from(u32::MAX))
+    {
+        push_invalid(&mut pagination_errors, "page");
+    }
+    let per_page = match params.get("per_page") {
+        None => 20,
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(value) if (1..=100).contains(&value) => value,
+            _ => {
+                push_invalid(&mut pagination_errors, "per_page");
+                20
+            }
+        },
+    };
+
+    let id_filter = |field: &str, errors: &mut BTreeMap<String, Vec<String>>| match params.get(field) {
+        None => None,
+        Some(raw) => match raw.parse::<i64>() {
+            Ok(value) if value > 0 => Some(value),
+            _ => {
+                push_invalid(errors, field);
+                None
+            }
+        },
+    };
+    let actor_user_id = id_filter("actor_user_id", &mut filter_errors);
+    let subject_id = id_filter("subject_id", &mut filter_errors);
+    if params.contains_key("subject_id") && !params.contains_key("subject_type") {
+        push_invalid(&mut filter_errors, "subject_id");
+    }
+
+    let enum_filter =
+        |field: &str, allowed: &[&str], errors: &mut BTreeMap<String, Vec<String>>| match params.get(field) {
+            None => None,
+            Some(raw) if allowed.contains(&raw.as_str()) => Some(raw.clone()),
+            Some(_) => {
+                push_invalid(errors, field);
+                None
+            }
+        };
+    let actor_type = enum_filter("actor_type", &["user", "system", "service"], &mut filter_errors);
+    let subject_type = enum_filter(
+        "subject_type",
+        &["User", "Role", "Permission", "Record"],
+        &mut filter_errors,
+    );
+    let outcome = enum_filter("outcome", &["SUCCESS", "DENIED", "FAILURE"], &mut filter_errors);
+
+    let action = match params.get("action") {
+        None => None,
+        Some(raw) if AuditAction::from_code(raw).is_ok() => Some(raw.clone()),
+        Some(_) => {
+            push_invalid(&mut filter_errors, "action");
+            None
+        }
+    };
+    let request_id_filter = match params.get("request_id") {
+        None => None,
+        Some(raw) if request_id::is_valid(raw) => Some(raw.clone()),
+        Some(_) => {
+            push_invalid(&mut filter_errors, "request_id");
+            None
+        }
+    };
+
+    let instant = |field: &str, errors: &mut BTreeMap<String, Vec<String>>| match params.get(field) {
+        None => None,
+        Some(raw) => match raw.parse::<Timestamp>() {
+            Ok(value) => Some(value),
+            Err(_) => {
+                push_invalid(errors, field);
+                None
+            }
+        },
+    };
+    let from = instant("from", &mut filter_errors);
+    let to = instant("to", &mut filter_errors);
+    if let (Some(from), Some(to)) = (from, to)
+        && from > to
+    {
+        push_invalid(&mut filter_errors, "from");
+        push_invalid(&mut filter_errors, "to");
+    }
+
+    if !filter_errors.is_empty() {
+        filter_errors.extend(pagination_errors);
+        Err(ApiError::audit_filter_invalid(filter_errors))
+    } else if !pagination_errors.is_empty() {
+        Err(ApiError::validation(pagination_errors))
+    } else {
+        Ok((
+            AuditEventFilters {
+                actor_user_id,
+                actor_type,
+                action,
+                subject_type,
+                subject_id,
+                outcome,
+                request_id: request_id_filter,
+                from,
+                to,
+            },
+            per_page,
+        ))
+    }
+}
+
+/// Record a successful audit read, fail-closed: a failed
+/// `audit.read` write answers 500 `SERVER_ERROR` and the
+/// handler returns no data (see `support::audit_events`).
+async fn record_audit_read(
+    user: &User,
+    request: &Request,
+    kind: AuditReadKind,
+    event_id: Option<i64>,
+    result_count: u64,
+) -> laravel::Result<()> {
+    let context = audit_context(request);
+    if let Err(error) = audit_events::record_read(
+        user,
+        kind,
+        event_id,
+        result_count,
+        context.ip_address,
+        context.user_agent,
+    )
+    .await
+    {
+        laravel::report(error);
+        return Err(ApiError::new(ApiErrorCode::ServerError).into_error());
+    }
+    Ok(())
+}
+
+/// `GET /api/v1/audit-events` — one page of general audit
+/// events, newest first, behind the independent audit gate
+/// (`audit:read` + fresh `view_audit`, `403
+/// AUDIT_ACCESS_DENIED`; the route middleware) inside the
+/// task-9 order auth -> rate limit -> must-change -> gate.
+/// Visibility is the write-time snapshot narrowed by the
+/// current/final owner (`support::audit_events`), fail-closed
+/// with no admin shortcut; filters only narrow that set. A
+/// successful read writes exactly one `audit.read` row
+/// before answering; a refused read (403/422) writes none.
+/// Read-only: no edit or delete operation exists.
+pub async fn audit_events_index(
+    Authenticated(user): Authenticated<User>,
+    request: Request,
+) -> laravel::Result<Json<serde_json::Value>> {
+    let (filters, per_page) = match parse_audit_events_query(&request) {
+        Ok(parsed) => parsed,
+        Err(error) => return Err(error.into_error()),
+    };
+    let page = audit_events::scoped_page(&user, &filters, per_page).await?;
+    let mut body = pagination_json(&page, json!([]));
+    let events = page.into_items();
+    record_audit_read(&user, &request, AuditReadKind::List, None, events.len() as u64).await?;
+    body["data"] = json!(events);
+    Ok(Json(body))
+}
+
+/// `GET /api/v1/audit-events/{id}` — one audit event behind
+/// the same gate and visibility rule as the list. Missing,
+/// out-of-scope and non-numeric ids are the identical `404
+/// AUDIT_EVENT_NOT_FOUND`, so existence never leaks; a
+/// successful read writes exactly one `audit.read` row, a
+/// 404 writes none.
+pub async fn audit_events_show(
+    Params(id): Params<String>,
+    Authenticated(user): Authenticated<User>,
+    request: Request,
+) -> laravel::Result<Json<serde_json::Value>> {
+    let Some(id) = parse_user_id(&id) else {
+        return Err(ApiError::audit_event_not_found().into_error());
+    };
+    let Some(event) = audit_events::scoped_one(&user, id).await? else {
+        return Err(ApiError::audit_event_not_found().into_error());
+    };
+    record_audit_read(&user, &request, AuditReadKind::Detail, Some(id), 1).await?;
+    Ok(Json(json!({ "data": event })))
 }

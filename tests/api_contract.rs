@@ -31,8 +31,9 @@ use serde_yaml_ng::Value;
 // pattern opens the next phase — exactly 11 planned operations
 // (audit-events read, the general record envelope and its
 // history), each naming the task that implements it (6/12,
-// 9/12, 10/12, 11/12). No handler exists yet, so every one
-// still answers the unknown-route 404 envelope.
+// 9/12, 10/12, 11/12). Task 6 of 12 implements the audit
+// read pair, leaving exactly 9 planned record operations,
+// each still answering the unknown-route 404 envelope.
 // Except for the planned-404 probe, no database is needed: the
 // route table comes from the built application, the mapping from
 // `ABILITY_PERMISSIONS` (the table `api_token_abilities` reads),
@@ -55,11 +56,11 @@ const TESTING_ONLY_ROUTES: [(&str, &str); 0] = [];
 /// task 2 of 12 and removed them all by task 11 of 12 (the
 /// activity log was last, PLANNED back to 0). Records + Audit
 /// task 1 of 12 reopens the list with exactly its 11
-/// operations; audit export and retention are deferred (plan
+/// operations; task 6 of 12 removes the audit-events pair as
+/// its handlers land, leaving exactly the 9 record
+/// operations. Audit export and retention are deferred (plan
 /// gap 9) and deliberately not planned.
-const PLANNED: [(&str, &str); 11] = [
-    ("get", "/api/v1/audit-events"),
-    ("get", "/api/v1/audit-events/{id}"),
+const PLANNED: [(&str, &str); 9] = [
     ("get", "/api/v1/records"),
     ("post", "/api/v1/records"),
     ("get", "/api/v1/records/{id}"),
@@ -1320,11 +1321,14 @@ fn the_spec_carries_no_examples() {
 
 #[test]
 fn records_audit_planned_contract_is_exact() {
-    // Records + Audit task 1 of 12: exactly the 11 planned
-    // operations, each naming its implementation task and its
-    // exact gate, and nothing else planned. Audit export and
-    // retention are deferred (plan gap 9), so no export path may
-    // appear even as PLANNED.
+    // Records + Audit task 1 of 12 documented exactly 11
+    // planned operations; task 6 of 12 implemented the
+    // audit-events pair (pinned separately below), so exactly
+    // the 9 record operations remain planned, each naming its
+    // implementation task and its exact gate, and nothing else
+    // is planned. Audit export and retention are deferred
+    // (plan gap 9), so no export path may appear even as
+    // PLANNED.
     let spec = spec();
     type PlannedGate = (
         &'static str,
@@ -1333,15 +1337,7 @@ fn records_audit_planned_contract_is_exact() {
         &'static [&'static str],
         &'static [&'static str],
     );
-    let expected: [PlannedGate; 11] = [
-        ("get", "/api/v1/audit-events", "6/12", &["audit:read"], &["view_audit"]),
-        (
-            "get",
-            "/api/v1/audit-events/{id}",
-            "6/12",
-            &["audit:read"],
-            &["view_audit"],
-        ),
+    let expected: [PlannedGate; 9] = [
         ("get", "/api/v1/records", "9/12", &["records:read"], &["manage_records"]),
         (
             "post",
@@ -1446,8 +1442,6 @@ fn records_audit_planned_contract_is_exact() {
             .unwrap_or_default();
         let text = format!("{operation_description} {descriptions}");
         for code in match (method.as_str(), path.as_str()) {
-            ("get", "/api/v1/audit-events") => &["AUDIT_ACCESS_DENIED", "AUDIT_FILTER_INVALID"][..],
-            ("get", "/api/v1/audit-events/{id}") => &["AUDIT_ACCESS_DENIED", "AUDIT_EVENT_NOT_FOUND"][..],
             ("post", "/api/v1/records") => &["RELATED_UNIT_OUT_OF_SCOPE", "RECORD_SCOPE_REQUIRED"][..],
             ("patch", "/api/v1/records/{id}") => {
                 &["RECORD_NOT_FOUND", "RECORD_VERSION_CONFLICT", "RECORD_ARCHIVED"][..]
@@ -1464,7 +1458,7 @@ fn records_audit_planned_contract_is_exact() {
             assert!(text.contains(code), "{method} {path} documents {code}");
         }
     }
-    assert_eq!(seen, 11, "exactly the 11 Records + Audit operations are planned");
+    assert_eq!(seen, 9, "exactly the 9 record operations remain planned");
 
     // The planned DTOs carry no secret-shaped field at all: no
     // password, token or national code property on Record or
@@ -1485,4 +1479,68 @@ fn records_audit_planned_contract_is_exact() {
     // The one reference record type of this phase.
     let record_type = required(required(schema(&spec, "Record"), "properties"), "type");
     assert_eq!(string_list(required(record_type, "enum")), ["general"]);
+}
+
+#[test]
+fn audit_events_read_contract_is_implemented_exactly() {
+    // Records + Audit task 6 of 12: the audit read pair left
+    // PLANNED (11 -> 9) with its handlers. Both operations
+    // keep the exact independent gate (`audit:read` +
+    // `view_audit`), document their reachable refusals with
+    // the audit codes, and carry no planned markers; no
+    // update/delete operation for audit events exists
+    // (append-only, audit v1.3 section 7).
+    let spec = spec();
+    let mut seen = 0;
+    for (method, path, operation) in operations(&spec) {
+        if path == "/api/v1/audit-events" || path == "/api/v1/audit-events/{id}" {
+            assert_eq!(method, "get", "{path} is read-only");
+            seen += 1;
+            assert!(
+                get(&operation, "x-planned").is_none() && get(&operation, "x-implementation-task").is_none(),
+                "{method} {path} carries no planned markers"
+            );
+            assert_eq!(
+                string_list(required(&operation, "x-required-abilities")),
+                ["audit:read".to_string()],
+                "{method} {path} abilities"
+            );
+            assert_eq!(
+                string_list(required(&operation, "x-required-permissions")),
+                ["view_audit".to_string()],
+                "{method} {path} permissions"
+            );
+            let responses = required(&operation, "responses");
+            for status in ["200", "401", "403", "429"] {
+                assert!(get(responses, status).is_some(), "{method} {path} documents {status}");
+            }
+            let descriptions: String = responses
+                .as_mapping()
+                .expect("responses is a mapping")
+                .values()
+                .filter_map(|response| get(response, "description").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let text = format!(
+                "{} {descriptions}",
+                get(&operation, "description")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+            );
+            for code in if path == "/api/v1/audit-events" {
+                &["AUDIT_ACCESS_DENIED", "AUDIT_FILTER_INVALID", "VALIDATION_FAILED"][..]
+            } else {
+                &["AUDIT_ACCESS_DENIED", "AUDIT_EVENT_NOT_FOUND"][..]
+            } {
+                assert!(text.contains(code), "{method} {path} documents {code}");
+            }
+            if path == "/api/v1/audit-events" {
+                assert!(get(responses, "422").is_some(), "{method} {path} documents 422");
+                assert!(get(responses, "404").is_none(), "the list never answers 404");
+            } else {
+                assert!(get(responses, "404").is_some(), "{method} {path} documents 404");
+            }
+        }
+    }
+    assert_eq!(seen, 2, "exactly the audit-events list/show pair");
 }

@@ -15,10 +15,15 @@
 //! `activity_logs` anywhere else and the database-default
 //! `visibility = 'hidden'` interim period is over: every new
 //! row carries the normalized actor/outcome/authority/changes
-//! and the real write-time visibility snapshot. The DTO
-//! (`ActivityLogEntry`), `GET /api/v1/activity-log` and the
-//! web `/admin/activity-log` read paths are untouched, and
-//! PLANNED stays exactly 11.
+//! and the real write-time visibility snapshot. Task 6 of 12
+//! adds the general audit read API (`GET /api/v1/audit-events`
+//! and `/{id}`, `support::audit_events`), whose successful
+//! reads write exactly one `audit.read` row through this
+//! writer, and the read-side re-masking helpers
+//! ([`mask_changes_for_read`], [`mask_authority_for_read`]) so
+//! a legacy or directly-inserted row can never leak a secret
+//! through the DTO even though every production write is
+//! already sanitized here. PLANNED drops from 11 to 9.
 //!
 //! Atomicity and fail-closed behavior (audit contract section
 //! 7): [`write`] opens no transaction and no separate
@@ -97,9 +102,11 @@ fn refuse<T>(error: AuditWriteError) -> laravel::Result<T> {
 /// `user.roles_changed` / `user.permissions_changed` /
 /// `user.units_changed` rows — a refused attempt has no
 /// single aspect, so it records the attempted operation under
-/// this code and never appears with outcome SUCCESS. The
-/// remaining variants are not emitted yet: `audit.read`
-/// (tasks 6-7) and `record.*` (tasks 9-11).
+/// this code and never appears with outcome SUCCESS.
+/// `audit.read` is emitted since task 6 (one row per
+/// successful `GET /api/v1/audit-events` list/detail read;
+/// task 7 extends it to the legacy/web reads). The remaining
+/// variants are not emitted yet: `record.*` (tasks 9-11).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AuditAction {
     // Current vocabulary — auth listeners.
@@ -490,6 +497,13 @@ const ALLOWED_FIELDS: &[&str] = &[
     // `surface` is `web` or `api`.
     "reason_category",
     "surface",
+    // Audit read (task 6): which read surface answered
+    // (`list` | `detail`), how many events it returned, and
+    // for a detail read the event id that was read. Never
+    // the filter values or the returned content.
+    "read_kind",
+    "result_count",
+    "audit_event_id",
     // Record envelope (tasks 9-11): ids, status, version only.
     "status",
     "version",
@@ -608,6 +622,78 @@ fn normalize_changes(old_values: &Value, new_values: &Value) -> Result<(Value, V
         })
         .collect();
     Ok((Value::Object(old), Value::Object(new), Value::Array(changes)))
+}
+
+/// Re-mask a stored `changes` value for the read DTO (task 6
+/// of 12). Production rows are already sanitized at write
+/// time, but a legacy or directly-inserted row must not be
+/// able to leak a secret, token, password or full national
+/// code through `GET /api/v1/audit-events`: only well-formed
+/// `{field, before, after}` entries whose field is allowlisted
+/// and not sensitive survive, and both sides are sanitized
+/// again at every depth with the same rules as the writer.
+/// Anything malformed (not an array, a non-object entry, a
+/// missing/non-string field) is dropped, never passed
+/// through; a missing side reads as `null`, exactly like the
+/// stored shape.
+pub fn mask_changes_for_read(changes: &Value) -> Value {
+    let Some(entries) = changes.as_array() else {
+        return Value::Array(Vec::new());
+    };
+    Value::Array(
+        entries
+            .iter()
+            .filter_map(|entry| {
+                let object = entry.as_object()?;
+                let field = object.get("field")?.as_str()?;
+                if !ALLOWED_FIELDS.contains(&field) || is_sensitive_key(field) {
+                    return None;
+                }
+                let side = |key: &str| match object.get(key) {
+                    Some(value) => sanitize(value),
+                    None => Value::Null,
+                };
+                // A boolean-only field keeps only booleans on
+                // read too, so content smuggled under a
+                // presence/flag key never leaves.
+                let side = |key: &str| {
+                    let value = side(key);
+                    if BOOLEAN_FIELDS.contains(&field) && !value.is_boolean() && !value.is_null() {
+                        Value::Null
+                    } else {
+                        value
+                    }
+                };
+                Some(json!({
+                    "field": field,
+                    "before": side("before"),
+                    "after": side("after"),
+                }))
+            })
+            .collect(),
+    )
+}
+
+/// Re-mask a stored `authority_context` for the read DTO
+/// (task 6 of 12): only the writer's own
+/// `{"type": "role|permission|system", "reference": name}`
+/// shape survives, with the reference judged by the same
+/// format rule as at write time. Anything else — extra keys,
+/// a free-form object, a malformed reference — reads as
+/// `null` (the legacy-row value), never as stored, so no
+/// secret can ride out through this field.
+pub fn mask_authority_for_read(authority: Option<&Value>) -> Option<Value> {
+    let object = authority?.as_object()?;
+    if object.len() != 2 {
+        return None;
+    }
+    let kind = object.get("type")?.as_str()?;
+    if !matches!(kind, "role" | "permission" | "system") {
+        return None;
+    }
+    let reference = object.get("reference")?.as_str()?;
+    AuthorityContext::validated(reference).ok()?;
+    Some(json!({ "type": kind, "reference": reference }))
 }
 
 /// One event to write. Built only through this builder: the
@@ -1010,6 +1096,65 @@ mod tests {
         let service = AuditActor::service("integration.import");
         assert_eq!(service.actor_type(), "service");
         assert_eq!(service.user_id(), None);
+    }
+
+    #[test]
+    fn read_masking_drops_sensitive_and_malformed_changes() {
+        // Task 6 of 12: a legacy/direct row cannot leak
+        // through the audit read DTO.
+        let stored = json!([
+            { "field": "name", "before": "before_name", "after": "after_name" },
+            { "field": "password", "before": "old-secret", "after": "new-secret" },
+            { "field": "n_code", "before": null, "after": "0012345678" },
+            { "field": "unit_memberships", "before": [],
+              "after": [{ "unit_id": 3, "token": "abc", "email": "a@example.com" }] },
+            { "field": "must_change_password", "before": "hunter2", "after": true },
+            { "field": "title", "before": null, "after": "free text" },
+            { "before": 1, "after": 2 },
+            "not-an-object",
+            { "field": "active", "after": false },
+        ]);
+        let masked = mask_changes_for_read(&stored);
+        assert_eq!(
+            masked,
+            json!([
+                { "field": "name", "before": "before_name", "after": "after_name" },
+                { "field": "unit_memberships", "before": [], "after": [{ "unit_id": 3 }] },
+                { "field": "must_change_password", "before": null, "after": true },
+                { "field": "active", "before": null, "after": false },
+            ])
+        );
+        for leaked in [
+            "old-secret",
+            "new-secret",
+            "0012345678",
+            "abc",
+            "a@example.com",
+            "hunter2",
+            "free text",
+        ] {
+            assert!(!masked.to_string().contains(leaked), "leaked {leaked}");
+        }
+        assert_eq!(mask_changes_for_read(&json!({ "name": "x" })), json!([]));
+        assert_eq!(mask_changes_for_read(&Value::Null), json!([]));
+    }
+
+    #[test]
+    fn read_masking_keeps_only_the_writer_authority_shape() {
+        assert_eq!(
+            mask_authority_for_read(Some(&json!({ "type": "permission", "reference": "view_audit" }))),
+            Some(json!({ "type": "permission", "reference": "view_audit" }))
+        );
+        assert_eq!(mask_authority_for_read(None), None);
+        for bad in [
+            json!({ "type": "permission", "reference": "view_audit", "token": "abc" }),
+            json!({ "type": "delegation", "reference": "x" }),
+            json!({ "type": "role", "reference": "has space" }),
+            json!({ "reference": "view_audit" }),
+            json!("view_audit"),
+        ] {
+            assert_eq!(mask_authority_for_read(Some(&bad)), None, "{bad}");
+        }
     }
 
     #[test]

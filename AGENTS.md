@@ -2129,7 +2129,7 @@ on local Postgres (35 tables). Freeze on 0.7 until Records +
 Audit planning ends; any move to 1.0 needs Hiroshi's separate
 decision.
 
-## Records + Audit section (tasks 1-5 of 12 done; tickets paused)
+## Records + Audit section (tasks 1-6 of 12 done; tickets paused)
 
 Task 1 of 12 done 2026-12-30: contracts-first OpenAPI + vocabulary,
 no handler and no external behavior change beyond minting the new
@@ -2629,3 +2629,114 @@ DENIED rows its 4 refusals write). 405 tests green. Next:
 6/12 audit-events read API, 7/12 activity-log/web
 compatibility + `audit.read`, 8-11 records, 12 phase
 close. Tickets stay paused; no tickets files.
+
+Task 6 of 12 done 2026-12-31: the general audit read API,
+`GET /api/v1/audit-events` + `GET /api/v1/audit-events/{id}`,
+exactly per `contracts/openapi.yaml` (`x-planned` /
+`x-implementation-task` and the contract-test PLANNED entries
+removed from these two operations only, PLANNED 11 -> 9,
+`info.version` 1.3.0 -> 1.4.0; contracts still f4a3254, audit
+v1.3, decision matrix v4.2 — the spec governed over planner
+defaults everywhere and no difference needed recording beyond
+the decisions below). Gate: a dedicated middleware
+`require_audit_access` (`src/http/middleware/api_access.rs`,
+sharing the attenuation-only `gate_passes` check with
+`require_api_access`) requires `audit:read` on the current
+token AND the fresh `view_audit` permission; either half
+alone, and `acting_as` with no current token, refuse
+fail-closed with `403 AUDIT_ACCESS_DENIED` (the audit
+contract's own code, not `AUTH_FORBIDDEN`), inside the
+auth -> rate limit -> must-change -> gate order, so a
+flagged caller still gets `PASSWORD_CHANGE_REQUIRED` first.
+The scoped read lives in `src/support/audit_events.rs`
+(`scoped_page` / `scoped_one` / `record_read`); handlers in
+`src/http/handlers/api_roles.rs` beside the activity log. No
+edit/delete route exists on either path (405).
+
+Visibility (snapshot ceiling + final owner): `global` events
+with a Role/Permission subject are visible to every gate
+holder; `units` events only when `visibility_unit_ids`
+intersects `accessible_unit_ids` (one `json_contains` per
+accessible unit) AND the current/final owner is still in
+scope — a User subject's current units (`persons.u_id` union
+`user_units`, soft-deleted included, precomputed as the set
+of user ids currently in scope) or, for a subject-less
+event, the actor's; Role/Permission subjects have no unit
+owner. `hidden` events, unknown subject types and `Record`
+subjects (rule lands in tasks 8-11) are never visible
+through this API, a `global` row about a user does not widen
+past the unit rule, and there is no admin shortcut (an empty
+scope, admin included, sees the global events only). This is
+the upstream h-dashboard #2473/#2474 reconciliation recorded
+as an explicit gap (contracts records v1.1 / audit v1.3 are
+silent): scope is never resolved from the creation-time
+snapshot alone, the snapshot is a ceiling that never widens
+(a subject who moved INTO the caller's scope after the event
+stays hidden), a subject/actor who moved away, is gone or is
+unit-less has no provable current owner and fails closed.
+Out-of-scope, hidden, missing, non-numeric, zero and negative
+ids are the identical `404 AUDIT_EVENT_NOT_FOUND` body.
+
+Filters are exactly the documented parameters
+(`actor_user_id`, `actor_type`, `action`, `subject_type`,
+`subject_id`, `outcome`, `request_id`, `from`/`to` inclusive
+on `occurred_at`) and only narrow the visible set; newest
+first (`occurred_at` desc, `id` desc), the one pagination
+shape (`data` + `meta` + `links`, `per_page` default 20 cap
+100). Strictness recorded beyond the spec's letter,
+fail-closed for a sensitive search: an invalid filter is
+`422 AUDIT_FILTER_INVALID` naming the field and invalid
+pagination `422 VALIDATION_FAILED`, never a silent clamp or
+fallback; an unknown or duplicated query parameter is a
+filter error naming it (a typo must not silently widen the
+search); `action` must be a registered `AuditAction` code;
+`subject_type` must be `User`/`Role`/`Permission`/`Record`
+and `subject_id` requires it; `request_id` must pass the
+shared correlation-id format rule; an inverted `from`/`to`
+range names both fields; filter + pagination errors together
+answer `AUDIT_FILTER_INVALID` naming every invalid field.
+The DTO is exactly the contract's 15-key `AuditEvent` (the
+snapshot itself is not exposed, `actor_name` from the
+actor's person, null for system/service/gone actors), and
+`changes` + `authority_context` are re-masked on read
+(`audit_writer::mask_changes_for_read` /
+`mask_authority_for_read`, the writer's allowlist and
+sensitive-key rules; a malformed authority reads as null) so
+no secret/token/password/full national code can leave even
+on a legacy or directly-inserted row.
+
+`audit.read` (AUD-09): exactly one row per successful
+list/detail read through the single writer, written after
+the fetch and before the response (its own row is never in
+its own response, no recursion), none for a refused read
+(403 gate / 404 / 422 / 405 — the DENIED middleware does not
+record GETs and this gate records nothing). The row has no
+subject, so the writer snapshots it from the reader's own
+units (`units`, or `hidden` for a unit-less reader — recorded
+but not visible through this API); authority is the
+`view_audit` permission; `changes` carry only `surface=api`,
+`read_kind=list|detail`, `result_count` and, on a detail
+read, `audit_event_id` (three allowlist additions in the
+writer, for `audit.read` only — never filter values or
+returned content); ip/user-agent and the request-id context
+ride along like every writer row. A failed `audit.read`
+write is fail-closed (the backlog default, chosen and
+tested): the handler reports the error and answers `500
+SERVER_ERROR` with no data, list and detail alike. The
+legacy `GET /api/v1/activity-log` and web page are untouched
+(task 7), though `audit.read` rows with an in-scope actor
+now appear there like any subject-less entry (web label
+added). Tests: 4 new integration tests in
+`tests/api_audit_events.rs` (real tokens; gate incl.
+acting_as/must-change ordering, snapshot + final-owner
+visibility matrix incl. moved-away/moved-in/gone/unit-less/
+unknown/Record/hidden/global-user, identical 404s, filters +
+strict 422 matrix, pagination shape, exact DTO + read
+masking with secret scan, exactly-one `audit.read` + none
+for refused + trigger-tested fail-closed write; AUD-02/03/
+06/08/09/10 referenced), 2 read-masking unit tests in the
+writer, 1 contract test pinning the implemented pair; 412
+tests green, clippy/fmt/frontend clean, PLANNED exactly 9,
+Laravel Rust frozen at 0.7. Next: 7/12 activity-log/web
+compatibility, 8-11 records, 12 phase close. Tickets stay
+paused; no tickets files.

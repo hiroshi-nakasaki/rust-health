@@ -1,0 +1,368 @@
+//! Reading the general Audit trail (Records + Audit task 6
+//! of 12) — the scoped query behind `GET /api/v1/audit-events`
+//! and `GET /api/v1/audit-events/{id}` (contracts:
+//! audit-and-event-history v1.3 sections 8, 11 and 13;
+//! `contracts/openapi.yaml` `listAuditEvents` /
+//! `getAuditEvent`). Writing stays with the single Audit
+//! writer (`support::audit_writer`); this module only reads,
+//! plus recording the read itself (`audit.read`, below). The
+//! trail is append-only: no update or delete path exists here
+//! or in any handler.
+//!
+//! Visibility is the write-time snapshot, fail-closed, with
+//! no admin shortcut: `global` events (role/permission
+//! subjects) are visible to every `view_audit` gate holder,
+//! `units` events only when `visibility_unit_ids` intersects
+//! the caller's `accessible_unit_ids`, and `hidden` events
+//! are never visible through this API. An empty scope
+//! therefore sees the global events only.
+//!
+//! Final-owner reconciliation (upstream h-dashboard
+//! #2473/#2474, recorded as an explicit gap — the shared
+//! contracts are silent): scope is never resolved from the
+//! creation-time snapshot alone. The snapshot is a ceiling,
+//! never a widening: a `units` event about a user (or with
+//! no subject, where the actor is the owner the snapshot was
+//! taken from) is visible only when that user's CURRENT
+//! units — the person's `u_id` or a `user_units` membership,
+//! soft-deleted accounts included, the same rule the
+//! snapshot was taken with — also intersect the caller's
+//! accessible units. A subject/actor who is gone or unit-less
+//! has no provable current owner and fails closed, and an
+//! event whose subject later moved INTO the caller's scope
+//! stays invisible because the snapshot never named the
+//! caller's units. Role/permission events have no unit owner
+//! and stay `global`; unknown subject types (including
+//! `Record`, whose rule lands in tasks 8-11) are hidden.
+//!
+//! The DTO is exactly the contract's `AuditEvent` (15 keys);
+//! the visibility snapshot itself is not exposed. `changes`
+//! and `authority_context` are re-masked on read
+//! (`audit_writer::mask_changes_for_read` /
+//! `mask_authority_for_read`) so no secret, token, password
+//! or full national code can leave through this API even on
+//! a legacy or directly-inserted row.
+//!
+//! A successful read is itself audited (audit v1.3 section
+//! 8): exactly one `audit.read` row per successful list or
+//! detail read, written through the single writer after the
+//! page/event is fetched and before the response is
+//! returned, so the read's own row never appears in its own
+//! response and writing it cannot recurse. No row is written
+//! for a refused read (403 gate, 404, 422) — the handler
+//! never reaches the recording step. The row has no subject,
+//! so the writer snapshots it from the reader's own units
+//! (`units`, or `hidden` when the reader has none — a
+//! global-only reader's reads are still recorded, just not
+//! visible through this API); its authority is the
+//! `view_audit` permission and its `changes` carry only the
+//! surface, the read kind, the returned count and, for a
+//! detail read, the event id read — never filter values or
+//! returned content. A failed `audit.read` write is
+//! fail-closed (the recorded default): the read answers 500
+//! `SERVER_ERROR` and returns no data, so a sensitive read
+//! never succeeds without its trail.
+
+use std::collections::BTreeMap;
+
+use laravel::db::{self, col};
+use laravel::pagination::Paginator;
+use laravel::prelude::*;
+use laravel::time::Timestamp;
+use serde::Serialize;
+use serde_json::json;
+
+use crate::models::{Person, Unit, User};
+use crate::support::access;
+use crate::support::audit_writer::{self, AuditAction, AuditActor, AuditEvent, AuditOutcome, AuthorityContext};
+
+/// The filters of `GET /api/v1/audit-events` — exactly the
+/// documented query parameters. The handler parses them
+/// strictly (422 `AUDIT_FILTER_INVALID` on an invalid value,
+/// never a silent fallback); they only narrow the visible
+/// set. `from`/`to` bound `occurred_at`, inclusive.
+#[derive(Debug, Default, Clone)]
+pub struct AuditEventFilters {
+    pub actor_user_id: Option<i64>,
+    pub actor_type: Option<String>,
+    pub action: Option<String>,
+    pub subject_type: Option<String>,
+    pub subject_id: Option<i64>,
+    pub outcome: Option<String>,
+    pub request_id: Option<String>,
+    pub from: Option<Timestamp>,
+    pub to: Option<Timestamp>,
+}
+
+/// One audit event as the API returns it — the contract DTO,
+/// exactly these keys. `actor_name` is the actor person's
+/// name (never a national code), `None` for a system/service
+/// actor or when the actor is gone or has no person row.
+#[derive(Debug, Serialize)]
+pub struct AuditEventDto {
+    pub id: i64,
+    pub occurred_at: Timestamp,
+    pub recorded_at: Timestamp,
+    pub actor_type: String,
+    pub actor_user_id: Option<i64>,
+    pub actor_name: Option<String>,
+    pub action: String,
+    pub subject_type: Option<String>,
+    pub subject_id: Option<i64>,
+    pub outcome: String,
+    pub request_id: Option<String>,
+    pub description: String,
+    pub changes: serde_json::Value,
+    pub authority_context: Option<serde_json::Value>,
+    pub ip_address: Option<String>,
+}
+
+#[derive(db::FromRow)]
+struct AuditEventRow {
+    id: i64,
+    occurred_at: Timestamp,
+    recorded_at: Timestamp,
+    actor_type: String,
+    user_id: Option<i64>,
+    activity_type: String,
+    subject_type: Option<String>,
+    subject_id: Option<i64>,
+    outcome: String,
+    request_id: Option<String>,
+    description: String,
+    changes: serde_json::Value,
+    authority_context: Option<serde_json::Value>,
+    ip_address: Option<String>,
+}
+
+/// The user ids whose CURRENT units intersect the viewer's
+/// accessible units: the person's `u_id` OR a `user_units`
+/// membership inside `accessible_ids`, soft-deleted accounts
+/// included — the final-owner half of the visibility rule
+/// (module docs). Empty when the viewer has no scope.
+async fn current_scoped_user_ids(accessible_ids: &[i64]) -> laravel::Result<Vec<i64>> {
+    if accessible_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut ids: Vec<i64> = User::query()
+        .filter(
+            User::person.exists_where(Person::u_id.is_in(accessible_ids.to_vec()))
+                | User::units.exists_where(Unit::id.is_in(accessible_ids.to_vec())),
+        )
+        .pluck(User::id)
+        .await?;
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(ids)
+}
+
+/// The visibility condition (module docs): the snapshot is
+/// the ceiling and the current/final owner must also be in
+/// scope for a unit-scoped event; `hidden` and unknown
+/// subjects never match. `is_in` / `db::any` on an empty set
+/// match nothing, so an empty scope sees `global` only.
+async fn visibility_condition(viewer: &User) -> laravel::Result<db::Condition> {
+    let accessible_ids = access::accessible_unit_ids(viewer).await?;
+    let current_user_ids = current_scoped_user_ids(&accessible_ids).await?;
+
+    // Snapshot half: `visibility_unit_ids` intersects the
+    // accessible units (one `json_contains` per unit).
+    let snapshot_intersects = db::any(
+        accessible_ids
+            .iter()
+            .map(|unit_id| col("visibility_unit_ids").json_contains(*unit_id)),
+    );
+    // Final-owner half for a `units` event: a user subject
+    // (or the actor of a subject-less event) currently in
+    // scope; role/permission subjects have no unit owner.
+    let current_owner_in_scope = (col("subject_type").eq("User") & col("subject_id").is_in(current_user_ids.clone()))
+        | (col("subject_type").is_null() & col("user_id").is_in(current_user_ids))
+        | col("subject_type").is_in(["Role", "Permission"]);
+
+    Ok(
+        (col("visibility").eq("global") & col("subject_type").is_in(["Role", "Permission"]))
+            | (col("visibility").eq("units") & snapshot_intersects & current_owner_in_scope),
+    )
+}
+
+fn select_columns() -> [db::Selection; 14] {
+    [
+        col("id").alias("id"),
+        col("occurred_at").alias("occurred_at"),
+        col("recorded_at").alias("recorded_at"),
+        col("actor_type").alias("actor_type"),
+        col("user_id").alias("user_id"),
+        col("type").alias("activity_type"),
+        col("subject_type").alias("subject_type"),
+        col("subject_id").alias("subject_id"),
+        col("outcome").alias("outcome"),
+        col("request_id").alias("request_id"),
+        col("description").alias("description"),
+        col("changes").alias("changes"),
+        col("authority_context").alias("authority_context"),
+        col("ip_address").alias("ip_address"),
+    ]
+}
+
+/// Rows to DTOs, with actor names in one batch query (user ->
+/// person by the shared national code; the code itself never
+/// leaves) and `changes`/`authority_context` re-masked.
+async fn dtos(rows: Vec<AuditEventRow>) -> laravel::Result<Vec<AuditEventDto>> {
+    let actor_ids: Vec<i64> = rows.iter().filter_map(|row| row.user_id).collect();
+    let actor_names: BTreeMap<i64, String> = if actor_ids.is_empty() {
+        BTreeMap::new()
+    } else {
+        User::query()
+            .with(User::person)
+            .filter(User::id.is_in(actor_ids))
+            .get()
+            .await?
+            .into_iter()
+            .filter_map(|actor| actor.person.try_loaded().map(|person| (actor.id, person.full_name())))
+            .collect()
+    };
+
+    Ok(rows
+        .into_iter()
+        .map(|row| AuditEventDto {
+            actor_name: row.user_id.and_then(|actor_id| actor_names.get(&actor_id).cloned()),
+            id: row.id,
+            occurred_at: row.occurred_at,
+            recorded_at: row.recorded_at,
+            actor_type: row.actor_type,
+            actor_user_id: row.user_id,
+            action: row.activity_type,
+            subject_type: row.subject_type,
+            subject_id: row.subject_id,
+            outcome: row.outcome,
+            request_id: row.request_id,
+            description: row.description,
+            changes: audit_writer::mask_changes_for_read(&row.changes),
+            authority_context: audit_writer::mask_authority_for_read(row.authority_context.as_ref()),
+            ip_address: row.ip_address,
+        })
+        .collect())
+}
+
+/// One page of the viewer's visible events, newest first
+/// (`occurred_at` then `id`, both descending — the documented
+/// order). The caller owns the gate (`view_audit` fresh +
+/// `audit:read`) and the page size; the paginator reads
+/// `page` from the request like every other list.
+pub async fn scoped_page(
+    viewer: &User,
+    filters: &AuditEventFilters,
+    per_page: u64,
+) -> laravel::Result<Paginator<AuditEventDto>> {
+    let mut builder = db::table("activity_logs")
+        .select(select_columns())
+        .filter(visibility_condition(viewer).await?);
+    if let Some(actor_user_id) = filters.actor_user_id {
+        builder = builder.filter(col("user_id").eq(actor_user_id));
+    }
+    if let Some(actor_type) = &filters.actor_type {
+        builder = builder.filter(col("actor_type").eq(actor_type.clone()));
+    }
+    if let Some(action) = &filters.action {
+        builder = builder.filter(col("type").eq(action.clone()));
+    }
+    if let Some(subject_type) = &filters.subject_type {
+        builder = builder.filter(col("subject_type").eq(subject_type.clone()));
+    }
+    if let Some(subject_id) = filters.subject_id {
+        builder = builder.filter(col("subject_id").eq(subject_id));
+    }
+    if let Some(outcome) = &filters.outcome {
+        builder = builder.filter(col("outcome").eq(outcome.clone()));
+    }
+    if let Some(request_id) = &filters.request_id {
+        builder = builder.filter(col("request_id").eq(request_id.clone()));
+    }
+    if let Some(from) = filters.from {
+        builder = builder.filter(col("occurred_at").ge(from));
+    }
+    if let Some(to) = filters.to {
+        builder = builder.filter(col("occurred_at").le(to));
+    }
+
+    let page = builder
+        .order_by(col("occurred_at").desc())
+        .order_by(col("id").desc())
+        .paginate::<AuditEventRow>(per_page)
+        .await?
+        .with_query_string();
+    let (total, current_page) = (page.total(), page.current_page());
+    let events = dtos(page.into_items()).await?;
+
+    Ok(Paginator::new(events, total, per_page, current_page).with_query_string())
+}
+
+/// One visible event by id, or `None` — missing and outside
+/// the viewer's visibility scope are the same `None`, so the
+/// handler answers the identical 404 either way.
+pub async fn scoped_one(viewer: &User, id: i64) -> laravel::Result<Option<AuditEventDto>> {
+    let rows: Vec<AuditEventRow> = db::table("activity_logs")
+        .select(select_columns())
+        .filter(col("id").eq(id))
+        .filter(visibility_condition(viewer).await?)
+        .get()
+        .await?;
+    Ok(dtos(rows).await?.into_iter().next())
+}
+
+/// Which successful read is being recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditReadKind {
+    List,
+    Detail,
+}
+
+impl AuditReadKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::List => "list",
+            Self::Detail => "detail",
+        }
+    }
+}
+
+/// Record one successful audit read as exactly one
+/// `audit.read` row through the single writer (module docs).
+/// Fail-closed: any writer error propagates and the handler
+/// returns no data. `event_id` is the event read on a detail
+/// read, `None` on a list read; `result_count` is how many
+/// events the response carries.
+pub async fn record_read(
+    viewer: &User,
+    kind: AuditReadKind,
+    event_id: Option<i64>,
+    result_count: u64,
+    ip_address: Option<String>,
+    user_agent: Option<String>,
+) -> laravel::Result<()> {
+    let authority = match AuthorityContext::permission("view_audit") {
+        Ok(authority) => authority,
+        Err(error) => return Err(laravel::Error::new(500, error)),
+    };
+    let mut new_values = json!({
+        "surface": "api",
+        "read_kind": kind.as_str(),
+        "result_count": result_count,
+    });
+    if let Some(event_id) = event_id {
+        new_values["audit_event_id"] = json!(event_id);
+    }
+    // Boxed like the user/role service's audit write: the
+    // writer future is large and this runs inside a handler.
+    Box::pin(audit_writer::write(
+        AuditEvent::new(
+            AuditActor::authenticated(viewer).with_authority(authority),
+            AuditAction::AuditRead,
+            AuditOutcome::Success,
+        )
+        .changes(json!({}), new_values)
+        .request_metadata(ip_address, user_agent),
+    ))
+    .await?;
+    Ok(())
+}

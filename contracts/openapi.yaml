@@ -1,16 +1,18 @@
 openapi: 3.1.0
 info:
     title: rust-health API
-    version: 1.3.0
+    version: 1.4.0
     description:
         "The versioned `/api/v1` contract of rust-health (API-first phase, task 9 of 12, persons added in task 11,
         ticket meta/target-units in tickets task 2, user/role management operations planned in that section's task 2 of 12 and implemented through task 11 of 12).
         `info.version` tracks the v1 surface: every production `/api/v1` route is in this document, and so is every PLANNED
         user/role management operation, marked `x-planned: true` with its implementation task in `x-implementation-task`.
         Records + Audit task 1 of 12 adds the next planned surface the same way: exactly 11 PLANNED operations
-        (`GET /api/v1/audit-events` and `/{id}`; `GET`/`POST /api/v1/records`, `GET`/`PATCH /api/v1/records/{id}`,
-        `GET /api/v1/records/{id}/history`, `POST /api/v1/records/{id}/archive|restore|transfer-ownership|assign`),
-        documented contracts-first (records v1.1, audit v1.3) with no handler yet. Audit export and retention are
+        documented contracts-first (records v1.1, audit v1.3); task 6 of 12 implements the audit read pair
+        (`GET /api/v1/audit-events` and `/{id}`), leaving exactly 9 PLANNED record operations
+        (`GET`/`POST /api/v1/records`, `GET`/`PATCH /api/v1/records/{id}`,
+        `GET /api/v1/records/{id}/history`, `POST /api/v1/records/{id}/archive|restore|transfer-ownership|assign`)
+        with no handler yet. Audit export and retention are
         deferred and deliberately not planned (plan gap 9), so no `AUDIT_EXPORT_NOT_ALLOWED` or
         `AUDIT_RETENTION_RESTRICTS_ACCESS` code is issued.
         The contract test (`tests/api_contract.rs`) accounts exactly: documented operations = implemented routes + the explicit
@@ -53,7 +55,8 @@ info:
         `CURRENT_PASSWORD_INVALID` and `PASSWORD_POLICY_FAILED` are the shared identity contract's codes (v0.8 section 13);
         `CSRF_TOKEN_MISMATCH` (419, the logout cookie branch) is likewise a local addition; the shared contract's
         `ACCESS_DENIED` maps to `AUTH_FORBIDDEN` here and its delegation codes are deferred with general delegation.
-        Records + Audit adds the shared contracts' own codes reachable from the planned operations:
+        Records + Audit adds the shared contracts' own codes reachable from its operations (the audit codes
+        implemented in task 6 of 12, the record codes still planned):
         `RECORD_NOT_FOUND` 404 (missing or out of scope, identical), `RECORD_VERSION_CONFLICT` 409,
         `RECORD_ARCHIVED` 409, `RECORD_SCOPE_REQUIRED` 422, `RELATED_UNIT_OUT_OF_SCOPE` 403,
         `AUDIT_EVENT_NOT_FOUND` 404 (identical out of scope), `AUDIT_ACCESS_DENIED` 403 (the audit gate, instead of
@@ -86,7 +89,11 @@ info:
         Records visibility (plan gap 12): `manage_records` plus one of recording unit / subject unit / unit owner
         inside the caller's accessible units; a unit-less record only for its personal owner, creator or assignee;
         no admin shortcut; out of scope is the same 404 `RECORD_NOT_FOUND`. Audit visibility is the write-time
-        snapshot of each event, fail-closed, with the same 404 `AUDIT_EVENT_NOT_FOUND` out of scope. The new
+        snapshot of each event as a ceiling, fail-closed, narrowed by the subject's current (final) units for a
+        unit-scoped event — never widened beyond the snapshot, and an unprovable current owner stays hidden
+        (upstream h-dashboard #2473/#2474; the shared contracts are silent, a recorded gap decision) — with the
+        same 404 `AUDIT_EVENT_NOT_FOUND` out of scope. A successful audit read writes exactly one `audit.read`
+        event and fails closed (500, no data) if that write fails; a refused read writes none. The new
         permissions `view_audit`, `manage_records` and `transfer_record_ownership` are seeded to `admin` only, and
         their abilities (`audit:read`; `records:read` + `records:write`; `records:transfer`) only ever attenuate.
 
@@ -97,11 +104,11 @@ info:
 x-planned-contract:
     status: planned
     section: records-audit
-    note: 'Records + Audit task 1 of 12: exactly 11 operations are x-planned (audit-events list/show task 6/12;
-        records list/create/show task 9/12; records patch/archive/restore/transfer-ownership/assign task 10/12;
-        records history task 11/12) and the contract test PLANNED list names exactly them. Each implementation
-        task removes its entries as its handler lands, back to PLANNED=0 at task 11/12. Audit export and retention
-        are deferred and not planned (plan gap 9).'
+    note: 'Records + Audit task 6 of 12 implemented the audit-events list/show pair, leaving exactly 9
+        operations x-planned (records list/create/show task 9/12; records patch/archive/restore/transfer-ownership/assign
+        task 10/12; records history task 11/12) and the contract test PLANNED list names exactly them. Each
+        implementation task removes its entries as its handler lands, back to PLANNED=0 at task 11/12. Audit
+        export and retention are deferred and not planned (plan gap 9).'
 servers:
     - url: /
       description: Same origin as the web application; paths are absolute.
@@ -125,7 +132,7 @@ tags:
     - name: activity-log
       description: Scoped audit trail.
     - name: audit-events
-      description: General append-only audit events, scoped to the caller (PLANNED, Records + Audit task 6 of 12).
+      description: General append-only audit events, scoped to the caller (Records + Audit task 6 of 12).
     - name: records
       description: General record envelope with ownership and assignment (PLANNED, Records + Audit tasks 9-11 of 12).
 paths:
@@ -4092,18 +4099,24 @@ paths:
                 - audit-events
             operationId: listAuditEvents
             summary: List audit events in the caller's scope
-            description:
-                "PLANNED (Records + Audit task 6 of 12): documented contracts-first, no handler yet, clients must not
-                call it. Requires `audit:read` + `view_audit`, the independent audit gate (audit v1.3 section 8), not
-                `manage_users`. Only events whose write-time visibility snapshot intersects the caller's accessible
-                units are listed (global events such as role/permission changes are visible to every gate holder;
-                unknown subjects stay hidden, fail-closed; no admin shortcut). Newest first. Filters only narrow that
-                set: actor, action, subject, outcome, request id and time range (audit v1.3 section 8). An invalid
-                filter value is 422 `AUDIT_FILTER_INVALID` naming the field, never a silent fallback; invalid pagination
-                is 422 `VALIDATION_FAILED` like every list. A successful read is itself audited (`audit.read`). Audit
-                export and retention are deferred (plan gap 9) and are not part of this contract."
-            x-planned: true
-            x-implementation-task: '6/12'
+            description: "Records + Audit task 6 of 12. Requires `audit:read` + `view_audit`, the independent audit gate
+                (audit v1.3 section 8), not `manage_users`; either half alone refuses with 403 `AUDIT_ACCESS_DENIED`.
+                Only events inside the caller's visibility scope are listed: the write-time snapshot is the ceiling
+                (global role/permission events are visible to every gate holder; a unit-scoped event's snapshot must
+                intersect the caller's accessible units AND its subject's current (final) units must still intersect
+                them — never widened beyond the snapshot, an unprovable current owner stays hidden, upstream
+                h-dashboard #2473/#2474 recorded gap; hidden and unknown-subject events stay hidden, fail-closed; no
+                admin shortcut; an empty scope sees the global events only). Newest first (`occurred_at`, then id).
+                Filters only narrow that set: actor, action (a registered audit action code), subject (`subject_id`
+                requires `subject_type`), outcome, request id and time range on `occurred_at` (audit v1.3 section 8);
+                an unknown or duplicated query parameter is also a filter error, so a typo never silently widens the
+                search. An invalid filter value is 422 `AUDIT_FILTER_INVALID` naming the field, never a silent
+                fallback; invalid pagination is 422 `VALIDATION_FAILED` like every list. A successful read is itself
+                audited (exactly one `audit.read`, fail-closed: if that write fails the read answers 500 and returns
+                no data; a refused read writes none). `changes` and `authority_context` are re-masked on read, so no
+                secret, token, password or full national code ever leaves through this operation. Audit export and
+                retention are deferred (plan gap 9) and are not part of this contract. There is no update or delete
+                operation for audit events on any surface (append-only, audit v1.3 section 7)."
             x-required-abilities:
                 - audit:read
             x-required-permissions:
@@ -4263,14 +4276,13 @@ paths:
             operationId: getAuditEvent
             summary: Show one audit event
             description:
-                'PLANNED (Records + Audit task 6 of 12): documented contracts-first, no handler yet, clients must not
-                call it. Requires `audit:read` + `view_audit`. The event is visible only under the same write-time
-                snapshot rule as the list; outside it the answer is the identical 404 as a missing event. `changes`
-                never carries a secret, token, password or full national code (masked or omitted at write time). A
-                successful read is itself audited (`audit.read`). There is no update or delete operation for audit
-                events on any surface (append-only, audit v1.3 section 7).'
-            x-planned: true
-            x-implementation-task: '6/12'
+                'Records + Audit task 6 of 12. Requires `audit:read` + `view_audit`. The event is visible only under
+                the same snapshot-ceiling plus current (final) owner rule as the list; outside it — and for a missing
+                or non-numeric id — the answer is the identical 404 `AUDIT_EVENT_NOT_FOUND`. `changes` and
+                `authority_context` never carry a secret, token, password or full national code (redacted at write
+                time and re-masked on read). A successful read is itself audited (exactly one `audit.read`,
+                fail-closed); a 404 writes none. There is no update or delete operation for audit events on any
+                surface (append-only, audit v1.3 section 7).'
             x-required-abilities:
                 - audit:read
             x-required-permissions:
@@ -7250,8 +7262,7 @@ components:
         AuditEvent:
             type: object
             additionalProperties: false
-            description:
-                'PLANNED (Records + Audit task 6 of 12): one general append-only audit event, exactly these keys
+            description: 'One general append-only audit event (Records + Audit task 6 of 12), exactly these keys
                 (audit v1.3 section 2). `action` is the stable action code (legacy activity-log type strings are
                 preserved; new codes are dotted). `authority_context` names the source of authority (effective
                 role/permission or system origin, delegation when it exists) and never a secret. The write-time
@@ -7377,7 +7388,7 @@ components:
                 must-change flag); `CURRENT_PASSWORD_INVALID` and `PASSWORD_POLICY_FAILED` are the shared identity
                 contract's codes (v0.8 section 13); `CSRF_TOKEN_MISMATCH` (419) is a rust-health local addition for the
                 session-closing branch of `POST /api/v1/logout` (#2448); the `RECORD_*`/`AUDIT_*` codes are the shared
-                records v1.1 / audit v1.3 codes reachable from the PLANNED Records + Audit operations (export and
+                records v1.1 / audit v1.3 codes reachable from the Records + Audit operations (export and
                 retention codes are deferred, plan gap 9); 500 `SERVER_ERROR` exposes no internal detail."
             required:
                 - message
