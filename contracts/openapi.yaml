@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
     title: rust-health API
-    version: 1.5.0
+    version: 1.6.0
     description:
         "The versioned `/api/v1` contract of rust-health (API-first phase, task 9 of 12, persons added in task 11,
         ticket meta/target-units in tickets task 2, user/role management operations planned in that section's task 2 of 12 and implemented through task 11 of 12).
@@ -10,10 +10,9 @@ info:
         Records + Audit task 1 of 12 adds the next planned surface the same way: exactly 11 PLANNED operations
         documented contracts-first (records v1.1, audit v1.3); task 6 of 12 implements the audit read pair
         (`GET /api/v1/audit-events` and `/{id}`) and task 9 of 12 the records create/list/show trio
-        (`GET`/`POST /api/v1/records`, `GET /api/v1/records/{id}`), leaving exactly 6 PLANNED record operations
-        (`PATCH /api/v1/records/{id}`, `GET /api/v1/records/{id}/history`,
-        `POST /api/v1/records/{id}/archive|restore|transfer-ownership|assign`)
-        with no handler yet. Audit export and retention are
+        (`GET`/`POST /api/v1/records`, `GET /api/v1/records/{id}`) and task 10 of 12 the five record writes
+        (`PATCH /api/v1/records/{id}`, `POST /api/v1/records/{id}/archive|restore|transfer-ownership|assign`),
+        leaving exactly 1 PLANNED record operation (`GET /api/v1/records/{id}/history`) with no handler yet. Audit export and retention are
         deferred and deliberately not planned (plan gap 9), so no `AUDIT_EXPORT_NOT_ALLOWED` or
         `AUDIT_RETENTION_RESTRICTS_ACCESS` code is issued.
         The contract test (`tests/api_contract.rs`) accounts exactly: documented operations = implemented routes + the explicit
@@ -57,7 +56,7 @@ info:
         `CSRF_TOKEN_MISMATCH` (419, the logout cookie branch) is likewise a local addition; the shared contract's
         `ACCESS_DENIED` maps to `AUTH_FORBIDDEN` here and its delegation codes are deferred with general delegation.
         Records + Audit adds the shared contracts' own codes reachable from its operations (the audit codes
-        implemented in task 6 of 12, the record codes still planned):
+        implemented in task 6 of 12, the record codes in tasks 9-10 of 12):
         `RECORD_NOT_FOUND` 404 (missing or out of scope, identical), `RECORD_VERSION_CONFLICT` 409,
         `RECORD_ARCHIVED` 409, `RECORD_SCOPE_REQUIRED` 422, `RELATED_UNIT_OUT_OF_SCOPE` 403,
         `AUDIT_EVENT_NOT_FOUND` 404 (identical out of scope), `AUDIT_ACCESS_DENIED` 403 (the audit gate, instead of
@@ -72,7 +71,7 @@ info:
         `CONFLICT`) is honoured on `POST /api/v1/users`, `POST /api/v1/roles` and `POST /api/v1/records`, and `If-Match`
         (an `ETag` from `updated_at`; a stale value is 412 `PRECONDITION_FAILED`) is honoured on
         `PUT /api/v1/users/{id}`, `PATCH /api/v1/roles/{role_id}` and `PUT /api/v1/roles/{role_id}/permissions`.
-        The planned record edit is the deliberate exception (plan gap 11): its `If-Match` is required, carries the
+        The record edit is the deliberate exception (plan gap 11): its `If-Match` is required, carries the
         record `version`, a missing or malformed value is 422 naming `if_match`, and a stale version is 409
         `RECORD_VERSION_CONFLICT`, per the records contract.
 
@@ -105,9 +104,9 @@ info:
 x-planned-contract:
     status: planned
     section: records-audit
-    note: 'Records + Audit task 9 of 12 implemented the records create/list/show trio, leaving exactly 6
-        operations x-planned (records patch/archive/restore/transfer-ownership/assign
-        task 10/12; records history task 11/12) and the contract test PLANNED list names exactly them. Each
+    note: 'Records + Audit task 9 of 12 implemented the records create/list/show trio and task 10 of 12 the
+        five record writes, leaving exactly 1 operation x-planned (records history task 11/12) and the
+        contract test PLANNED list names exactly it. Each
         implementation task removes its entries as its handler lands, back to PLANNED=0 at task 11/12. Audit
         export and retention are deferred and not planned (plan gap 9).'
 servers:
@@ -135,7 +134,7 @@ tags:
     - name: audit-events
       description: General append-only audit events, scoped to the caller (Records + Audit task 6 of 12).
     - name: records
-      description: General record envelope with ownership and assignment (Records + Audit tasks 9-11 of 12; create/list/show implemented in task 9, writes and history still planned).
+      description: General record envelope with ownership and assignment (Records + Audit tasks 9-11 of 12; create/list/show implemented in task 9, the five writes in task 10, history still planned).
 paths:
     /api/v1/health:
         get:
@@ -4765,8 +4764,7 @@ paths:
             operationId: updateRecord
             summary: Edit a record's title and description
             description:
-                'PLANNED (Records + Audit task 10 of 12): documented contracts-first, no handler yet, clients must not
-                call it. Requires `records:write` + `manage_records`. Only `title` and `description` are editable here;
+                'Records + Audit task 10 of 12. Requires `records:write` + `manage_records`. Only `title` and `description` are editable here;
                 owner, recording unit, subject unit and assignee change through their own operations, and the creator
                 never changes (records v1.1 sections 3 and 6). `If-Match` is REQUIRED and carries the record version
                 from the last read (the `ETag`/`version` value): a missing or malformed value is 422 `VALIDATION_FAILED`
@@ -4774,9 +4772,8 @@ paths:
                 the user/role edits, whose optional `If-Match` answers 412 (plan gap 11, records v1.1 sections 7 and
                 12). An archived record refuses the edit with 409 `RECORD_ARCHIVED`. At least one field must be present;
                 a patch that changes nothing is a no-op success (version unchanged, no audit row). An effective edit
-                increments `version` and is audited with before/after values.'
-            x-planned: true
-            x-implementation-task: '10/12'
+                increments `version` and is audited with the before/after envelope (ids/status/version and
+                title/description changed booleans, never the content).'
             x-required-abilities:
                 - records:write
             x-required-permissions:
@@ -5002,14 +4999,11 @@ paths:
             operationId: archiveRecord
             summary: Archive a record
             description:
-                'PLANNED (Records + Audit task 10 of 12): documented contracts-first, no handler yet, clients must not
-                call it. Requires `records:write` + `manage_records`. Archiving removes the record from the default list
+                'Records + Audit task 10 of 12. Requires `records:write` + `manage_records`. Archiving removes the record from the default list
                 while keeping the record, its relations and its full history (records v1.1 section 8); there is no
                 physical delete operation. No request body: an absent or empty body (or `{}`) only. Archiving a record
                 that is already archived is a no-op success (version unchanged, no audit row); an effective change
                 increments `version` and is audited.'
-            x-planned: true
-            x-implementation-task: '10/12'
             x-required-abilities:
                 - records:write
             x-required-permissions:
@@ -5101,13 +5095,10 @@ paths:
             operationId: restoreRecord
             summary: Restore an archived record
             description:
-                'PLANNED (Records + Audit task 10 of 12): documented contracts-first, no handler yet, clients must not
-                call it. Requires `records:write` + `manage_records`. Restoring is its own operation with its own
+                'Records + Audit task 10 of 12. Requires `records:write` + `manage_records`. Restoring is its own operation with its own
                 permission check (records v1.1 section 8), not an edit. No request body: an absent or empty body (or
                 `{}`) only. Restoring a record that is already active is a no-op success (version unchanged, no audit
                 row); an effective change increments `version` and is audited.'
-            x-planned: true
-            x-implementation-task: '10/12'
             x-required-abilities:
                 - records:write
             x-required-permissions:
@@ -5199,17 +5190,15 @@ paths:
             operationId: transferRecordOwnership
             summary: Transfer a record's ownership
             description:
-                "PLANNED (Records + Audit task 10 of 12): documented contracts-first, no handler yet, clients must not
-                call it. Dual gate: `records:write` + `records:transfer` abilities AND `manage_records` +
+                "Records + Audit task 10 of 12. Dual gate: `records:write` + `records:transfer` abilities AND `manage_records` +
                 `transfer_record_ownership` permissions together — the special transfer permission never substitutes for
                 record visibility, and `manage_records` alone cannot transfer (records v1.1 section 6). A `reason` is
-                required and recorded with the before/after owner in the audit trail and the ownership history; the
+                required and recorded in the ownership history (the audit trail carries the before/after owner and
+                `reason_present`, never the reason content); the
                 creator, recording unit, subject unit and assignee do not change. A new unit owner outside the caller's
                 accessible units — or not existing, identically — is 403 `RELATED_UNIT_OUT_OF_SCOPE`. An archived record
                 refuses with 409 `RECORD_ARCHIVED`. Transferring to the current owner is a no-op success (version
                 unchanged, no audit row)."
-            x-planned: true
-            x-implementation-task: '10/12'
             x-required-abilities:
                 - records:write
                 - records:transfer
@@ -5320,15 +5309,12 @@ paths:
             operationId: assignRecord
             summary: Assign or unassign a record
             description:
-                "PLANNED (Records + Audit task 10 of 12): documented contracts-first, no handler yet, clients must not
-                call it. Requires `records:write` + `manage_records`. Sets the assignee (the person responsible for the
+                "Records + Audit task 10 of 12. Requires `records:write` + `manage_records`. Sets the assignee (the person responsible for the
                 current action) or clears it with `assignee_user_id: null`; the assignment history is kept and the owner
                 and creator never change (records v1.1 sections 3 and 6). Assignment alone never grants visibility on a
                 unit record outside the assignee's scope (plan gap 12). An archived record refuses with 409
                 `RECORD_ARCHIVED`. Assigning the current assignee again is a no-op success (version unchanged, no audit
                 row)."
-            x-planned: true
-            x-implementation-task: '10/12'
             x-required-abilities:
                 - records:write
             x-required-permissions:
@@ -5516,15 +5502,15 @@ components:
             required: false
             description: 'The `ETag` from the last read of this resource. Honoured on `PUT /users/{id}`,
                 `PATCH /roles/{role_id}` and `PUT /roles/{role_id}/permissions`. When sent and stale, the answer is
-                412 `PRECONDITION_FAILED`; when absent, the edit proceeds without the precondition. The planned
-                record edit uses `RecordIfMatch` instead (required, version-based, 409 on conflict).'
+                412 `PRECONDITION_FAILED`; when absent, the edit proceeds without the precondition. The record edit
+                uses `RecordIfMatch` instead (required, version-based, 409 on conflict).'
             schema:
                 type: string
         RecordIfMatch:
             name: If-Match
             in: header
             required: true
-            description: 'PLANNED (Records + Audit task 10 of 12): the record `version` from the last read, as the
+            description: 'Records + Audit task 10 of 12: the record `version` from the last read, as the
                 quoted `ETag` value (for example `"3"`). Required on `PATCH /records/{id}`: a missing or malformed
                 value is 422 `VALIDATION_FAILED` naming `if_match`, and a stale version is 409
                 `RECORD_VERSION_CONFLICT` — deliberately not the 412 of the user/role edits (plan gap 11).'
@@ -7022,7 +7008,7 @@ components:
         Record:
             type: object
             additionalProperties: false
-            description: 'Records + Audit task 9 of 12: the general record envelope, exactly these keys.
+            description: 'Records + Audit tasks 9-10 of 12: the general record envelope, exactly these keys.
                 `type` is the one reference type of this phase (`general`, title + description); owner, creator,
                 recording unit, subject unit and assignee are independent relations and never merged (records v1.1
                 section 3). `version` starts at 1 and increments on every effective mutation; it is the `If-Match`
@@ -7104,7 +7090,9 @@ components:
                         - integer
                         - 'null'
                     format: int64
-                    description: The account that last edited the record; null until the first edit.
+                    description:
+                        'The account that last effectively mutated the record (edit, archive, restore, transfer or
+                        assign; Records + Audit task 10 of 12); null until the first effective mutation.'
                 archived_at:
                     type:
                         - string
@@ -7200,8 +7188,7 @@ components:
         UpdateRecordRequest:
             type: object
             additionalProperties: false
-            description:
-                'PLANNED (Records + Audit task 10 of 12): title and description only. At least one must be present;
+            description: 'Records + Audit task 10 of 12: title and description only. At least one must be present;
                 neither is 422 `VALIDATION_FAILED`. `description: null` clears the description.'
             required: []
             properties:
@@ -7218,8 +7205,8 @@ components:
             type: object
             additionalProperties: false
             description:
-                'PLANNED (Records + Audit task 10 of 12): the new owner and the required reason, recorded in the
-                audit trail and the ownership history (records v1.1 section 6).'
+                'Records + Audit task 10 of 12: the new owner and the required reason, recorded in the ownership
+                history (records v1.1 section 6); the audit trail carries `reason_present` only.'
             required:
                 - owner_type
                 - owner_id
@@ -7241,7 +7228,7 @@ components:
         AssignRecordRequest:
             type: object
             additionalProperties: false
-            description: 'PLANNED (Records + Audit task 10 of 12): the new assignee, or null to unassign. The assignment
+            description: 'Records + Audit task 10 of 12: the new assignee, or null to unassign. The assignment
                 history is kept; owner and creator do not change.'
             required:
                 - assignee_user_id

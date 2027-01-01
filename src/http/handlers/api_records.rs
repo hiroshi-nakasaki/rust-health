@@ -1,18 +1,27 @@
-//! The records endpoints (Records + Audit task 9 of 12):
-//! `POST /api/v1/records`, `GET /api/v1/records` and
-//! `GET /api/v1/records/{id}`, exactly per
+//! The records endpoints (Records + Audit tasks 9-10 of 12):
+//! `POST /api/v1/records`, `GET /api/v1/records`,
+//! `GET /api/v1/records/{id}` and the five writes
+//! `PATCH /api/v1/records/{id}`,
+//! `POST /api/v1/records/{id}/archive|restore|
+//! transfer-ownership|assign`, exactly per
 //! `contracts/openapi.yaml` (`createRecord`, `listRecords`,
-//! `getRecord`; records-and-data-ownership v1.1, audit v1.3).
-//! The write operations (PATCH/archive/restore/transfer/assign,
-//! task 10) and history (task 11) do not exist yet and still
-//! answer the unknown-route 404/405 envelope; PLANNED drops
-//! 9 -> 6 with this task.
+//! `getRecord`, `updateRecord`, `archiveRecord`,
+//! `restoreRecord`, `transferRecordOwnership`, `assignRecord`;
+//! records-and-data-ownership v1.1, audit v1.3). History
+//! (task 11) does not exist yet and still answers the
+//! unknown-route 404 envelope; PLANNED drops 9 -> 6 -> 1.
 //!
 //! Gates are the contract's, mounted in `src/routes/api.rs`
 //! inside the auth -> rate limit -> must-change order: reads
-//! need `records:read` + fresh `manage_records`, creation
-//! `records:write` + `manage_records`, attenuation-only and
+//! need `records:read` + fresh `manage_records`, creation and
+//! the writes `records:write` + `manage_records`, and
+//! ownership transfer the dual gate `records:write` +
+//! `records:transfer` with `manage_records` +
+//! `transfer_record_ownership` together — attenuation-only and
 //! fail-closed without a current token (`acting_as` included).
+//! The write permission is also re-checked fresh inside the
+//! locked transaction, so a revocation landing between the
+//! gate middleware and the commit still refuses.
 //!
 //! Visibility (plan gap 12, the spec over the task defaults):
 //! a record is visible when its recording unit, subject unit
@@ -51,11 +60,36 @@
 //! body's SHA-256 hash is stored, never the raw body. Reads
 //! write no audit event (the spec asks for none here;
 //! `audit.read` belongs to the audit reads).
+//!
+//! Writes (task 10): every operation judges visibility on the
+//! fresh row locked `FOR UPDATE` inside its transaction
+//! (current/final owner governs, never the creation snapshot),
+//! so a concurrent transfer/archive cannot be bypassed with a
+//! stale scope. PATCH edits `title`/`description` only, behind
+//! the required version `If-Match` (missing/malformed 422
+//! naming `if_match`, stale 409 `RECORD_VERSION_CONFLICT`);
+//! archive/restore take no body; transfer requires a `reason`
+//! and assign an explicit `assignee_user_id` (null unassigns).
+//! A no-op (unchanged patch, already-archived archive,
+//! already-active restore, same-owner transfer, same-assignee
+//! assign) is a 200 success with version, `updated_by_user_id`,
+//! history and audit all untouched; PATCH/transfer/assign on
+//! an archived record refuse 409 `RECORD_ARCHIVED` even when
+//! they would be no-ops. Every effective mutation increments
+//! `version` by exactly one, sets `updated_by_user_id` to the
+//! actor (migration `000016`), writes its history row where
+//! the operation has one (ownership/assignment) and exactly
+//! one audit event through the single writer — record row
+//! first, so the writer's visibility snapshot carries the
+//! final state — all in the one transaction, fail-closed.
+//! Audit `changes` carry envelope ids/status/version and
+//! presence/changed booleans only, never title, description
+//! or reason content, a secret, or a national code.
 
 use std::collections::BTreeMap;
 
 use laravel::auth::Authenticated;
-use laravel::db::{self, col};
+use laravel::db::{self, col, values};
 use laravel::model::create;
 use laravel::prelude::*;
 use laravel::time::{Timestamp, ToSpan};
@@ -67,18 +101,17 @@ use crate::http::handlers::api::{
     query_params,
 };
 use crate::models::{IdempotencyKey, Record, RecordAssignmentHistory, RecordOwnershipHistory, User};
-use crate::support::access;
 use crate::support::api_error::ApiError;
 use crate::support::audit_writer::{
     self, AuditAction, AuditActor, AuditEvent, AuditOutcome, AuditSubject, AuthorityContext,
 };
+use crate::support::{access, authorization};
 
 /// One record as the v1 API returns it — an explicit DTO,
 /// exactly the contract's 17 keys, never the model serialized
-/// directly. `updated_by_user_id` is always null in this task:
-/// the task-8 schema has no such column and no edit operation
-/// exists yet, so there is no last editor to name (the column
-/// lands with the task-10 writes — a recorded gap).
+/// directly. `updated_by_user_id` is the last editor
+/// (migration `000016`, task 10): the actor of the last
+/// effective mutation, null until the first one.
 /// `archived_by_user_id` maps the `archived_by` column. No
 /// national code, secret or token ever appears here.
 #[derive(serde::Serialize)]
@@ -118,7 +151,7 @@ impl From<Record> for ApiRecord {
             recording_unit_id: record.recording_unit_id,
             subject_unit_id: record.subject_unit_id,
             assignee_user_id: record.assignee_user_id,
-            updated_by_user_id: None,
+            updated_by_user_id: record.updated_by_user_id,
             archived_at: record.archived_at,
             archived_by_user_id: record.archived_by,
             created_at: record.created_at,
@@ -127,8 +160,8 @@ impl From<Record> for ApiRecord {
     }
 }
 
-/// The record `ETag`: the quoted `version`, for the task-10
-/// `If-Match` precondition (plan gap 11).
+/// The record `ETag`: the quoted `version`, for the edit
+/// operation's `If-Match` precondition (plan gap 11).
 fn record_etag(version: i64) -> String {
     format!("\"{version}\"")
 }
@@ -147,6 +180,49 @@ fn visibility_condition(user_id: i64, accessible_ids: &[i64]) -> db::Condition {
         & Record::owner_type.eq(Record::OWNER_USER)
         & (Record::owner_id.eq(user_id) | Record::creator_user_id.eq(user_id) | Record::assignee_user_id.eq(user_id));
     unit_scoped | unit_less_personal
+}
+
+/// The same visibility rule judged on one already-loaded row —
+/// the write operations lock the record `FOR UPDATE` first and
+/// judge scope on that fresh state (current/final owner
+/// governs, never a creation snapshot), so this must stay the
+/// exact twin of [`visibility_condition`].
+fn record_visible(record: &Record, user_id: i64, accessible_ids: &[i64]) -> bool {
+    let unit_scoped = record
+        .recording_unit_id
+        .is_some_and(|unit_id| accessible_ids.contains(&unit_id))
+        || record
+            .subject_unit_id
+            .is_some_and(|unit_id| accessible_ids.contains(&unit_id))
+        || (record.owner_type == Record::OWNER_UNIT && accessible_ids.contains(&record.owner_id));
+    let unit_less_personal = record.recording_unit_id.is_none()
+        && record.subject_unit_id.is_none()
+        && record.owner_type == Record::OWNER_USER
+        && (record.owner_id == user_id
+            || record.creator_user_id == user_id
+            || record.assignee_user_id == Some(user_id));
+    unit_scoped || unit_less_personal
+}
+
+/// The audit `changes` envelope of one record state (task 10):
+/// ids, status and version plus free-text presence booleans —
+/// never title/description content, a secret, or a national
+/// code. The writer's allowlist admits exactly these fields.
+fn record_envelope(record: &Record) -> serde_json::Value {
+    json!({
+        "status": record.status,
+        "version": record.version,
+        "owner_type": record.owner_type,
+        "owner_id": record.owner_id,
+        "creator_user_id": record.creator_user_id,
+        "recording_unit_id": record.recording_unit_id,
+        "subject_unit_id": record.subject_unit_id,
+        "assignee_user_id": record.assignee_user_id,
+        "updated_by_user_id": record.updated_by_user_id,
+        "archived_by_user_id": record.archived_by,
+        "title_present": true,
+        "description_present": record.description.is_some(),
+    })
 }
 
 // ---------------------------------------------------------------------
@@ -901,6 +977,696 @@ async fn create_record(
         }
 
         Ok::<_, laravel::Error>(response_body)
+    }))
+    .await
+}
+
+// ---------------------------------------------------------------------
+// Writes (task 10 of 12): PATCH, archive, restore,
+// transfer-ownership, assign.
+// ---------------------------------------------------------------------
+
+/// One structurally validated write. Reference/scope/state
+/// rules are judged inside the transaction on locked rows,
+/// not here; the raw `If-Match` rides along so its refusal is
+/// judged after scope, like the user edit.
+#[derive(Clone)]
+enum RecordWrite {
+    Patch {
+        title: Option<String>,
+        description: Option<Option<String>>,
+        if_match: Option<String>,
+    },
+    Archive,
+    Restore,
+    Transfer {
+        owner_type: String,
+        owner_id: i64,
+        reason: String,
+    },
+    Assign {
+        assignee_user_id: Option<i64>,
+        reason: Option<String>,
+    },
+}
+
+impl RecordWrite {
+    /// The audit action of an effective mutation.
+    fn action(&self) -> AuditAction {
+        match self {
+            Self::Patch { .. } => AuditAction::RecordUpdated,
+            Self::Archive => AuditAction::RecordArchived,
+            Self::Restore => AuditAction::RecordRestored,
+            Self::Transfer { .. } => AuditAction::RecordOwnershipTransferred,
+            Self::Assign { .. } => AuditAction::RecordAssigned,
+        }
+    }
+
+    /// The permission the actor acts under: the special
+    /// transfer permission for a transfer (the distinguishing
+    /// half of its dual gate), `manage_records` otherwise.
+    fn authority_permission(&self) -> &'static str {
+        match self {
+            Self::Transfer { .. } => "transfer_record_ownership",
+            _ => "manage_records",
+        }
+    }
+
+    /// The other account whose row the transaction locks (the
+    /// new personal owner / the new assignee), when there is
+    /// one.
+    fn target_user_id(&self) -> Option<i64> {
+        match self {
+            Self::Transfer {
+                owner_type, owner_id, ..
+            } if owner_type == Record::OWNER_USER => Some(*owner_id),
+            Self::Assign { assignee_user_id, .. } => *assignee_user_id,
+            _ => None,
+        }
+    }
+}
+
+/// A path id as a positive record id; anything else is the
+/// identical 404, exactly like show.
+fn parse_record_id(raw: &str) -> Option<i64> {
+    raw.parse::<i64>().ok().filter(|id| *id > 0)
+}
+
+fn reject_unknown(
+    object: &serde_json::Map<String, serde_json::Value>,
+    allowed: &[&str],
+    errors: &mut BTreeMap<String, Vec<String>>,
+) {
+    for field in object.keys() {
+        if !allowed.contains(&field.as_str()) {
+            push_invalid(errors, field);
+        }
+    }
+}
+
+/// Strict structural validation against `UpdateRecordRequest`:
+/// `title` and/or `description` only (owner, recording/subject
+/// unit, assignee, creator, version, status, archived_* are
+/// unknown fields, 422 naming each — never silently ignored),
+/// at least one present, `description: null` clears.
+fn parse_patch_record_body(body: &serde_json::Value) -> Result<(Option<String>, Option<Option<String>>), ApiError> {
+    let object = body.as_object().expect("caller checked the object shape");
+    let mut errors: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    reject_unknown(object, &["title", "description"], &mut errors);
+
+    let title = match object.get("title") {
+        None => None,
+        Some(value) => match value.as_str() {
+            Some(title) if (1..=255).contains(&title.trim().chars().count()) && title.chars().count() <= 255 => {
+                Some(title.trim().to_string())
+            }
+            _ => {
+                push_invalid(&mut errors, "title");
+                None
+            }
+        },
+    };
+    let description = match object.get("description") {
+        None => None,
+        Some(serde_json::Value::Null) => Some(None),
+        Some(value) => match value.as_str() {
+            Some(description) if description.chars().count() <= 20_000 => Some(Some(description.to_string())),
+            _ => {
+                push_invalid(&mut errors, "description");
+                None
+            }
+        },
+    };
+    if object.get("title").is_none() && object.get("description").is_none() {
+        push_invalid(&mut errors, "title");
+        push_invalid(&mut errors, "description");
+    }
+
+    if errors.is_empty() {
+        Ok((title, description))
+    } else {
+        Err(ApiError::validation(errors))
+    }
+}
+
+/// Strict structural validation against
+/// `TransferRecordOwnershipRequest`: the new owner pair and
+/// the required reason (stored trimmed; records v1.1
+/// section 6 — an ownership change needs a recorded reason).
+fn parse_transfer_record_body(body: &serde_json::Value) -> Result<(String, i64, String), ApiError> {
+    let object = body.as_object().expect("caller checked the object shape");
+    let mut errors: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    reject_unknown(object, &["owner_type", "owner_id", "reason"], &mut errors);
+
+    let owner_type = match object.get("owner_type") {
+        Some(value) => match value.as_str() {
+            Some(owner_type) if Record::OWNER_TYPES.contains(&owner_type) => Some(owner_type.to_string()),
+            _ => {
+                push_invalid(&mut errors, "owner_type");
+                None
+            }
+        },
+        None => {
+            push_invalid(&mut errors, "owner_type");
+            None
+        }
+    };
+    let owner_id = match object.get("owner_id") {
+        Some(value) => match positive_id(value) {
+            Some(id) => Some(id),
+            None => {
+                push_invalid(&mut errors, "owner_id");
+                None
+            }
+        },
+        None => {
+            push_invalid(&mut errors, "owner_id");
+            None
+        }
+    };
+    let reason = match object.get("reason") {
+        Some(value) => match value.as_str() {
+            Some(reason) if (1..=500).contains(&reason.trim().chars().count()) && reason.chars().count() <= 500 => {
+                Some(reason.trim().to_string())
+            }
+            _ => {
+                push_invalid(&mut errors, "reason");
+                None
+            }
+        },
+        None => {
+            push_invalid(&mut errors, "reason");
+            None
+        }
+    };
+
+    if errors.is_empty() {
+        Ok((
+            owner_type.expect("validated"),
+            owner_id.expect("validated"),
+            reason.expect("validated"),
+        ))
+    } else {
+        Err(ApiError::validation(errors))
+    }
+}
+
+/// Strict structural validation against `AssignRecordRequest`:
+/// `assignee_user_id` is required and may be null (unassign);
+/// `reason` is optional/nullable, stored trimmed, blank as
+/// null.
+fn parse_assign_record_body(body: &serde_json::Value) -> Result<(Option<i64>, Option<String>), ApiError> {
+    let object = body.as_object().expect("caller checked the object shape");
+    let mut errors: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    reject_unknown(object, &["assignee_user_id", "reason"], &mut errors);
+
+    let assignee_user_id = match object.get("assignee_user_id") {
+        None => {
+            push_invalid(&mut errors, "assignee_user_id");
+            None
+        }
+        Some(serde_json::Value::Null) => None,
+        Some(value) => match positive_id(value) {
+            Some(id) => Some(id),
+            None => {
+                push_invalid(&mut errors, "assignee_user_id");
+                None
+            }
+        },
+    };
+    let reason = match object.get("reason") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => match value.as_str() {
+            Some(reason) if reason.chars().count() <= 500 => {
+                let reason = reason.trim();
+                (!reason.is_empty()).then(|| reason.to_string())
+            }
+            _ => {
+                push_invalid(&mut errors, "reason");
+                None
+            }
+        },
+    };
+
+    if errors.is_empty() {
+        Ok((assignee_user_id, reason))
+    } else {
+        Err(ApiError::validation(errors))
+    }
+}
+
+/// The archive/restore body: absent, empty or `{}` only (the
+/// contract declares no request body) — anything else is one
+/// strict 422 naming `body`, never silently ignored, the
+/// `POST /users/{id}/restore` pattern.
+fn empty_body_only(request: &Request) -> Result<(), ApiError> {
+    let body_ok = match request.content() {
+        None => true,
+        Some(bytes) if bytes.iter().all(|byte| byte.is_ascii_whitespace()) => true,
+        Some(bytes) => matches!(
+            serde_json::from_slice::<serde_json::Value>(bytes),
+            Ok(serde_json::Value::Object(object)) if object.is_empty()
+        ),
+    };
+    if body_ok {
+        Ok(())
+    } else {
+        Err(ApiError::validation(field_errors(
+            "body",
+            "بدنه درخواست باید یک شیء JSON معتبر باشد.",
+        )))
+    }
+}
+
+/// The required record `If-Match`: the quoted version from the
+/// last read (plan gap 11). Missing or malformed is a 422
+/// naming `if_match`; the stale check itself judges the fresh
+/// locked row in the transaction.
+fn parse_record_if_match(raw: Option<&str>) -> Result<i64, ApiError> {
+    let invalid = || {
+        ApiError::validation(field_errors(
+            "if_match",
+            "هدر If-Match باید نسخه رکورد به صورت ETag نقل‌قولی باشد.",
+        ))
+    };
+    let Some(raw) = raw else {
+        return Err(invalid());
+    };
+    let Some(digits) = raw.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')) else {
+        return Err(invalid());
+    };
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    digits.parse::<i64>().map_err(|_| invalid())
+}
+
+/// One write's answer: `200 {data: DTO}` with the version
+/// `ETag` (a no-op answers the current version).
+fn record_write_response(record: Record) -> Response {
+    let etag = record_etag(record.version);
+    Response::new(Json(json!({ "data": ApiRecord::from(record) }))).with_header("etag", etag)
+}
+
+/// `PATCH /api/v1/records/{id}` — edit title/description only,
+/// behind the required version `If-Match` (module docs).
+pub async fn records_update(
+    Params(id): Params<String>,
+    Authenticated(user): Authenticated<User>,
+    request: Request,
+) -> laravel::Result<Response> {
+    let Some(id) = parse_record_id(&id) else {
+        return Err(ApiError::record_not_found().into_error());
+    };
+    let body = match json_object_body(&request) {
+        Ok(body) => body,
+        Err(error) => return Err(error.into_error()),
+    };
+    let (title, description) = match parse_patch_record_body(&body) {
+        Ok(parsed) => parsed,
+        Err(error) => return Err(error.into_error()),
+    };
+    let write = RecordWrite::Patch {
+        title,
+        description,
+        if_match: request.header("if-match").map(str::to_string),
+    };
+    let record = mutate_record(&user, &audit_context(&request), id, write).await?;
+    Ok(record_write_response(record))
+}
+
+/// `POST /api/v1/records/{id}/archive` — archive an active
+/// record; archiving an already-archived one is a no-op
+/// success (module docs).
+pub async fn records_archive(
+    Params(id): Params<String>,
+    Authenticated(user): Authenticated<User>,
+    request: Request,
+) -> laravel::Result<Response> {
+    let Some(id) = parse_record_id(&id) else {
+        return Err(ApiError::record_not_found().into_error());
+    };
+    if let Err(error) = empty_body_only(&request) {
+        return Err(error.into_error());
+    }
+    let record = mutate_record(&user, &audit_context(&request), id, RecordWrite::Archive).await?;
+    Ok(record_write_response(record))
+}
+
+/// `POST /api/v1/records/{id}/restore` — restore an archived
+/// record to active; restoring an already-active one is a
+/// no-op success (module docs).
+pub async fn records_restore(
+    Params(id): Params<String>,
+    Authenticated(user): Authenticated<User>,
+    request: Request,
+) -> laravel::Result<Response> {
+    let Some(id) = parse_record_id(&id) else {
+        return Err(ApiError::record_not_found().into_error());
+    };
+    if let Err(error) = empty_body_only(&request) {
+        return Err(error.into_error());
+    }
+    let record = mutate_record(&user, &audit_context(&request), id, RecordWrite::Restore).await?;
+    Ok(record_write_response(record))
+}
+
+/// `POST /api/v1/records/{id}/transfer-ownership` — transfer
+/// ownership to a user or unit, behind the dual gate, with a
+/// required reason (module docs).
+pub async fn records_transfer_ownership(
+    Params(id): Params<String>,
+    Authenticated(user): Authenticated<User>,
+    request: Request,
+) -> laravel::Result<Response> {
+    let Some(id) = parse_record_id(&id) else {
+        return Err(ApiError::record_not_found().into_error());
+    };
+    let body = match json_object_body(&request) {
+        Ok(body) => body,
+        Err(error) => return Err(error.into_error()),
+    };
+    let (owner_type, owner_id, reason) = match parse_transfer_record_body(&body) {
+        Ok(parsed) => parsed,
+        Err(error) => return Err(error.into_error()),
+    };
+    let write = RecordWrite::Transfer {
+        owner_type,
+        owner_id,
+        reason,
+    };
+    let record = mutate_record(&user, &audit_context(&request), id, write).await?;
+    Ok(record_write_response(record))
+}
+
+/// `POST /api/v1/records/{id}/assign` — set or clear the
+/// assignee, keeping the assignment history (module docs).
+pub async fn records_assign(
+    Params(id): Params<String>,
+    Authenticated(user): Authenticated<User>,
+    request: Request,
+) -> laravel::Result<Response> {
+    let Some(id) = parse_record_id(&id) else {
+        return Err(ApiError::record_not_found().into_error());
+    };
+    let body = match json_object_body(&request) {
+        Ok(body) => body,
+        Err(error) => return Err(error.into_error()),
+    };
+    let (assignee_user_id, reason) = match parse_assign_record_body(&body) {
+        Ok(parsed) => parsed,
+        Err(error) => return Err(error.into_error()),
+    };
+    let write = RecordWrite::Assign {
+        assignee_user_id,
+        reason,
+    };
+    let record = mutate_record(&user, &audit_context(&request), id, write).await?;
+    Ok(record_write_response(record))
+}
+
+/// The atomic write (module docs): scope, state and reference
+/// rules judged on locked rows inside the transaction, then
+/// the record update, its history row (transfer/assign) and
+/// exactly one audit event, all or nothing. A no-op returns
+/// the locked row untouched; every refusal rolls back with
+/// nothing changed and no success event.
+async fn mutate_record(
+    user: &User,
+    context: &crate::support::user_role_management::AuditContext,
+    record_id: i64,
+    write: RecordWrite,
+) -> laravel::Result<Record> {
+    let actor = user.clone();
+    let context = context.clone();
+
+    Box::pin(db::transaction(async move |_| {
+        // Lock order, the create pattern: involved account rows
+        // in id order first, then the scope locks (hierarchy
+        // advisory + actor + memberships), then the record row
+        // itself FOR UPDATE — scope and state are judged on
+        // that fresh row, so a concurrent transfer/archive
+        // cannot slip a stale scope past the check.
+        let mut user_ids = vec![actor.id];
+        if let Some(target_id) = write.target_user_id() {
+            user_ids.push(target_id);
+        }
+        user_ids.sort_unstable();
+        user_ids.dedup();
+        let _locked_users: Vec<i64> = db::table("users")
+            .filter(col("id").is_in(user_ids))
+            .order_by("id")
+            .lock_for_update()
+            .pluck("id")
+            .await?;
+        access::lock_scope_write(&actor).await?;
+
+        // The actor, re-read under lock: an account deactivated
+        // since the token resolved cannot write, and the write
+        // permission is re-checked fresh so a revocation since
+        // the gate middleware still refuses (fail-closed).
+        let actor_active = User::query()
+            .filter(User::id.eq(actor.id))
+            .filter(User::deleted_at.is_null())
+            .first()
+            .await?
+            .is_some();
+        if !actor_active {
+            return Err(ApiError::unauthenticated().into_error());
+        }
+        if !authorization::has_permission(&actor, "manage_records").await?
+            || (matches!(write, RecordWrite::Transfer { .. })
+                && !authorization::has_permission(&actor, "transfer_record_ownership").await?)
+        {
+            return Err(ApiError::forbidden().into_error());
+        }
+
+        let _locked_record: Option<i64> = db::table("records")
+            .filter(col("id").eq(record_id))
+            .lock_for_update()
+            .value("id")
+            .await?;
+        let accessible_ids = access::accessible_unit_ids(&actor).await?;
+        let Some(record) = Record::query().filter(Record::id.eq(record_id)).first().await? else {
+            return Err(ApiError::record_not_found().into_error());
+        };
+        if !record_visible(&record, actor.id, &accessible_ids) {
+            return Err(ApiError::record_not_found().into_error());
+        }
+
+        // State and no-op judgement, per operation. An archived
+        // record refuses patch/transfer/assign before the
+        // no-op check; a no-op returns the row untouched (no
+        // version, history or audit change).
+        let before = record_envelope(&record);
+        let now: Timestamp = laravel::now().into();
+        let mut after = record.clone();
+        let mut extra_changes = json!({});
+        match &write {
+            RecordWrite::Patch {
+                title,
+                description,
+                if_match,
+            } => {
+                let expected = match parse_record_if_match(if_match.as_deref()) {
+                    Ok(expected) => expected,
+                    Err(error) => return Err(error.into_error()),
+                };
+                if expected != record.version {
+                    return Err(ApiError::record_version_conflict().into_error());
+                }
+                if record.is_archived() {
+                    return Err(ApiError::record_archived().into_error());
+                }
+                let new_title = title.clone().unwrap_or_else(|| record.title.clone());
+                let new_description = description.clone().unwrap_or_else(|| record.description.clone());
+                if new_title == record.title && new_description == record.description {
+                    return Ok(record);
+                }
+                extra_changes = json!({
+                    "title_changed": new_title != record.title,
+                    "description_changed": new_description != record.description,
+                });
+                after.title = new_title;
+                after.description = new_description;
+            }
+            RecordWrite::Archive => {
+                if record.is_archived() {
+                    return Ok(record);
+                }
+                after.status = Record::STATUS_ARCHIVED.to_string();
+                after.archived_at = Some(now);
+                after.archived_by = Some(actor.id);
+            }
+            RecordWrite::Restore => {
+                if !record.is_archived() {
+                    return Ok(record);
+                }
+                after.status = Record::STATUS_ACTIVE.to_string();
+                after.archived_at = None;
+                after.archived_by = None;
+            }
+            RecordWrite::Transfer {
+                owner_type,
+                owner_id,
+                reason,
+            } => {
+                if record.is_archived() {
+                    return Err(ApiError::record_archived().into_error());
+                }
+                if record.owner_type == *owner_type && record.owner_id == *owner_id {
+                    return Ok(record);
+                }
+                // The new owner reference, judged together with
+                // the caller's scope: a unit owner outside the
+                // accessible units — or not existing,
+                // identically — is the related-unit 403; a
+                // personal owner must be an existing active
+                // account, else 422 naming the field.
+                if owner_type == Record::OWNER_UNIT {
+                    if !accessible_ids.contains(owner_id) {
+                        return Err(ApiError::related_unit_out_of_scope().into_error());
+                    }
+                } else {
+                    let active = User::query()
+                        .filter(User::id.eq(*owner_id))
+                        .filter(User::deleted_at.is_null())
+                        .first()
+                        .await?
+                        .is_some();
+                    if !active {
+                        return Err(
+                            ApiError::validation(field_errors("owner_id", "مقدار این فیلد معتبر نیست.")).into_error(),
+                        );
+                    }
+                }
+                extra_changes = json!({ "reason_present": !reason.is_empty() });
+                after.owner_type = owner_type.clone();
+                after.owner_id = *owner_id;
+            }
+            RecordWrite::Assign {
+                assignee_user_id,
+                reason,
+            } => {
+                if record.is_archived() {
+                    return Err(ApiError::record_archived().into_error());
+                }
+                if record.assignee_user_id == *assignee_user_id {
+                    return Ok(record);
+                }
+                if let Some(assignee_id) = assignee_user_id {
+                    let active = User::query()
+                        .filter(User::id.eq(*assignee_id))
+                        .filter(User::deleted_at.is_null())
+                        .first()
+                        .await?
+                        .is_some();
+                    if !active {
+                        return Err(ApiError::validation(field_errors(
+                            "assignee_user_id",
+                            "مقدار این فیلد معتبر نیست.",
+                        ))
+                        .into_error());
+                    }
+                }
+                extra_changes = json!({ "reason_present": reason.is_some() });
+                after.assignee_user_id = *assignee_user_id;
+            }
+        }
+
+        // The effective mutation: version +1 exactly, the actor
+        // as last editor, `updated_at` moving with it. The
+        // record row is updated FIRST so the audit writer's
+        // visibility snapshot reads the final state.
+        after.version = record.version + 1;
+        after.updated_by_user_id = Some(actor.id);
+        after.updated_at = now;
+        db::table("records")
+            .filter(col("id").eq(record.id))
+            .update(values! {
+                title: after.title.clone(),
+                description: after.description.clone(),
+                status: after.status.clone(),
+                version: after.version,
+                owner_type: after.owner_type.clone(),
+                owner_id: after.owner_id,
+                assignee_user_id: after.assignee_user_id,
+                updated_by_user_id: after.updated_by_user_id,
+                archived_at: after.archived_at,
+                archived_by: after.archived_by,
+                updated_at: after.updated_at,
+            })
+            .await?;
+
+        // The operation's history row, same transaction: a
+        // failure here rolls the record update back with it.
+        match &write {
+            RecordWrite::Transfer {
+                owner_type,
+                owner_id,
+                reason,
+            } => {
+                create!(RecordOwnershipHistory {
+                    record_id: record.id,
+                    from_owner_type: Some(record.owner_type.clone()),
+                    from_owner_id: Some(record.owner_id),
+                    to_owner_type: owner_type.clone(),
+                    to_owner_id: *owner_id,
+                    changed_by_user_id: actor.id,
+                    reason: Some(reason.clone()),
+                })
+                .await?;
+            }
+            RecordWrite::Assign {
+                assignee_user_id,
+                reason,
+            } => {
+                create!(RecordAssignmentHistory {
+                    record_id: record.id,
+                    from_assignee_user_id: record.assignee_user_id,
+                    to_assignee_user_id: *assignee_user_id,
+                    changed_by_user_id: actor.id,
+                    reason: reason.clone(),
+                })
+                .await?;
+            }
+            _ => {}
+        }
+
+        // Exactly one audit event through the single writer:
+        // the before/after envelope (final-state snapshot
+        // included) plus the operation's presence/changed
+        // booleans — never content, a secret, or a national
+        // code. A writer failure rolls everything back.
+        let mut after_changes = record_envelope(&after);
+        if let (Some(after_map), Some(extra_map)) = (after_changes.as_object_mut(), extra_changes.as_object()) {
+            for (field, value) in extra_map {
+                after_map.insert(field.clone(), value.clone());
+            }
+        }
+        let authority = AuthorityContext::permission(write.authority_permission())
+            .map_err(|error| laravel::Error::new(500, error))?;
+        Box::pin(audit_writer::write(
+            AuditEvent::new(
+                AuditActor::authenticated(&actor).with_authority(authority),
+                write.action(),
+                AuditOutcome::Success,
+            )
+            .subject(AuditSubject::Record(record.id))
+            .changes(before, after_changes)
+            .request_metadata(context.ip_address.clone(), context.user_agent.clone()),
+        ))
+        .await?;
+
+        // Answer the stored row, re-read inside the
+        // transaction, so the DTO (timestamps included) is
+        // exactly what a later show returns.
+        let stored = Record::query()
+            .filter(Record::id.eq(record.id))
+            .first()
+            .await?
+            .expect("the record was just updated in this transaction");
+        Ok::<_, laravel::Error>(stored)
     }))
     .await
 }

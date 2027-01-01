@@ -10,8 +10,8 @@ use crate::http::middleware::{
     require_api_rate_limit, require_audit_access, require_password_changed,
 };
 use crate::support::api_tokens::{
-    ApiTokenGuard, PERSONS_READ, RECORDS_READ, RECORDS_WRITE, ROLES_READ, ROLES_WRITE, TICKETS_WRITE, UNITS_READ,
-    USERS_READ, USERS_WRITE,
+    ApiTokenGuard, PERSONS_READ, RECORDS_READ, RECORDS_TRANSFER, RECORDS_WRITE, ROLES_READ, ROLES_WRITE, TICKETS_WRITE,
+    UNITS_READ, USERS_READ, USERS_WRITE,
 };
 
 pub fn routes(route: &mut Router) {
@@ -248,12 +248,18 @@ pub fn routes(route: &mut Router) {
                         route
                             .get("/audit-events/{id}", api_roles::audit_events_show)
                             .middleware(require_audit_access);
-                        // Records + Audit task 9 of 12: the
-                        // records create/list/show trio behind
-                        // `records:read|write` + fresh
-                        // `manage_records`, in the same order.
-                        // The task-10 writes and task-11
-                        // history stay unrouted (404/405).
+                        // Records + Audit tasks 9-10 of 12: the
+                        // records create/list/show trio and the
+                        // five writes behind `records:read|write`
+                        // + fresh `manage_records`, in the same
+                        // order; ownership transfer stacks BOTH
+                        // gates (`records:write` +
+                        // `manage_records` and
+                        // `records:transfer` +
+                        // `transfer_record_ownership`), so
+                        // either half alone refusing is a 403.
+                        // The task-11 history stays unrouted
+                        // (404).
                         route
                             .get("/records", api_records::records_index)
                             .middleware(require_api_access(RECORDS_READ, &["manage_records"]));
@@ -263,6 +269,25 @@ pub fn routes(route: &mut Router) {
                         route
                             .get("/records/{id}", api_records::records_show)
                             .middleware(require_api_access(RECORDS_READ, &["manage_records"]));
+                        route
+                            .patch("/records/{id}", api_records::records_update)
+                            .middleware(require_api_access(RECORDS_WRITE, &["manage_records"]));
+                        route
+                            .post("/records/{id}/archive", api_records::records_archive)
+                            .middleware(require_api_access(RECORDS_WRITE, &["manage_records"]));
+                        route
+                            .post("/records/{id}/restore", api_records::records_restore)
+                            .middleware(require_api_access(RECORDS_WRITE, &["manage_records"]));
+                        route
+                            .post(
+                                "/records/{id}/transfer-ownership",
+                                api_records::records_transfer_ownership,
+                            )
+                            .middleware(require_api_access(RECORDS_WRITE, &["manage_records"]))
+                            .middleware(require_api_access(RECORDS_TRANSFER, &["transfer_record_ownership"]));
+                        route
+                            .post("/records/{id}/assign", api_records::records_assign)
+                            .middleware(require_api_access(RECORDS_WRITE, &["manage_records"]));
                         route
                             .get("/tickets/meta", api::tickets_meta)
                             .middleware(require_api_access(TICKETS_WRITE, &["create_ticket"]));

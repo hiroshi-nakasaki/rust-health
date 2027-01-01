@@ -6,10 +6,11 @@ use crate::models::{Unit, User};
 /// One business record (رکورد) — Records + Audit task 8 of 12
 /// (migration `000015`), the core schema of the records contract
 /// (records-and-data-ownership v1.1 sections 2, 3, 6, 8).
-/// Task 9 of 12 adds the create/list/show API
-/// (`src/http/handlers/api_records.rs`, PLANNED 9 -> 6); the
-/// write operations (task 10) and history (task 11) are still
-/// unrouted.
+/// Task 9 of 12 adds the create/list/show API and task 10 of
+/// 12 the write operations (PATCH/archive/restore/
+/// transfer-ownership/assign, migration `000016` for
+/// `updated_by_user_id`) in `src/http/handlers/api_records.rs`
+/// (PLANNED 9 -> 6 -> 1); history (task 11) is still unrouted.
 ///
 /// The section-3 concepts are independent columns and must never
 /// be merged: Owner (`owner_type` + `owner_id`, polymorphic —
@@ -54,6 +55,12 @@ pub struct Record {
     pub recording_unit_id: Option<i64>,
     pub subject_unit_id: Option<i64>,
     pub assignee_user_id: Option<i64>,
+    /// Who last effectively mutated the record (migration
+    /// `000016`, task 10 of 12; records v1.1 section 2's last
+    /// editor, paired with `updated_at`). NULL until the first
+    /// effective mutation and after that account is hard-deleted
+    /// (SET NULL, like the assignee).
+    pub updated_by_user_id: Option<i64>,
     pub archived_at: Option<Timestamp>,
     /// Who archived the record (`records.archived_by` →
     /// `users.id`, SET NULL). May be NULL on an archived record
@@ -83,6 +90,11 @@ pub struct Record {
     /// `archived_by` — that is the column field above.
     #[belongs_to(foreign_key = "archived_by")]
     pub archived_by_user: BelongsTo<Option<User>>,
+    /// The last editor (`records.updated_by_user_id` →
+    /// `users.id`, SET NULL), when the record has been
+    /// effectively mutated since creation.
+    #[belongs_to(foreign_key = "updated_by_user_id")]
+    pub updated_by: BelongsTo<Option<User>>,
     /// Ownership history rows, oldest first is the caller's
     /// ordering (`record_ownership_history.record_id` → this
     /// record, RESTRICT, append-only).

@@ -2129,7 +2129,7 @@ on local Postgres (35 tables). Freeze on 0.7 until Records +
 Audit planning ends; any move to 1.0 needs Hiroshi's separate
 decision.
 
-## Records + Audit section (tasks 1-9 of 12 done; tickets paused)
+## Records + Audit section (tasks 1-10 of 12 done; tickets paused)
 
 Task 1 of 12 done 2026-12-30: contracts-first OpenAPI + vocabulary,
 no handler and no external behavior change beyond minting the new
@@ -3001,3 +3001,110 @@ green, clippy/fmt/frontend clean, PLANNED exactly 6,
 Laravel Rust frozen at 0.7. Next: 10/12 record write
 operations, 11/12 history + conformance (PLANNED back to
 0), 12 phase close. Tickets stay paused; no ticket files.
+
+Task 10 of 12 done 2027-01-01: record write operations
+(`PATCH /api/v1/records/{id}`,
+`POST /api/v1/records/{id}/archive|restore|
+transfer-ownership|assign` in
+`src/http/handlers/api_records.rs`, routes in
+`src/routes/api.rs` inside the auth -> rate limit ->
+must-change -> gate order), exactly per
+`contracts/openapi.yaml` (`x-planned` /
+`x-implementation-task` removed from these five operations
+only, PLANNED 6 -> 1 with only history left for 11/12,
+`info.version` 1.5.0 -> 1.6.0; contracts still f4a3254,
+records v1.1, audit v1.3). Gates: writes `records:write` +
+fresh `manage_records`, transfer the dual gate
+(`records:write` + `records:transfer` AND `manage_records`
++ `transfer_record_ownership`, two stacked gates like
+`POST /users`), attenuation-only, fail-closed without a
+current token (`acting_as` included), must-change judged
+first, and the permission re-checked fresh inside the
+locked transaction. Scope is the task-9 visibility judged
+on the fresh row locked `FOR UPDATE` inside the
+transaction (lock order: involved user rows in id order,
+then `access::lock_scope_write`, then the record row;
+actor re-read active under lock, deactivated = 401) — the
+current/final owner governs, never the creation snapshot,
+creator/assignee alone never opens a unit record, no admin
+shortcut, out-of-scope/missing/non-numeric/zero/negative
+the identical `404 RECORD_NOT_FOUND`. Spec-over-task-
+defaults decisions, recorded explicitly: PATCH edits
+`title`/`description` only (no related-unit fields exist
+on it, so `RELATED_UNIT_OUT_OF_SCOPE` is unreachable
+there; owner/recording/subject/assignee/creator/version/
+status/archived_* are unknown fields, 422 naming each; at
+least one field, `description: null` clears, title trimmed
+like create) behind the required quoted-version `If-Match`
+(missing/malformed 422 naming `if_match`, judged after
+scope like the user edit; stale 409
+`RECORD_VERSION_CONFLICT` on the fresh row, before the
+archived check; archive/restore/transfer/assign take no
+`If-Match`); archive/restore take no body (absent/empty/
+`{}` only, else 422 naming `body`) and an invalid
+transition is a no-op success, not the task-note 409 —
+likewise an unchanged patch, same-owner transfer and
+same-assignee assign are 200 no-ops (version,
+`updated_by_user_id`, history and audit untouched), while
+PATCH/transfer/assign on an archived record refuse 409
+`RECORD_ARCHIVED` even when they would be no-ops, before
+reference validation. Transfer `reason` is required
+(trimmed, stored in the ownership history; audit carries
+`reason_present` only), assign `reason` optional (blank =
+null, assignment history), `assignee_user_id` key required
+and nullable (unassign). Reference rules judged inside
+after scope/archived/no-op (a no-op short-circuits before
+them): unit owner outside `accessibleUnitIds` or
+nonexistent identically 403 `RELATED_UNIT_OUT_OF_SCOPE`,
+personal owner/assignee existing active else 422 naming
+the field; no `RECORD_SCOPE_REQUIRED` on transfer (spec
+silent — a unit-less record transferred to another
+personal owner stays visible to its creator/assignee per
+gap 12, recorded). Migration `000016` adds
+`records.updated_by_user_id` (nullable FK SET NULL +
+index, model field + `updated_by` relation), closing the
+task-9 gap: set to the actor on every effective mutation
+of the five operations (paired with `updated_at`), never
+on a no-op/refusal, null until the first effective
+mutation (DTO description updated to match). Every
+effective mutation increments `version` by exactly one,
+writes its ownership/assignment history row where the
+operation has one, and exactly one
+`record.updated|archived|restored|ownership_transferred|
+assigned` through the single Audit writer in the same
+transaction — record row updated first, so the writer's
+snapshot carries the final owner/status/version (transfer
+to a unit snapshots the new unit, to a unit-less personal
+owner `hidden`; read side narrows by current relations,
+never wider); authority `manage_records`, transfer
+`transfer_record_ownership` (the dual gate's
+distinguishing half, recorded); changes are the
+before/after envelope (ids/status/version/owner/recording/
+subject/assignee/updated_by/archived_by) plus
+title/description presence and `title_changed`/
+`description_changed` booleans and `reason_present` —
+three writer-allowlist additions, never title/description/
+reason content, secret or national code (the spec's
+"before/after values" read through the allowlist).
+Refusals/no-ops write no success event and no DENIED
+event (spec does not ask); audit/history failure rolls
+record + history + audit back together (trigger-tested).
+Responses are `200 {data: DTO}` + version `ETag`, the DTO
+re-read from the stored row inside the transaction.
+Tests: 7 new integration tests in `tests/api_records.rs`
+(real tokens; gate four states + dual-gate subsets +
+must-change ordering, patch/no-op/If-Match/forged-field
+matrix incl. archived order, write scope matrix with
+identical three-way 404s, archive/restore lifecycle +
+no-op + final-state snapshot, transfer history/audit/
+refusals/final-owner visibility incl. audit-read leaving
+with the record, assign/unassign/no-op/refusals,
+atomicity under failing audit and both history writes),
+1 new contract test pinning the five writes (PLANNED
+exactly 1, implemented-409 list gains patch/transfer/
+assign, archive/restore document no 409), schema test
+pins the new column/FK/index; 444 tests green,
+clippy/fmt/frontend clean, PLANNED exactly 1, Laravel
+Rust frozen at 0.7. Next: 11/12 history + conformance
+(PLANNED back to 0), 12/12 phase close. Tickets stay
+paused; no ticket files.

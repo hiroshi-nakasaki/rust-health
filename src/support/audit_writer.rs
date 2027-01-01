@@ -25,7 +25,12 @@
 //! through the DTO even though every production write is
 //! already sanitized here. PLANNED drops from 11 to 9.
 //! Task 9 of 12 gives `Record` subjects their snapshot rule
-//! (below) as `record.created` becomes the first record event.
+//! (below) as `record.created` becomes the first record event,
+//! and task 10 of 12 emits the remaining `record.*` actions
+//! (updated/archived/restored/ownership_transferred/assigned)
+//! from the record write operations, always after the record
+//! row itself is updated inside the transaction, so the
+//! snapshot carries the final owner/status/version state.
 //!
 //! Atomicity and fail-closed behavior (audit contract section
 //! 7): [`write`] opens no transaction and no separate
@@ -108,8 +113,8 @@ fn refuse<T>(error: AuditWriteError) -> laravel::Result<T> {
 /// `audit.read` is emitted since task 6 (one row per
 /// successful `GET /api/v1/audit-events` list/detail read;
 /// task 7 extended it to the legacy API and web list reads).
-/// The remaining
-/// variants are not emitted yet: `record.*` (tasks 9-11).
+/// `record.created` is emitted since task 9 and the other
+/// `record.*` variants since task 10 (the record writes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AuditAction {
     // Current vocabulary — auth listeners.
@@ -512,8 +517,13 @@ const ALLOWED_FIELDS: &[&str] = &[
     "audit_event_id",
     // Record envelope (tasks 9-11): ids, status, version and
     // free-text presence booleans only, never the content.
+    // Task 10 adds the last-editor/archiver ids and the
+    // title/description changed booleans (which field an edit
+    // touched, never its before/after content).
     "title_present",
     "description_present",
+    "title_changed",
+    "description_changed",
     "status",
     "version",
     "owner_type",
@@ -522,6 +532,8 @@ const ALLOWED_FIELDS: &[&str] = &[
     "recording_unit_id",
     "subject_unit_id",
     "assignee_user_id",
+    "updated_by_user_id",
+    "archived_by_user_id",
 ];
 
 /// Boolean-only fields: a non-boolean value under one of
@@ -534,6 +546,8 @@ const ALLOWED_FIELDS: &[&str] = &[
 const BOOLEAN_FIELDS: &[&str] = &[
     "title_present",
     "description_present",
+    "title_changed",
+    "description_changed",
     "must_change_password",
     "settings_present",
     "label_present",

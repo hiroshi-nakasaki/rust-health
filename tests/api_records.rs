@@ -4,7 +4,7 @@ use app::models::{
     ActivityLog, IdempotencyKey, Person, Record, RecordAssignmentHistory, RecordOwnershipHistory, Unit, UnitType, User,
     UserUnit,
 };
-use app::support::api_tokens::{self, AUDIT_READ, RECORDS_READ, RECORDS_WRITE, USERS_READ};
+use app::support::api_tokens::{self, AUDIT_READ, RECORDS_READ, RECORDS_TRANSFER, RECORDS_WRITE, USERS_READ};
 use app::support::national_code;
 use laravel::db::{self, col, values};
 use laravel::model::{create, joined};
@@ -13,9 +13,12 @@ use laravel::testing::prelude::*;
 use serde_json::json;
 use spatie_permission::PermissionRegistrar;
 
-// Records + Audit task 9 of 12: `POST /api/v1/records`,
-// `GET /api/v1/records` and `GET /api/v1/records/{id}`
-// (PLANNED 9 -> 6), exactly per `contracts/openapi.yaml`.
+// Records + Audit tasks 9-10 of 12: `POST /api/v1/records`,
+// `GET /api/v1/records`, `GET /api/v1/records/{id}` and the
+// five writes `PATCH /api/v1/records/{id}`,
+// `POST /api/v1/records/{id}/archive|restore|
+// transfer-ownership|assign` (PLANNED 9 -> 6 -> 1; history
+// stays 404), exactly per `contracts/openapi.yaml`.
 // Gates `records:read|write` + fresh `manage_records`,
 // attenuation-only, fail-closed without a current token,
 // inside auth -> rate limit -> must-change -> gate.
@@ -107,6 +110,12 @@ async fn records_token(user: &User) -> laravel::Result<String> {
     token_for(user, &[RECORDS_READ, RECORDS_WRITE]).await
 }
 
+/// A caller who also passes the transfer dual gate.
+async fn transfer_token(user: &User) -> laravel::Result<String> {
+    grant(user, &["manage_records", "transfer_record_ownership"]).await?;
+    token_for(user, &[RECORDS_READ, RECORDS_WRITE, RECORDS_TRANSFER]).await
+}
+
 async fn make_unit(name: &str, parent_id: Option<i64>) -> laravel::Result<Unit> {
     create!(Unit {
         name: name.to_string(),
@@ -162,12 +171,56 @@ async fn record_count() -> laravel::Result<usize> {
 }
 
 async fn created_audits() -> laravel::Result<Vec<ActivityLog>> {
+    audits_of("record.created").await
+}
+
+async fn audits_of(action: &str) -> laravel::Result<Vec<ActivityLog>> {
     let mut rows = ActivityLog::query()
-        .filter(ActivityLog::activity_type.eq("record.created"))
+        .filter(ActivityLog::activity_type.eq(action))
         .get()
         .await?;
     rows.sort_by_key(|row| row.id);
     Ok(rows)
+}
+
+/// Every `record.*` audit row, oldest first.
+async fn record_audits() -> laravel::Result<Vec<ActivityLog>> {
+    let mut rows = Vec::new();
+    for action in [
+        "record.created",
+        "record.updated",
+        "record.archived",
+        "record.restored",
+        "record.ownership_transferred",
+        "record.assigned",
+    ] {
+        rows.extend(audits_of(action).await?);
+    }
+    rows.sort_by_key(|row| row.id);
+    Ok(rows)
+}
+
+async fn fresh_record(id: i64) -> laravel::Result<Record> {
+    Record::query().find_or_fail(id).await
+}
+
+/// One `{field, before, after}` entry of an audit row.
+fn audit_change<'a>(audit: &'a ActivityLog, field: &str) -> &'a serde_json::Value {
+    audit
+        .changes
+        .as_array()
+        .expect("changes is a list")
+        .iter()
+        .find(|change| change["field"] == field)
+        .unwrap_or_else(|| panic!("no {field} change in {}", audit.changes))
+}
+
+async fn soft_delete(user: &User) -> laravel::Result<()> {
+    db::table("users")
+        .filter(col("id").eq(user.id))
+        .update(values! { deleted_at: laravel::now() })
+        .await?;
+    Ok(())
 }
 
 async fn raw_sql(sql: &'static str) -> laravel::Result<()> {
@@ -1115,7 +1168,7 @@ async fn create_is_atomic_when_audit_or_history_fails(app: Application) -> larav
 }
 
 #[laravel::test]
-async fn planned_writes_stay_unrouted_and_audit_read_follows_the_record(app: Application) -> laravel::Result<()> {
+async fn history_stays_unrouted_and_audit_read_follows_the_record(app: Application) -> laravel::Result<()> {
     let unit = make_unit("unit-a", None).await?;
     let outside = make_unit("unit-outside", None).await?;
     let caller = make_user(Some(unit.id)).await?;
@@ -1136,30 +1189,18 @@ async fn planned_writes_stay_unrouted_and_audit_read_follows_the_record(app: App
     created.assert_status(201);
     let record_id = created.json()["data"]["id"].as_i64().expect("record id");
 
-    // Task 10/11 operations do not exist yet, authenticated or
-    // not: 404, or 405 where the path is routed for GET.
-    assert_envelope(
-        &app.patch(format!("/api/v1/records/{record_id}"))
-            .token(&token)
-            .json(json!({ "title": "x" }))
-            .await,
-        405,
-        "RESOURCE_NOT_FOUND",
-    );
-    for action in ["archive", "restore", "transfer-ownership", "assign"] {
-        assert_envelope(
-            &app.post(format!("/api/v1/records/{record_id}/{action}"))
-                .token(&token)
-                .json(json!({}))
-                .await,
-            404,
-            "RESOURCE_NOT_FOUND",
-        );
-    }
+    // The task-11 history operation does not exist yet: the
+    // unknown-route 404 envelope, authenticated or not. (The
+    // task-10 writes are routed; their tests are below.)
     assert_envelope(
         &app.get(format!("/api/v1/records/{record_id}/history"))
             .token(&token)
             .await,
+        404,
+        "RESOURCE_NOT_FOUND",
+    );
+    assert_envelope(
+        &app.get(format!("/api/v1/records/{record_id}/history")).await,
         404,
         "RESOURCE_NOT_FOUND",
     );
@@ -1178,8 +1219,9 @@ async fn planned_writes_stay_unrouted_and_audit_read_follows_the_record(app: App
 
     // …and leaves with the record when it is transferred out
     // of scope: the snapshot never widens, the current owner
-    // governs. (Direct row update stands in for the task-10
-    // transfer, which does not exist yet.)
+    // governs. (Direct row update: the API transfer refuses a
+    // unit owner outside the caller's scope, so this shape
+    // arrives only through another caller's transfer.)
     db::table("records")
         .filter(col("id").eq(record_id))
         .update(values! {
@@ -1202,5 +1244,1315 @@ async fn planned_writes_stay_unrouted_and_audit_read_follows_the_record(app: App
         0,
         "the event left with the record"
     );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------
+// Task 10 of 12: the five record writes.
+// ---------------------------------------------------------------------
+
+#[laravel::test]
+async fn write_gates_fail_closed_and_transfer_needs_the_dual_gate(app: Application) -> laravel::Result<()> {
+    let unit = make_unit("unit-a", None).await?;
+    let caller = make_user(Some(unit.id)).await?;
+    attach_to(&caller, unit.id).await?;
+    let token = records_token(&caller).await?;
+    let other = make_user(None).await?;
+    let record = seed_record(Seed {
+        title: "gated",
+        creator: caller.id,
+        owner_type: "unit",
+        owner_id: unit.id,
+        recording: None,
+        subject: None,
+        assignee: None,
+        archived: false,
+    })
+    .await?;
+    let patch_path = format!("/api/v1/records/{}", record.id);
+    let action_path = |action: &str| format!("/api/v1/records/{}/{action}", record.id);
+
+    // No token: the identical 401 on all five writes.
+    assert_envelope(
+        &app.patch(&patch_path)
+            .header("if-match", "\"1\"")
+            .json(json!({ "title": "x" }))
+            .await,
+        401,
+        "AUTH_UNAUTHENTICATED",
+    );
+    for action in ["archive", "restore"] {
+        assert_envelope(&app.post(action_path(action)).await, 401, "AUTH_UNAUTHENTICATED");
+    }
+    assert_envelope(
+        &app.post(action_path("transfer-ownership"))
+            .json(json!({ "owner_type": "user", "owner_id": other.id, "reason": "r" }))
+            .await,
+        401,
+        "AUTH_UNAUTHENTICATED",
+    );
+    assert_envelope(
+        &app.post(action_path("assign"))
+            .json(json!({ "assignee_user_id": other.id }))
+            .await,
+        401,
+        "AUTH_UNAUTHENTICATED",
+    );
+
+    // `acting_as` (no current token): fail-closed 403 on all
+    // five, even though the account holds `manage_records`.
+    assert_envelope(
+        &app.patch(&patch_path)
+            .acting_as(&caller)
+            .header("if-match", "\"1\"")
+            .json(json!({ "title": "x" }))
+            .await,
+        403,
+        "AUTH_FORBIDDEN",
+    );
+    for action in ["archive", "restore", "transfer-ownership", "assign"] {
+        assert_envelope(
+            &app.post(action_path(action)).acting_as(&caller).json(json!({})).await,
+            403,
+            "AUTH_FORBIDDEN",
+        );
+    }
+
+    // Ability without the permission, and the read ability
+    // alone, both refuse the writes (attenuation-only).
+    let ability_only = make_user(Some(unit.id)).await?;
+    attach_to(&ability_only, unit.id).await?;
+    let ability_token = token_for(&ability_only, &[RECORDS_READ, RECORDS_WRITE, RECORDS_TRANSFER]).await?;
+    assert_envelope(
+        &app.patch(&patch_path)
+            .token(&ability_token)
+            .header("if-match", "\"1\"")
+            .json(json!({ "title": "x" }))
+            .await,
+        403,
+        "AUTH_FORBIDDEN",
+    );
+    assert_envelope(
+        &app.post(action_path("archive")).token(&ability_token).await,
+        403,
+        "AUTH_FORBIDDEN",
+    );
+    let read_only = token_for(&caller, &[RECORDS_READ]).await?;
+    assert_envelope(
+        &app.post(action_path("assign"))
+            .token(&read_only)
+            .json(json!({ "assignee_user_id": other.id }))
+            .await,
+        403,
+        "AUTH_FORBIDDEN",
+    );
+
+    // The transfer dual gate: every proper subset refuses.
+    // (a) `manage_records` + `records:write` alone (the plain
+    // write gate) cannot transfer.
+    assert_envelope(
+        &app.post(action_path("transfer-ownership"))
+            .token(&token)
+            .json(json!({ "owner_type": "user", "owner_id": other.id, "reason": "r" }))
+            .await,
+        403,
+        "AUTH_FORBIDDEN",
+    );
+    // (b) Both permissions but no `records:transfer` ability.
+    let both_perms = make_user(Some(unit.id)).await?;
+    attach_to(&both_perms, unit.id).await?;
+    grant(&both_perms, &["manage_records", "transfer_record_ownership"]).await?;
+    let write_only = token_for(&both_perms, &[RECORDS_WRITE]).await?;
+    assert_envelope(
+        &app.post(action_path("transfer-ownership"))
+            .token(&write_only)
+            .json(json!({ "owner_type": "user", "owner_id": other.id, "reason": "r" }))
+            .await,
+        403,
+        "AUTH_FORBIDDEN",
+    );
+    // (c) Both abilities but only the transfer permission: the
+    // special permission never substitutes for visibility.
+    let transfer_perm_only = make_user(Some(unit.id)).await?;
+    attach_to(&transfer_perm_only, unit.id).await?;
+    grant(&transfer_perm_only, &["transfer_record_ownership"]).await?;
+    let both_abilities = token_for(&transfer_perm_only, &[RECORDS_WRITE, RECORDS_TRANSFER]).await?;
+    assert_envelope(
+        &app.post(action_path("transfer-ownership"))
+            .token(&both_abilities)
+            .json(json!({ "owner_type": "user", "owner_id": other.id, "reason": "r" }))
+            .await,
+        403,
+        "AUTH_FORBIDDEN",
+    );
+    // (d) Both permissions but only the transfer ability.
+    let transfer_ability_only = token_for(&both_perms, &[RECORDS_TRANSFER]).await?;
+    assert_envelope(
+        &app.post(action_path("transfer-ownership"))
+            .token(&transfer_ability_only)
+            .json(json!({ "owner_type": "user", "owner_id": other.id, "reason": "r" }))
+            .await,
+        403,
+        "AUTH_FORBIDDEN",
+    );
+    assert_eq!(
+        fresh_record(record.id).await?.version,
+        1,
+        "no refused write changed the record"
+    );
+    assert_eq!(record_audits().await?.len(), 0, "no refused write audited");
+
+    // Must-change is judged before the gate, on the writes too.
+    db::table("users")
+        .filter(col("id").eq(caller.id))
+        .update(values! { must_change_password: true })
+        .await?;
+    assert_envelope(
+        &app.patch(&patch_path)
+            .token(&read_only)
+            .header("if-match", "\"1\"")
+            .json(json!({ "title": "x" }))
+            .await,
+        403,
+        "PASSWORD_CHANGE_REQUIRED",
+    );
+    assert_envelope(
+        &app.post(action_path("archive")).token(&token).await,
+        403,
+        "PASSWORD_CHANGE_REQUIRED",
+    );
+
+    // The full dual gate transfers.
+    let dual = token_for(&both_perms, &[RECORDS_READ, RECORDS_WRITE, RECORDS_TRANSFER]).await?;
+    let transferred = app
+        .post(action_path("transfer-ownership"))
+        .token(&dual)
+        .json(json!({ "owner_type": "user", "owner_id": other.id, "reason": "واگذاری" }))
+        .await;
+    transferred.assert_ok();
+    assert_eq!(transferred.json()["data"]["owner_type"], "user");
+    assert_eq!(transferred.json()["data"]["owner_id"], other.id);
+    assert_eq!(transferred.json()["data"]["version"], 2);
+    Ok(())
+}
+
+#[laravel::test]
+async fn patch_edit_noop_if_match_and_strict_validation(app: Application) -> laravel::Result<()> {
+    let unit = make_unit("unit-a", None).await?;
+    let caller = make_user(Some(unit.id)).await?;
+    attach_to(&caller, unit.id).await?;
+    let second = make_user(Some(unit.id)).await?;
+    attach_to(&second, unit.id).await?;
+    let token = records_token(&caller).await?;
+    let second_token = records_token(&second).await?;
+    let record = seed_record(Seed {
+        title: "عنوان نخست",
+        creator: caller.id,
+        owner_type: "unit",
+        owner_id: unit.id,
+        recording: Some(unit.id),
+        subject: None,
+        assignee: None,
+        archived: false,
+    })
+    .await?;
+    let path = format!("/api/v1/records/{}", record.id);
+    let patch = |token: &str, if_match: Option<&str>, body: serde_json::Value| {
+        let app = &app;
+        let path = &path;
+        let token = token.to_string();
+        let if_match = if_match.map(str::to_string);
+        async move {
+            let request = app.patch(path).token(&token);
+            let request = match &if_match {
+                Some(value) => request.header("if-match", value),
+                None => request,
+            };
+            request.json(body).await
+        }
+    };
+
+    // An effective edit: title trimmed, description set,
+    // version +1 exactly, last editor recorded, relations and
+    // creator untouched, exactly one record.updated whose
+    // changes carry changed-booleans and the final envelope —
+    // never the content or a national code.
+    let edited = patch(
+        &token,
+        Some("\"1\""),
+        json!({ "title": "  عنوان تازه  ", "description": "شرح تازه" }),
+    )
+    .await;
+    edited.assert_ok();
+    assert_eq!(edited.header("etag"), Some("\"2\""));
+    let data = edited.json()["data"].clone();
+    assert_eq!(data["title"], "عنوان تازه");
+    assert_eq!(data["description"], "شرح تازه");
+    assert_eq!(data["version"], 2);
+    assert_eq!(data["updated_by_user_id"], caller.id);
+    assert_eq!(data["creator_user_id"], caller.id);
+    assert_eq!(data["owner_type"], "unit");
+    assert_eq!(data["owner_id"], unit.id);
+    assert_eq!(data["recording_unit_id"], unit.id);
+    let audits = audits_of("record.updated").await?;
+    assert_eq!(audits.len(), 1);
+    let audit = &audits[0];
+    assert_eq!(audit.user_id, Some(caller.id));
+    assert_eq!(audit.subject_type.as_deref(), Some("Record"));
+    assert_eq!(audit.subject_id, Some(record.id));
+    assert_eq!(audit.visibility, "units");
+    assert_eq!(audit.visibility_unit_ids.0, [unit.id]);
+    assert_eq!(audit_change(audit, "version")["before"], 1);
+    assert_eq!(audit_change(audit, "version")["after"], 2);
+    assert_eq!(audit_change(audit, "title_changed")["after"], true);
+    assert_eq!(audit_change(audit, "description_changed")["after"], true);
+    assert_eq!(audit_change(audit, "description_present")["before"], false);
+    assert_eq!(audit_change(audit, "description_present")["after"], true);
+    assert_eq!(audit_change(audit, "owner_id")["after"], unit.id);
+    assert_eq!(audit_change(audit, "status")["after"], "active");
+    let stored = format!("{} {}", audit.changes, audit.new_values.clone().unwrap_or(json!(null)));
+    assert!(!stored.contains("عنوان"), "no title content in audit: {stored}");
+    assert!(!stored.contains("شرح"), "no description content in audit: {stored}");
+    assert!(!stored.contains(&caller.n_code), "no national code in audit: {stored}");
+    let authority = audit.authority_context.clone().expect("authority recorded");
+    assert_eq!(authority["reference"], "manage_records");
+
+    // A no-op patch by another in-scope caller: 200, version
+    // and last editor unchanged, no second audit row.
+    let noop = patch(
+        &second_token,
+        Some("\"2\""),
+        json!({ "title": "عنوان تازه", "description": "شرح تازه" }),
+    )
+    .await;
+    noop.assert_ok();
+    assert_eq!(noop.header("etag"), Some("\"2\""));
+    assert_eq!(noop.json()["data"]["version"], 2);
+    assert_eq!(noop.json()["data"]["updated_by_user_id"], caller.id);
+    assert_eq!(
+        audits_of("record.updated").await?.len(),
+        1,
+        "a no-op writes no audit row"
+    );
+
+    // Stale If-Match: 409, nothing changes, no audit row.
+    assert_envelope(
+        &patch(&token, Some("\"1\""), json!({ "title": "دیگر" })).await,
+        409,
+        "RECORD_VERSION_CONFLICT",
+    );
+    assert_envelope(
+        &patch(&token, Some("\"0\""), json!({ "title": "دیگر" })).await,
+        409,
+        "RECORD_VERSION_CONFLICT",
+    );
+    // Missing or malformed If-Match: 422 naming if_match.
+    assert_validation(&patch(&token, None, json!({ "title": "x" })).await, "if_match");
+    for malformed in ["2", "\"x\"", "\"\"", "W/\"2\"", "\"2", "\"-1\"", "\"2.0\""] {
+        assert_validation(
+            &patch(&token, Some(malformed), json!({ "title": "x" })).await,
+            "if_match",
+        );
+    }
+    let fresh = fresh_record(record.id).await?;
+    assert_eq!(fresh.title, "عنوان تازه");
+    assert_eq!(fresh.version, 2);
+    assert_eq!(audits_of("record.updated").await?.len(), 1);
+
+    // Forged/unknown fields are named 422s, never ignored —
+    // owner/recording/subject/assignee change only through
+    // their own operations.
+    for field in [
+        "creator_user_id",
+        "owner_type",
+        "owner_id",
+        "recording_unit_id",
+        "subject_unit_id",
+        "assignee_user_id",
+        "status",
+        "version",
+        "archived_at",
+        "archived_by_user_id",
+        "updated_by_user_id",
+        "id",
+        "type",
+        "created_at",
+        "n_code",
+    ] {
+        let mut body = json!({ "title": "x" });
+        body[field] = json!(1);
+        assert_validation(&patch(&token, Some("\"2\""), body).await, field);
+    }
+    // At least one field; title/description strictness.
+    let empty = patch(&token, Some("\"2\""), json!({})).await;
+    assert_validation(&empty, "title");
+    assert_validation(&empty, "description");
+    assert_validation(&patch(&token, Some("\"2\""), json!({ "title": "   " })).await, "title");
+    assert_validation(
+        &patch(&token, Some("\"2\""), json!({ "title": "x".repeat(256) })).await,
+        "title",
+    );
+    assert_validation(&patch(&token, Some("\"2\""), json!({ "title": null })).await, "title");
+    assert_validation(
+        &patch(&token, Some("\"2\""), json!({ "description": "y".repeat(20_001) })).await,
+        "description",
+    );
+    assert_validation(
+        &patch(&token, Some("\"2\""), json!({ "description": 5 })).await,
+        "description",
+    );
+    assert_eq!(fresh_record(record.id).await?.version, 2, "refusals changed nothing");
+
+    // Clearing the description is an effective edit; a
+    // title-only edit then keeps it cleared.
+    let cleared = patch(&token, Some("\"2\""), json!({ "description": null })).await;
+    cleared.assert_ok();
+    assert_eq!(cleared.json()["data"]["description"], json!(null));
+    assert_eq!(cleared.json()["data"]["version"], 3);
+    let retitled = patch(&second_token, Some("\"3\""), json!({ "title": "عنوان سوم" })).await;
+    retitled.assert_ok();
+    assert_eq!(retitled.json()["data"]["description"], json!(null));
+    assert_eq!(retitled.json()["data"]["version"], 4);
+    assert_eq!(retitled.json()["data"]["updated_by_user_id"], second.id);
+    assert_eq!(audits_of("record.updated").await?.len(), 3);
+
+    // An archived record refuses the edit — even a no-op one —
+    // with the current If-Match; a stale one answers the
+    // version conflict first.
+    app.post(format!("/api/v1/records/{}/archive", record.id))
+        .token(&token)
+        .await
+        .assert_ok();
+    assert_eq!(fresh_record(record.id).await?.version, 5);
+    assert_envelope(
+        &patch(&token, Some("\"5\""), json!({ "title": "دیگر" })).await,
+        409,
+        "RECORD_ARCHIVED",
+    );
+    assert_envelope(
+        &patch(&token, Some("\"5\""), json!({ "title": "عنوان سوم" })).await,
+        409,
+        "RECORD_ARCHIVED",
+    );
+    assert_envelope(
+        &patch(&token, Some("\"4\""), json!({ "title": "دیگر" })).await,
+        409,
+        "RECORD_VERSION_CONFLICT",
+    );
+    assert_eq!(fresh_record(record.id).await?.version, 5);
+    assert_eq!(
+        audits_of("record.updated").await?.len(),
+        3,
+        "refused edits write no audit row"
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn write_scope_matrix_and_identical_404(app: Application) -> laravel::Result<()> {
+    let parent = make_unit("parent", None).await?;
+    let child = make_unit("child", Some(parent.id)).await?;
+    let outside = make_unit("outside", None).await?;
+    let caller = make_user(Some(parent.id)).await?;
+    attach_to(&caller, parent.id).await?;
+    let other = make_user(None).await?;
+    let token = transfer_token(&caller).await?;
+
+    let base = Seed {
+        title: "seed",
+        creator: other.id,
+        owner_type: "user",
+        owner_id: other.id,
+        recording: None,
+        subject: None,
+        assignee: None,
+        archived: false,
+    };
+    // Every visibility leg can write: unit owner, recording
+    // (descendant), subject, and the unit-less personal
+    // owner/creator/assignee.
+    let unit_owner = seed_record(Seed {
+        owner_type: "unit",
+        owner_id: parent.id,
+        ..base
+    })
+    .await?;
+    app.patch(format!("/api/v1/records/{}", unit_owner.id))
+        .token(&token)
+        .header("if-match", "\"1\"")
+        .json(json!({ "title": "edited" }))
+        .await
+        .assert_ok();
+    let recording_child = seed_record(Seed {
+        recording: Some(child.id),
+        ..base
+    })
+    .await?;
+    app.post(format!("/api/v1/records/{}/archive", recording_child.id))
+        .token(&token)
+        .await
+        .assert_ok();
+    let subject_archived = seed_record(Seed {
+        subject: Some(parent.id),
+        archived: true,
+        ..base
+    })
+    .await?;
+    app.post(format!("/api/v1/records/{}/restore", subject_archived.id))
+        .token(&token)
+        .await
+        .assert_ok();
+    let personal_owner = seed_record(Seed {
+        owner_id: caller.id,
+        ..base
+    })
+    .await?;
+    app.post(format!("/api/v1/records/{}/assign", personal_owner.id))
+        .token(&token)
+        .json(json!({ "assignee_user_id": other.id }))
+        .await
+        .assert_ok();
+    let personal_creator = seed_record(Seed {
+        creator: caller.id,
+        ..base
+    })
+    .await?;
+    app.post(format!("/api/v1/records/{}/transfer-ownership", personal_creator.id))
+        .token(&token)
+        .json(json!({ "owner_type": "user", "owner_id": caller.id, "reason": "r" }))
+        .await
+        .assert_ok();
+    let personal_assignee = seed_record(Seed {
+        assignee: Some(caller.id),
+        ..base
+    })
+    .await?;
+    app.patch(format!("/api/v1/records/{}", personal_assignee.id))
+        .token(&token)
+        .header("if-match", "\"1\"")
+        .json(json!({ "title": "edited" }))
+        .await
+        .assert_ok();
+
+    // A unit record outside scope refuses every write with
+    // the identical 404 — even for its creator and assignee —
+    // exactly like a missing or non-numeric id.
+    let transferred_away = seed_record(Seed {
+        creator: caller.id,
+        owner_type: "unit",
+        owner_id: outside.id,
+        recording: Some(outside.id),
+        assignee: Some(caller.id),
+        ..base
+    })
+    .await?;
+    let reference = app
+        .patch("/api/v1/records/999999")
+        .token(&token)
+        .header("if-match", "\"1\"")
+        .json(json!({ "title": "x" }))
+        .await;
+    assert_envelope(&reference, 404, "RECORD_NOT_FOUND");
+    let id = transferred_away.id;
+    let refusals = [
+        app.patch(format!("/api/v1/records/{id}"))
+            .token(&token)
+            .header("if-match", "\"1\"")
+            .json(json!({ "title": "x" }))
+            .await,
+        // A missing If-Match on an out-of-scope record is the
+        // 404 first, never a 422 that would confirm existence.
+        app.patch(format!("/api/v1/records/{id}"))
+            .token(&token)
+            .json(json!({ "title": "x" }))
+            .await,
+        app.post(format!("/api/v1/records/{id}/archive")).token(&token).await,
+        app.post(format!("/api/v1/records/{id}/restore")).token(&token).await,
+        app.post(format!("/api/v1/records/{id}/transfer-ownership"))
+            .token(&token)
+            .json(json!({ "owner_type": "user", "owner_id": caller.id, "reason": "r" }))
+            .await,
+        app.post(format!("/api/v1/records/{id}/assign"))
+            .token(&token)
+            .json(json!({ "assignee_user_id": caller.id }))
+            .await,
+        app.patch("/api/v1/records/abc")
+            .token(&token)
+            .header("if-match", "\"1\"")
+            .json(json!({ "title": "x" }))
+            .await,
+        app.post("/api/v1/records/0/archive").token(&token).await,
+        app.post("/api/v1/records/-1/assign")
+            .token(&token)
+            .json(json!({ "assignee_user_id": caller.id }))
+            .await,
+    ];
+    for refusal in &refusals {
+        assert_envelope(refusal, 404, "RECORD_NOT_FOUND");
+        assert_eq!(refusal.json(), reference.json(), "identical 404 body");
+    }
+    assert_eq!(
+        fresh_record(id).await?.version,
+        1,
+        "out-of-scope writes changed nothing"
+    );
+
+    // An empty unit scope and an admin with no memberships
+    // write nothing (no admin shortcut).
+    let empty_scope = make_user(None).await?;
+    let empty_token = records_token(&empty_scope).await?;
+    assert_envelope(
+        &app.patch(format!("/api/v1/records/{}", unit_owner.id))
+            .token(&empty_token)
+            .header("if-match", "\"2\"")
+            .json(json!({ "title": "x" }))
+            .await,
+        404,
+        "RECORD_NOT_FOUND",
+    );
+    let admin = make_user(None).await?;
+    assign_role(&admin, "admin").await?;
+    let admin_token = token_for(&admin, &[RECORDS_READ, RECORDS_WRITE]).await?;
+    assert_envelope(
+        &app.post(format!("/api/v1/records/{}/archive", unit_owner.id))
+            .token(&admin_token)
+            .await,
+        404,
+        "RECORD_NOT_FOUND",
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn archive_restore_lifecycle_noop_and_audit(app: Application) -> laravel::Result<()> {
+    let unit = make_unit("unit-a", None).await?;
+    let caller = make_user(Some(unit.id)).await?;
+    attach_to(&caller, unit.id).await?;
+    let token = records_token(&caller).await?;
+
+    let created = app
+        .post("/api/v1/records")
+        .token(&token)
+        .json(json!({
+            "title": "Unit record",
+            "owner_type": "unit",
+            "owner_id": unit.id,
+            "recording_unit_id": unit.id,
+        }))
+        .await;
+    created.assert_status(201);
+    let record_id = created.json()["data"]["id"].as_i64().expect("record id");
+    let archive_path = format!("/api/v1/records/{record_id}/archive");
+    let restore_path = format!("/api/v1/records/{record_id}/restore");
+
+    // Archive with `{}`: status/archived_*/version/last-editor
+    // move together, exactly one record.archived carrying the
+    // final-state envelope and the record's unit snapshot.
+    let archived = app.post(&archive_path).token(&token).json(json!({})).await;
+    archived.assert_ok();
+    assert_eq!(archived.header("etag"), Some("\"2\""));
+    let data = archived.json()["data"].clone();
+    assert_eq!(data["status"], "archived");
+    assert!(data["archived_at"].is_string(), "archived_at set: {data}");
+    assert_eq!(data["archived_by_user_id"], caller.id);
+    assert_eq!(data["version"], 2);
+    assert_eq!(data["updated_by_user_id"], caller.id);
+    let archived_at = data["archived_at"].clone();
+    let audits = audits_of("record.archived").await?;
+    assert_eq!(audits.len(), 1);
+    assert_eq!(audits[0].visibility, "units");
+    assert_eq!(audits[0].visibility_unit_ids.0, [unit.id]);
+    assert_eq!(audit_change(&audits[0], "status")["before"], "active");
+    assert_eq!(audit_change(&audits[0], "status")["after"], "archived");
+    assert_eq!(audit_change(&audits[0], "version")["after"], 2);
+    assert_eq!(audit_change(&audits[0], "owner_id")["after"], unit.id);
+    assert_eq!(audit_change(&audits[0], "archived_by_user_id")["after"], caller.id);
+
+    // Out of the default list, in the archived list, still
+    // showable.
+    assert_eq!(
+        record_ids(&app.get("/api/v1/records").token(&token).await),
+        Vec::<i64>::new()
+    );
+    assert_eq!(
+        record_ids(&app.get("/api/v1/records?status=archived").token(&token).await),
+        [record_id]
+    );
+    app.get(format!("/api/v1/records/{record_id}"))
+        .token(&token)
+        .await
+        .assert_ok();
+
+    // Archiving again (empty body) is a no-op success: same
+    // version, same archived_at, no second audit row.
+    let again = app.post(&archive_path).token(&token).await;
+    again.assert_ok();
+    assert_eq!(again.json()["data"]["version"], 2);
+    assert_eq!(again.json()["data"]["archived_at"], archived_at);
+    assert_eq!(audits_of("record.archived").await?.len(), 1);
+
+    // A non-empty body is a strict 422 naming body.
+    assert_validation(
+        &app.post(&archive_path)
+            .token(&token)
+            .json(json!({ "reason": "x" }))
+            .await,
+        "body",
+    );
+    assert_validation(&app.post(&restore_path).token(&token).json(json!([1])).await, "body");
+    assert_eq!(fresh_record(record_id).await?.version, 2);
+
+    // Restore: back to active, archived_* cleared, version +1,
+    // exactly one record.restored with the final envelope.
+    let restored = app.post(&restore_path).token(&token).await;
+    restored.assert_ok();
+    assert_eq!(restored.header("etag"), Some("\"3\""));
+    assert_eq!(restored.json()["data"]["status"], "active");
+    assert_eq!(restored.json()["data"]["archived_at"], json!(null));
+    assert_eq!(restored.json()["data"]["archived_by_user_id"], json!(null));
+    assert_eq!(restored.json()["data"]["version"], 3);
+    let audits = audits_of("record.restored").await?;
+    assert_eq!(audits.len(), 1);
+    assert_eq!(audit_change(&audits[0], "status")["before"], "archived");
+    assert_eq!(audit_change(&audits[0], "status")["after"], "active");
+    assert_eq!(audit_change(&audits[0], "version")["after"], 3);
+    assert_eq!(audit_change(&audits[0], "archived_by_user_id")["before"], caller.id);
+    assert_eq!(audit_change(&audits[0], "archived_by_user_id")["after"], json!(null));
+
+    // Restoring an active record is likewise a no-op success.
+    let again = app.post(&restore_path).token(&token).json(json!({})).await;
+    again.assert_ok();
+    assert_eq!(again.json()["data"]["version"], 3);
+    assert_eq!(audits_of("record.restored").await?.len(), 1);
+    assert_eq!(record_ids(&app.get("/api/v1/records").token(&token).await), [record_id]);
+
+    // A unit-less personal record archives too; its audit
+    // event snapshots hidden (no personal-visibility
+    // dimension, fail-closed).
+    let personal = app
+        .post("/api/v1/records")
+        .token(&token)
+        .json(json!({ "title": "Personal" }))
+        .await;
+    personal.assert_status(201);
+    let personal_id = personal.json()["data"]["id"].as_i64().expect("record id");
+    app.post(format!("/api/v1/records/{personal_id}/archive"))
+        .token(&token)
+        .await
+        .assert_ok();
+    let audits = audits_of("record.archived").await?;
+    assert_eq!(audits.len(), 2);
+    assert_eq!(audits[1].subject_id, Some(personal_id));
+    assert_eq!(audits[1].visibility, "hidden");
+    assert_eq!(audits[1].visibility_unit_ids.0, Vec::<i64>::new());
+    Ok(())
+}
+
+#[laravel::test]
+async fn transfer_ownership_history_audit_refusals_and_visibility(app: Application) -> laravel::Result<()> {
+    let unit_a = make_unit("unit-a", None).await?;
+    let unit_b = make_unit("unit-b", Some(unit_a.id)).await?;
+    let outside = make_unit("outside", None).await?;
+    let caller = make_user(Some(unit_a.id)).await?;
+    attach_to(&caller, unit_a.id).await?;
+    let assignee = make_user(None).await?;
+    let other = make_user(None).await?;
+    let token = transfer_token(&caller).await?;
+
+    let created = app
+        .post("/api/v1/records")
+        .token(&token)
+        .json(json!({
+            "title": "Transferable",
+            "owner_type": "unit",
+            "owner_id": unit_a.id,
+            "recording_unit_id": unit_a.id,
+            "assignee_user_id": assignee.id,
+        }))
+        .await;
+    created.assert_status(201);
+    let record_id = created.json()["data"]["id"].as_i64().expect("record id");
+    let path = format!("/api/v1/records/{record_id}/transfer-ownership");
+    let transfer = |body: serde_json::Value| {
+        let app = &app;
+        let path = &path;
+        let token = &token;
+        async move { app.post(path).token(token).json(body).await }
+    };
+
+    // Unit -> unit inside scope: owner moves, creator/
+    // recording/assignee do not, version +1, one ownership
+    // history row (reason stored trimmed) and exactly one
+    // record.ownership_transferred under the transfer
+    // authority, snapshotting the FINAL units (recording +
+    // new owner), reason content never in the audit changes.
+    let moved = transfer(json!({
+        "owner_type": "unit",
+        "owner_id": unit_b.id,
+        "reason": "  دلیل انتقال محرمانه  ",
+    }))
+    .await;
+    moved.assert_ok();
+    assert_eq!(moved.header("etag"), Some("\"2\""));
+    let data = moved.json()["data"].clone();
+    assert_eq!(data["owner_type"], "unit");
+    assert_eq!(data["owner_id"], unit_b.id);
+    assert_eq!(data["creator_user_id"], caller.id);
+    assert_eq!(data["recording_unit_id"], unit_a.id);
+    assert_eq!(data["assignee_user_id"], assignee.id);
+    assert_eq!(data["version"], 2);
+    assert_eq!(data["updated_by_user_id"], caller.id);
+    let ownership = RecordOwnershipHistory::query().get().await?;
+    assert_eq!(ownership.len(), 2, "initial row + transfer row");
+    let row = ownership.iter().max_by_key(|row| row.id).expect("transfer row");
+    assert_eq!(row.record_id, record_id);
+    assert_eq!(row.from_owner_type.as_deref(), Some("unit"));
+    assert_eq!(row.from_owner_id, Some(unit_a.id));
+    assert_eq!(row.to_owner_type, "unit");
+    assert_eq!(row.to_owner_id, unit_b.id);
+    assert_eq!(row.changed_by_user_id, caller.id);
+    assert_eq!(row.reason.as_deref(), Some("دلیل انتقال محرمانه"));
+    let audits = audits_of("record.ownership_transferred").await?;
+    assert_eq!(audits.len(), 1);
+    let audit = &audits[0];
+    assert_eq!(audit.visibility, "units");
+    let mut expected_units = vec![unit_a.id, unit_b.id];
+    expected_units.sort_unstable();
+    assert_eq!(audit.visibility_unit_ids.0, expected_units, "final-state snapshot");
+    assert_eq!(audit_change(audit, "owner_id")["before"], unit_a.id);
+    assert_eq!(audit_change(audit, "owner_id")["after"], unit_b.id);
+    assert_eq!(audit_change(audit, "status")["after"], "active");
+    assert_eq!(audit_change(audit, "version")["after"], 2);
+    assert_eq!(audit_change(audit, "reason_present")["after"], true);
+    let authority = audit.authority_context.clone().expect("authority recorded");
+    assert_eq!(authority["reference"], "transfer_record_ownership");
+    let stored = format!("{} {}", audit.changes, audit.new_values.clone().unwrap_or(json!(null)));
+    assert!(!stored.contains("محرمانه"), "no reason content in audit: {stored}");
+    assert!(!stored.contains(&caller.n_code), "no national code in audit: {stored}");
+
+    // Same owner again: no-op success, no history/audit/version.
+    let noop = transfer(json!({
+        "owner_type": "unit",
+        "owner_id": unit_b.id,
+        "reason": "again",
+    }))
+    .await;
+    noop.assert_ok();
+    assert_eq!(noop.json()["data"]["version"], 2);
+    assert_eq!(RecordOwnershipHistory::query().get().await?.len(), 2);
+    assert_eq!(audits_of("record.ownership_transferred").await?.len(), 1);
+
+    // Refusals change nothing and write no success event: a
+    // unit owner outside scope and a nonexistent unit are the
+    // identical 403; a missing/deleted personal owner is 422;
+    // the reason is required and bounded; unknown fields named.
+    let out_of_scope = transfer(json!({
+        "owner_type": "unit",
+        "owner_id": outside.id,
+        "reason": "r",
+    }))
+    .await;
+    assert_envelope(&out_of_scope, 403, "RELATED_UNIT_OUT_OF_SCOPE");
+    let nonexistent = transfer(json!({
+        "owner_type": "unit",
+        "owner_id": 999_999,
+        "reason": "r",
+    }))
+    .await;
+    assert_envelope(&nonexistent, 403, "RELATED_UNIT_OUT_OF_SCOPE");
+    assert_eq!(out_of_scope.json(), nonexistent.json(), "identical refusal body");
+    assert_validation(
+        &transfer(json!({ "owner_type": "user", "owner_id": 999_999, "reason": "r" })).await,
+        "owner_id",
+    );
+    let deleted = make_user(None).await?;
+    soft_delete(&deleted).await?;
+    assert_validation(
+        &transfer(json!({ "owner_type": "user", "owner_id": deleted.id, "reason": "r" })).await,
+        "owner_id",
+    );
+    assert_validation(
+        &transfer(json!({ "owner_type": "user", "owner_id": other.id })).await,
+        "reason",
+    );
+    assert_validation(
+        &transfer(json!({ "owner_type": "user", "owner_id": other.id, "reason": "   " })).await,
+        "reason",
+    );
+    assert_validation(
+        &transfer(json!({
+            "owner_type": "user",
+            "owner_id": other.id,
+            "reason": "x".repeat(501),
+        }))
+        .await,
+        "reason",
+    );
+    assert_validation(
+        &transfer(json!({ "owner_type": "person", "owner_id": other.id, "reason": "r" })).await,
+        "owner_type",
+    );
+    assert_validation(
+        &transfer(json!({ "owner_type": "user", "owner_id": 0, "reason": "r" })).await,
+        "owner_id",
+    );
+    assert_validation(
+        &transfer(json!({
+            "owner_type": "user",
+            "owner_id": other.id,
+            "reason": "r",
+            "creator_user_id": caller.id,
+        }))
+        .await,
+        "creator_user_id",
+    );
+    assert_eq!(fresh_record(record_id).await?.version, 2);
+    assert_eq!(audits_of("record.ownership_transferred").await?.len(), 1);
+
+    // Unit -> personal owner: the caller still sees the record
+    // through its recording unit; the audit snapshot is the
+    // final unit set (recording only).
+    let personal = transfer(json!({
+        "owner_type": "user",
+        "owner_id": other.id,
+        "reason": "personal",
+    }))
+    .await;
+    personal.assert_ok();
+    assert_eq!(personal.json()["data"]["owner_type"], "user");
+    assert_eq!(personal.json()["data"]["version"], 3);
+    let audits = audits_of("record.ownership_transferred").await?;
+    assert_eq!(audits.len(), 2);
+    assert_eq!(audits[1].visibility_unit_ids.0, [unit_a.id]);
+    assert_eq!(audit_change(&audits[1], "owner_type")["before"], "unit");
+    assert_eq!(audit_change(&audits[1], "owner_type")["after"], "user");
+    app.get(format!("/api/v1/records/{record_id}"))
+        .token(&token)
+        .await
+        .assert_ok();
+
+    // An archived record refuses transfer, even to its
+    // current owner.
+    app.post(format!("/api/v1/records/{record_id}/archive"))
+        .token(&token)
+        .await
+        .assert_ok();
+    assert_envelope(
+        &transfer(json!({ "owner_type": "unit", "owner_id": unit_a.id, "reason": "r" })).await,
+        409,
+        "RECORD_ARCHIVED",
+    );
+    assert_envelope(
+        &transfer(json!({ "owner_type": "user", "owner_id": other.id, "reason": "r" })).await,
+        409,
+        "RECORD_ARCHIVED",
+    );
+    assert_eq!(audits_of("record.ownership_transferred").await?.len(), 2);
+
+    // Visibility follows the final owner: a second caller
+    // scoped to unit A alone loses the record (and its audit
+    // events) when it moves to a unit outside their scope.
+    let unit_c = make_unit("unit-c", None).await?;
+    let mover = make_user(None).await?;
+    attach_to(&mover, unit_a.id).await?;
+    attach_to(&mover, unit_c.id).await?;
+    let mover_token = transfer_token(&mover).await?;
+    let watcher = make_user(Some(unit_a.id)).await?;
+    attach_to(&watcher, unit_a.id).await?;
+    grant(&watcher, &["manage_records", "view_audit"]).await?;
+    let watcher_token = token_for(&watcher, &[RECORDS_READ, RECORDS_WRITE, AUDIT_READ]).await?;
+    let seeded = seed_record(Seed {
+        title: "moving",
+        creator: mover.id,
+        owner_type: "unit",
+        owner_id: unit_a.id,
+        recording: None,
+        subject: None,
+        assignee: None,
+        archived: false,
+    })
+    .await?;
+    app.get(format!("/api/v1/records/{}", seeded.id))
+        .token(&watcher_token)
+        .await
+        .assert_ok();
+    app.post(format!("/api/v1/records/{}/transfer-ownership", seeded.id))
+        .token(&mover_token)
+        .json(json!({ "owner_type": "unit", "owner_id": unit_c.id, "reason": "move" }))
+        .await
+        .assert_ok();
+    assert_envelope(
+        &app.get(format!("/api/v1/records/{}", seeded.id))
+            .token(&watcher_token)
+            .await,
+        404,
+        "RECORD_NOT_FOUND",
+    );
+    assert_envelope(
+        &app.patch(format!("/api/v1/records/{}", seeded.id))
+            .token(&watcher_token)
+            .header("if-match", "\"2\"")
+            .json(json!({ "title": "x" }))
+            .await,
+        404,
+        "RECORD_NOT_FOUND",
+    );
+    let events = app
+        .get("/api/v1/audit-events?subject_type=Record&action=record.ownership_transferred")
+        .token(&watcher_token)
+        .await;
+    events.assert_ok();
+    assert!(
+        events.json()["data"]
+            .as_array()
+            .expect("data is a list")
+            .iter()
+            .all(|row| row["subject_id"] != seeded.id),
+        "the transfer event left with the record: {}",
+        events.json()
+    );
+
+    // A former personal owner with no other leg loses the
+    // record entirely after transferring it away.
+    let former = make_user(None).await?;
+    let former_token = transfer_token(&former).await?;
+    let personal_record = seed_record(Seed {
+        title: "personal",
+        creator: other.id,
+        owner_type: "user",
+        owner_id: former.id,
+        recording: None,
+        subject: None,
+        assignee: None,
+        archived: false,
+    })
+    .await?;
+    app.post(format!("/api/v1/records/{}/transfer-ownership", personal_record.id))
+        .token(&former_token)
+        .json(json!({ "owner_type": "user", "owner_id": other.id, "reason": "handover" }))
+        .await
+        .assert_ok();
+    assert_envelope(
+        &app.get(format!("/api/v1/records/{}", personal_record.id))
+            .token(&former_token)
+            .await,
+        404,
+        "RECORD_NOT_FOUND",
+    );
+    // The unit-less transfer event snapshots hidden.
+    let audits = audits_of("record.ownership_transferred").await?;
+    let last = audits.last().expect("transfer audit");
+    assert_eq!(last.subject_id, Some(personal_record.id));
+    assert_eq!(last.visibility, "hidden");
+    Ok(())
+}
+
+#[laravel::test]
+async fn assign_unassign_history_audit_noop_and_refusals(app: Application) -> laravel::Result<()> {
+    let unit = make_unit("unit-a", None).await?;
+    let caller = make_user(Some(unit.id)).await?;
+    attach_to(&caller, unit.id).await?;
+    let first = make_user(None).await?;
+    let second = make_user(None).await?;
+    let token = records_token(&caller).await?;
+    let record = seed_record(Seed {
+        title: "assignable",
+        creator: caller.id,
+        owner_type: "unit",
+        owner_id: unit.id,
+        recording: Some(unit.id),
+        subject: None,
+        assignee: None,
+        archived: false,
+    })
+    .await?;
+    let path = format!("/api/v1/records/{}/assign", record.id);
+    let assign = |body: serde_json::Value| {
+        let app = &app;
+        let path = &path;
+        let token = &token;
+        async move { app.post(path).token(token).json(body).await }
+    };
+
+    // Assign with a reason: assignee moves, owner/creator do
+    // not, version +1, one assignment-history row and exactly
+    // one record.assigned (reason presence only in audit).
+    let assigned = assign(json!({
+        "assignee_user_id": first.id,
+        "reason": "  دلیل محرمانه  ",
+    }))
+    .await;
+    assigned.assert_ok();
+    assert_eq!(assigned.header("etag"), Some("\"2\""));
+    assert_eq!(assigned.json()["data"]["assignee_user_id"], first.id);
+    assert_eq!(assigned.json()["data"]["owner_id"], unit.id);
+    assert_eq!(assigned.json()["data"]["creator_user_id"], caller.id);
+    assert_eq!(assigned.json()["data"]["version"], 2);
+    assert_eq!(assigned.json()["data"]["updated_by_user_id"], caller.id);
+    let history = RecordAssignmentHistory::query().get().await?;
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].record_id, record.id);
+    assert_eq!(history[0].from_assignee_user_id, None);
+    assert_eq!(history[0].to_assignee_user_id, Some(first.id));
+    assert_eq!(history[0].changed_by_user_id, caller.id);
+    assert_eq!(history[0].reason.as_deref(), Some("دلیل محرمانه"));
+    let audits = audits_of("record.assigned").await?;
+    assert_eq!(audits.len(), 1);
+    assert_eq!(audits[0].visibility_unit_ids.0, [unit.id]);
+    assert_eq!(audit_change(&audits[0], "assignee_user_id")["before"], json!(null));
+    assert_eq!(audit_change(&audits[0], "assignee_user_id")["after"], first.id);
+    assert_eq!(audit_change(&audits[0], "reason_present")["after"], true);
+    let stored = format!(
+        "{} {}",
+        audits[0].changes,
+        audits[0].new_values.clone().unwrap_or(json!(null))
+    );
+    assert!(!stored.contains("محرمانه"), "no reason content in audit: {stored}");
+
+    // Same assignee again: no-op, no history/audit/version.
+    let noop = assign(json!({ "assignee_user_id": first.id, "reason": "again" })).await;
+    noop.assert_ok();
+    assert_eq!(noop.json()["data"]["version"], 2);
+    assert_eq!(RecordAssignmentHistory::query().get().await?.len(), 1);
+    assert_eq!(audits_of("record.assigned").await?.len(), 1);
+
+    // Reassign without a reason, then unassign: history keeps
+    // every step, each effective change audits once.
+    let reassigned = assign(json!({ "assignee_user_id": second.id })).await;
+    reassigned.assert_ok();
+    assert_eq!(reassigned.json()["data"]["version"], 3);
+    let unassigned = assign(json!({ "assignee_user_id": null, "reason": null })).await;
+    unassigned.assert_ok();
+    assert_eq!(unassigned.json()["data"]["assignee_user_id"], json!(null));
+    assert_eq!(unassigned.json()["data"]["version"], 4);
+    let history = RecordAssignmentHistory::query().get().await?;
+    assert_eq!(history.len(), 3);
+    let mut history = history;
+    history.sort_by_key(|row| row.id);
+    assert_eq!(history[1].from_assignee_user_id, Some(first.id));
+    assert_eq!(history[1].to_assignee_user_id, Some(second.id));
+    assert_eq!(history[1].reason, None);
+    assert_eq!(history[2].from_assignee_user_id, Some(second.id));
+    assert_eq!(history[2].to_assignee_user_id, None);
+    let audits = audits_of("record.assigned").await?;
+    assert_eq!(audits.len(), 3);
+    assert_eq!(audit_change(&audits[1], "reason_present")["after"], false);
+    assert_eq!(audit_change(&audits[2], "assignee_user_id")["after"], json!(null));
+
+    // Unassigning an unassigned record is a no-op too.
+    let noop = assign(json!({ "assignee_user_id": null })).await;
+    noop.assert_ok();
+    assert_eq!(noop.json()["data"]["version"], 4);
+    assert_eq!(audits_of("record.assigned").await?.len(), 3);
+
+    // Refusals: nonexistent/deleted assignee 422, the key is
+    // required, unknown fields and bad shapes named — nothing
+    // changes, no success event.
+    assert_validation(
+        &assign(json!({ "assignee_user_id": 999_999 })).await,
+        "assignee_user_id",
+    );
+    let deleted = make_user(None).await?;
+    soft_delete(&deleted).await?;
+    assert_validation(
+        &assign(json!({ "assignee_user_id": deleted.id })).await,
+        "assignee_user_id",
+    );
+    assert_validation(&assign(json!({})).await, "assignee_user_id");
+    assert_validation(&assign(json!({ "assignee_user_id": 0 })).await, "assignee_user_id");
+    assert_validation(&assign(json!({ "assignee_user_id": "1" })).await, "assignee_user_id");
+    assert_validation(
+        &assign(json!({ "assignee_user_id": first.id, "owner_id": unit.id })).await,
+        "owner_id",
+    );
+    assert_validation(
+        &assign(json!({ "assignee_user_id": first.id, "reason": "x".repeat(501) })).await,
+        "reason",
+    );
+    assert_validation(
+        &assign(json!({ "assignee_user_id": first.id, "reason": 5 })).await,
+        "reason",
+    );
+    assert_eq!(fresh_record(record.id).await?.version, 4);
+    assert_eq!(audits_of("record.assigned").await?.len(), 3);
+
+    // Assignment alone never grants visibility on a unit
+    // record outside the assignee's scope.
+    let outsider = make_user(None).await?;
+    let outsider_token = records_token(&outsider).await?;
+    assign(json!({ "assignee_user_id": outsider.id })).await.assert_ok();
+    assert_envelope(
+        &app.get(format!("/api/v1/records/{}", record.id))
+            .token(&outsider_token)
+            .await,
+        404,
+        "RECORD_NOT_FOUND",
+    );
+    assert_envelope(
+        &app.patch(format!("/api/v1/records/{}", record.id))
+            .token(&outsider_token)
+            .header("if-match", "\"5\"")
+            .json(json!({ "title": "x" }))
+            .await,
+        404,
+        "RECORD_NOT_FOUND",
+    );
+
+    // An archived record refuses assign, even to its current
+    // assignee.
+    app.post(format!("/api/v1/records/{}/archive", record.id))
+        .token(&token)
+        .await
+        .assert_ok();
+    assert_envelope(
+        &assign(json!({ "assignee_user_id": first.id })).await,
+        409,
+        "RECORD_ARCHIVED",
+    );
+    assert_envelope(
+        &assign(json!({ "assignee_user_id": outsider.id })).await,
+        409,
+        "RECORD_ARCHIVED",
+    );
+    assert_eq!(audits_of("record.assigned").await?.len(), 4);
+    Ok(())
+}
+
+#[laravel::test]
+async fn writes_are_atomic_when_audit_or_history_fails(app: Application) -> laravel::Result<()> {
+    let unit = make_unit("unit-a", None).await?;
+    let caller = make_user(Some(unit.id)).await?;
+    attach_to(&caller, unit.id).await?;
+    let other = make_user(None).await?;
+    let token = transfer_token(&caller).await?;
+    let record = seed_record(Seed {
+        title: "atomic",
+        creator: caller.id,
+        owner_type: "unit",
+        owner_id: unit.id,
+        recording: Some(unit.id),
+        subject: None,
+        assignee: None,
+        archived: false,
+    })
+    .await?;
+    let id = record.id;
+
+    // A failing audit write rolls the edit back whole: no
+    // title/version/last-editor change, no audit row — and
+    // the same edit succeeds once the fault clears.
+    raw_sql(
+        "CREATE FUNCTION fail_record_updated() RETURNS trigger AS $$ \
+         BEGIN RAISE EXCEPTION 'audit unavailable'; END; $$ LANGUAGE plpgsql",
+    )
+    .await?;
+    raw_sql(
+        "CREATE TRIGGER fail_record_updated BEFORE INSERT ON activity_logs \
+         FOR EACH ROW WHEN (NEW.type = 'record.updated') \
+         EXECUTE FUNCTION fail_record_updated()",
+    )
+    .await?;
+    let failed = app
+        .patch(format!("/api/v1/records/{id}"))
+        .token(&token)
+        .header("if-match", "\"1\"")
+        .json(json!({ "title": "changed" }))
+        .await;
+    assert_envelope(&failed, 500, "SERVER_ERROR");
+    let fresh = fresh_record(id).await?;
+    assert_eq!(fresh.title, "atomic");
+    assert_eq!(fresh.version, 1);
+    assert_eq!(fresh.updated_by_user_id, None);
+    assert_eq!(audits_of("record.updated").await?.len(), 0);
+    raw_sql("DROP TRIGGER fail_record_updated ON activity_logs").await?;
+    raw_sql("DROP FUNCTION fail_record_updated()").await?;
+    app.patch(format!("/api/v1/records/{id}"))
+        .token(&token)
+        .header("if-match", "\"1\"")
+        .json(json!({ "title": "changed" }))
+        .await
+        .assert_ok();
+    assert_eq!(fresh_record(id).await?.version, 2);
+    assert_eq!(audits_of("record.updated").await?.len(), 1);
+
+    // A failing ownership-history write rolls the transfer
+    // back: owner and version unchanged, no audit event.
+    raw_sql(
+        "CREATE FUNCTION fail_ownership_history() RETURNS trigger AS $$ \
+         BEGIN RAISE EXCEPTION 'history unavailable'; END; $$ LANGUAGE plpgsql",
+    )
+    .await?;
+    raw_sql(
+        "CREATE TRIGGER fail_ownership_history BEFORE INSERT ON record_ownership_history \
+         FOR EACH ROW EXECUTE FUNCTION fail_ownership_history()",
+    )
+    .await?;
+    let failed = app
+        .post(format!("/api/v1/records/{id}/transfer-ownership"))
+        .token(&token)
+        .json(json!({ "owner_type": "user", "owner_id": other.id, "reason": "r" }))
+        .await;
+    assert_envelope(&failed, 500, "SERVER_ERROR");
+    let fresh = fresh_record(id).await?;
+    assert_eq!(fresh.owner_type, "unit");
+    assert_eq!(fresh.owner_id, unit.id);
+    assert_eq!(fresh.version, 2);
+    assert_eq!(audits_of("record.ownership_transferred").await?.len(), 0);
+    raw_sql("DROP TRIGGER fail_ownership_history ON record_ownership_history").await?;
+    raw_sql("DROP FUNCTION fail_ownership_history()").await?;
+
+    // A failing assignment-history write rolls the assign
+    // back the same way.
+    raw_sql(
+        "CREATE FUNCTION fail_assignment_history() RETURNS trigger AS $$ \
+         BEGIN RAISE EXCEPTION 'history unavailable'; END; $$ LANGUAGE plpgsql",
+    )
+    .await?;
+    raw_sql(
+        "CREATE TRIGGER fail_assignment_history BEFORE INSERT ON record_assignment_history \
+         FOR EACH ROW EXECUTE FUNCTION fail_assignment_history()",
+    )
+    .await?;
+    let failed = app
+        .post(format!("/api/v1/records/{id}/assign"))
+        .token(&token)
+        .json(json!({ "assignee_user_id": other.id }))
+        .await;
+    assert_envelope(&failed, 500, "SERVER_ERROR");
+    let fresh = fresh_record(id).await?;
+    assert_eq!(fresh.assignee_user_id, None);
+    assert_eq!(fresh.version, 2);
+    assert_eq!(audits_of("record.assigned").await?.len(), 0);
+    raw_sql("DROP TRIGGER fail_assignment_history ON record_assignment_history").await?;
+    raw_sql("DROP FUNCTION fail_assignment_history()").await?;
+
+    // A failing audit write rolls the archive back: still
+    // active at the same version, then archive succeeds.
+    raw_sql(
+        "CREATE FUNCTION fail_record_archived() RETURNS trigger AS $$ \
+         BEGIN RAISE EXCEPTION 'audit unavailable'; END; $$ LANGUAGE plpgsql",
+    )
+    .await?;
+    raw_sql(
+        "CREATE TRIGGER fail_record_archived BEFORE INSERT ON activity_logs \
+         FOR EACH ROW WHEN (NEW.type = 'record.archived') \
+         EXECUTE FUNCTION fail_record_archived()",
+    )
+    .await?;
+    let failed = app.post(format!("/api/v1/records/{id}/archive")).token(&token).await;
+    assert_envelope(&failed, 500, "SERVER_ERROR");
+    let fresh = fresh_record(id).await?;
+    assert_eq!(fresh.status, "active");
+    assert_eq!(fresh.archived_at, None);
+    assert_eq!(fresh.version, 2);
+    assert_eq!(audits_of("record.archived").await?.len(), 0);
+    raw_sql("DROP TRIGGER fail_record_archived ON activity_logs").await?;
+    raw_sql("DROP FUNCTION fail_record_archived()").await?;
+    app.post(format!("/api/v1/records/{id}/archive"))
+        .token(&token)
+        .await
+        .assert_ok();
+    assert_eq!(fresh_record(id).await?.version, 3);
+    assert_eq!(audits_of("record.archived").await?.len(), 1);
     Ok(())
 }

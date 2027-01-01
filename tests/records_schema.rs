@@ -572,6 +572,9 @@ async fn schema_has_the_record_tables_indexes_and_triggers(_app: Application) ->
             "archived_by",
             "created_at",
             "updated_at",
+            // Task 10 of 12 (migration `000016`): the last
+            // editor, appended by the alter.
+            "updated_by_user_id",
         ]
     );
     let by_name = |name: &str| records.iter().find(|(n, _, _, _)| n == name).unwrap();
@@ -589,6 +592,7 @@ async fn schema_has_the_record_tables_indexes_and_triggers(_app: Application) ->
         ("assignee_user_id", "bigint", "YES"),
         ("archived_at", "timestamp without time zone", "YES"),
         ("archived_by", "bigint", "YES"),
+        ("updated_by_user_id", "bigint", "YES"),
     ] {
         assert_eq!(by_name(name).1, data_type, "{name} type");
         assert_eq!(by_name(name).2, nullable, "{name} nullability");
@@ -661,6 +665,7 @@ async fn schema_has_the_record_tables_indexes_and_triggers(_app: Application) ->
         ("records_subject_unit_fk", "r"),
         ("records_assignee_fk", "n"),
         ("records_archived_by_fk", "n"),
+        ("records_updated_by_fk", "n"),
         ("roh_record_fk", "r"),
         ("roh_changed_by_fk", "r"),
         ("rah_record_fk", "r"),
@@ -673,7 +678,7 @@ async fn schema_has_the_record_tables_indexes_and_triggers(_app: Application) ->
             "missing FK {name} with delete rule {deltype}: {fks:?}"
         );
     }
-    assert_eq!(fks.len(), 11, "exactly the eleven planned FKs, none on the owner pair");
+    assert_eq!(fks.len(), 12, "exactly the twelve planned FKs, none on the owner pair");
 
     // CHECK vocabularies and the archived consistency rule.
     let check_rows = db::query!(
@@ -721,6 +726,7 @@ async fn schema_has_the_record_tables_indexes_and_triggers(_app: Application) ->
         "ON public.records USING btree (creator_user_id)",
         "ON public.records USING btree (assignee_user_id)",
         "ON public.records USING btree (status, created_at)",
+        "ON public.records USING btree (updated_by_user_id)",
         "ON public.record_ownership_history USING btree (record_id, created_at)",
         "ON public.record_assignment_history USING btree (record_id, created_at)",
     ] {
