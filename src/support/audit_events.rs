@@ -1,13 +1,15 @@
-//! Reading the general Audit trail (Records + Audit task 6
-//! of 12) — the scoped query behind `GET /api/v1/audit-events`
-//! and `GET /api/v1/audit-events/{id}` (contracts:
-//! audit-and-event-history v1.3 sections 8, 11 and 13;
+//! Reading the general Audit trail (Records + Audit tasks 6
+//! and 11 of 12) — the scoped query behind
+//! `GET /api/v1/audit-events`, `GET /api/v1/audit-events/{id}`
+//! and one record's history `GET /api/v1/records/{id}/history`
+//! (contracts: audit-and-event-history v1.3 sections 8, 11
+//! and 13, records-and-data-ownership v1.1 sections 8 and 11;
 //! `contracts/openapi.yaml` `listAuditEvents` /
-//! `getAuditEvent`). Writing stays with the single Audit
-//! writer (`support::audit_writer`); this module only reads,
-//! plus recording the read itself (`audit.read`, below). The
-//! trail is append-only: no update or delete path exists here
-//! or in any handler.
+//! `getAuditEvent` / `listRecordHistory`). Writing stays with
+//! the single Audit writer (`support::audit_writer`); this
+//! module only reads, plus recording the read itself
+//! (`audit.read`, below). The trail is append-only: no update
+//! or delete path exists here or in any handler.
 //!
 //! Visibility is the write-time snapshot, fail-closed, with
 //! no admin shortcut: `global` events (role/permission
@@ -51,30 +53,38 @@
 //! a legacy or directly-inserted row.
 //!
 //! A successful read is itself audited (audit v1.3 section
-//! 8): exactly one `audit.read` row per successful list or
-//! detail read, written through the single writer after the
-//! page/event is fetched and before the response is
-//! returned, so the read's own row never appears in its own
-//! response and writing it cannot recurse. No row is written
-//! for a refused read (403 gate, 404, 422) — the handler
-//! never reaches the recording step. The row has no subject,
-//! so the writer snapshots it from the reader's own units
-//! (`units`, or `hidden` when the reader has none — a
-//! global-only reader's reads are still recorded, just not
-//! visible through this API); its authority is the gate
-//! permission that admitted the read (`view_audit` here,
-//! `manage_users` on the legacy/web surfaces since task 7,
-//! which is also how a legacy read is told apart from a
-//! general one) and its `changes` carry only the surface
-//! (`api` | `web`), the read kind, the returned count and,
-//! for a detail read, the event id read — never filter
-//! values or returned content. A failed `audit.read` write
-//! is fail-closed (the recorded default): the read answers
-//! 500 and returns no data, so a sensitive read never
-//! succeeds without its trail. The visibility condition is
-//! shared with the legacy activity-log query
-//! (`support::activity_log`, task 7) so the surfaces cannot
-//! diverge on who sees what.
+//! 8): exactly one `audit.read` row per successful list,
+//! detail or record-history read, written through the single
+//! writer after the page/event is fetched and before the
+//! response is returned, so the read's own row never appears
+//! in its own response and writing it cannot recurse. No row
+//! is written for a refused read (403 gate, 404, 422) — the
+//! handler never reaches the recording step. The list/detail
+//! row has no subject, so the writer snapshots it from the
+//! reader's own units (`units`, or `hidden` when the reader
+//! has none — a global-only reader's reads are still
+//! recorded, just not visible through this API). The
+//! record-history row (task 11 of 12, the recorded default
+//! where the contracts are silent) instead carries the
+//! record as its subject, so the writer snapshots it from
+//! the record's current recording/subject/unit-owner units
+//! (`hidden` for a unit-less record) and it joins that
+//! record's history on the NEXT read under the same
+//! per-event visibility — counted explicitly, never silently
+//! filtered out; its authority is `manage_records`, the gate
+//! permission that admitted the history read, which is also
+//! how it is told apart from a general (`view_audit`) or
+//! legacy (`manage_users`) read. Every row's `changes` carry
+//! only the surface (`api` | `web`), the read kind, the
+//! returned count and, for a detail read, the event id read
+//! — never filter values or returned content. A failed
+//! `audit.read` write is fail-closed (the recorded default):
+//! the read answers 500 and returns no data, so a sensitive
+//! read never succeeds without its trail. The visibility
+//! condition is shared with the legacy activity-log query
+//! (`support::activity_log`, task 7) and the record-history
+//! query below so the surfaces cannot diverge on who sees
+//! what.
 
 use std::collections::BTreeMap;
 
@@ -87,7 +97,9 @@ use serde_json::json;
 
 use crate::models::{Person, Record, Unit, User};
 use crate::support::access;
-use crate::support::audit_writer::{self, AuditAction, AuditActor, AuditEvent, AuditOutcome, AuthorityContext};
+use crate::support::audit_writer::{
+    self, AuditAction, AuditActor, AuditEvent, AuditOutcome, AuditSubject, AuthorityContext,
+};
 
 /// The filters of `GET /api/v1/audit-events` — exactly the
 /// documented query parameters. The handler parses them
@@ -349,11 +361,54 @@ pub async fn scoped_one(viewer: &User, id: i64) -> laravel::Result<Option<AuditE
     Ok(dtos(rows).await?.into_iter().next())
 }
 
+/// One page of one record's history, newest first
+/// (`occurred_at` then `id`, both descending — the documented
+/// order of `listRecordHistory`): exactly the audit events
+/// whose subject is this record, narrowed by the same
+/// per-event visibility as the general audit read (module
+/// docs) — the write-time snapshot is the ceiling, the
+/// record's current (final) unit relations must still be in
+/// the caller's scope, `hidden` events (a unit-less record's
+/// events included) are never returned and never counted in
+/// `total`, and nothing is widened beyond the snapshot. The
+/// ownership/assignment history tables are NOT merged in:
+/// the audit trail is the one source, and the two sources
+/// are proven consistent by test instead (AUD-04). The
+/// caller owns the gate (`records:read` + fresh
+/// `manage_records`), the record-scope check (the identical
+/// `404 RECORD_NOT_FOUND` out of scope) and the page size;
+/// the paginator reads `page` from the request like every
+/// other list. A record in scope with no visible event is
+/// an empty page, never an error.
+pub async fn record_history_page(
+    viewer: &User,
+    record_id: i64,
+    per_page: u64,
+) -> laravel::Result<Paginator<AuditEventDto>> {
+    let page = db::table("activity_logs")
+        .select(select_columns())
+        .filter(col("subject_type").eq("Record"))
+        .filter(col("subject_id").eq(record_id))
+        .filter(visibility_condition(viewer).await?)
+        .order_by(col("occurred_at").desc())
+        .order_by(col("id").desc())
+        .paginate::<AuditEventRow>(per_page)
+        .await?
+        .with_query_string();
+    let (total, current_page) = (page.total(), page.current_page());
+    let events = dtos(page.into_items()).await?;
+
+    Ok(Paginator::new(events, total, per_page, current_page).with_query_string())
+}
+
 /// Which successful read is being recorded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuditReadKind {
     List,
     Detail,
+    /// One record's history (task 11 of 12); the row carries
+    /// the record as its subject (module docs).
+    History,
 }
 
 impl AuditReadKind {
@@ -361,6 +416,7 @@ impl AuditReadKind {
         match self {
             Self::List => "list",
             Self::Detail => "detail",
+            Self::History => "history",
         }
     }
 }
@@ -374,10 +430,70 @@ impl AuditReadKind {
 /// and `authority_permission` the gate permission that
 /// admitted the read (`view_audit` for the general API,
 /// `manage_users` for the legacy API / web list, task 7).
+/// The row has no subject, so the writer snapshots it from
+/// the reader's own units.
 #[allow(clippy::too_many_arguments)]
 pub async fn record_read(
     viewer: &User,
     kind: AuditReadKind,
+    event_id: Option<i64>,
+    result_count: u64,
+    surface: &'static str,
+    authority_permission: &'static str,
+    ip_address: Option<String>,
+    user_agent: Option<String>,
+) -> laravel::Result<()> {
+    write_read(
+        viewer,
+        kind,
+        None,
+        event_id,
+        result_count,
+        surface,
+        authority_permission,
+        ip_address,
+        user_agent,
+    )
+    .await
+}
+
+/// Record one successful record-history read as exactly one
+/// `audit.read` row through the single writer (module docs,
+/// task 11 of 12): the record is the subject, so the writer
+/// snapshots the row from the record's current unit
+/// relations and it appears in that record's history on the
+/// next read under the same per-event visibility; the
+/// authority is `manage_records`, the gate permission that
+/// admitted the read. Fail-closed like [`record_read`].
+pub async fn record_history_read(
+    viewer: &User,
+    record_id: i64,
+    result_count: u64,
+    ip_address: Option<String>,
+    user_agent: Option<String>,
+) -> laravel::Result<()> {
+    write_read(
+        viewer,
+        AuditReadKind::History,
+        Some(AuditSubject::Record(record_id)),
+        None,
+        result_count,
+        "api",
+        "manage_records",
+        ip_address,
+        user_agent,
+    )
+    .await
+}
+
+/// The one `audit.read` write behind [`record_read`] and
+/// [`record_history_read`], so the surfaces cannot diverge
+/// on the row's shape.
+#[allow(clippy::too_many_arguments)]
+async fn write_read(
+    viewer: &User,
+    kind: AuditReadKind,
+    subject: Option<AuditSubject>,
     event_id: Option<i64>,
     result_count: u64,
     surface: &'static str,
@@ -397,17 +513,18 @@ pub async fn record_read(
     if let Some(event_id) = event_id {
         new_values["audit_event_id"] = json!(event_id);
     }
+    let mut event = AuditEvent::new(
+        AuditActor::authenticated(viewer).with_authority(authority),
+        AuditAction::AuditRead,
+        AuditOutcome::Success,
+    )
+    .changes(json!({}), new_values)
+    .request_metadata(ip_address, user_agent);
+    if let Some(subject) = subject {
+        event = event.subject(subject);
+    }
     // Boxed like the user/role service's audit write: the
     // writer future is large and this runs inside a handler.
-    Box::pin(audit_writer::write(
-        AuditEvent::new(
-            AuditActor::authenticated(viewer).with_authority(authority),
-            AuditAction::AuditRead,
-            AuditOutcome::Success,
-        )
-        .changes(json!({}), new_values)
-        .request_metadata(ip_address, user_agent),
-    ))
-    .await?;
+    Box::pin(audit_writer::write(event)).await?;
     Ok(())
 }

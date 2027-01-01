@@ -248,18 +248,18 @@ pub fn routes(route: &mut Router) {
                         route
                             .get("/audit-events/{id}", api_roles::audit_events_show)
                             .middleware(require_audit_access);
-                        // Records + Audit tasks 9-10 of 12: the
-                        // records create/list/show trio and the
-                        // five writes behind `records:read|write`
-                        // + fresh `manage_records`, in the same
-                        // order; ownership transfer stacks BOTH
-                        // gates (`records:write` +
-                        // `manage_records` and
-                        // `records:transfer` +
+                        // Records + Audit tasks 9-11 of 12: the
+                        // records create/list/show trio, the
+                        // five writes and the record history
+                        // behind `records:read|write` + fresh
+                        // `manage_records`, in the same order;
+                        // ownership transfer stacks BOTH gates
+                        // (`records:write` + `manage_records`
+                        // and `records:transfer` +
                         // `transfer_record_ownership`), so
                         // either half alone refusing is a 403.
-                        // The task-11 history stays unrouted
-                        // (404).
+                        // History (task 11) is read-only and
+                        // needs no separate `view_audit`.
                         route
                             .get("/records", api_records::records_index)
                             .middleware(require_api_access(RECORDS_READ, &["manage_records"]));
@@ -288,6 +288,9 @@ pub fn routes(route: &mut Router) {
                         route
                             .post("/records/{id}/assign", api_records::records_assign)
                             .middleware(require_api_access(RECORDS_WRITE, &["manage_records"]));
+                        route
+                            .get("/records/{id}/history", api_records::records_history)
+                            .middleware(require_api_access(RECORDS_READ, &["manage_records"]));
                         route
                             .get("/tickets/meta", api::tickets_meta)
                             .middleware(require_api_access(TICKETS_WRITE, &["create_ticket"]));

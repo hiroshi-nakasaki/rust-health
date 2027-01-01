@@ -1,15 +1,16 @@
-//! The records endpoints (Records + Audit tasks 9-10 of 12):
+//! The records endpoints (Records + Audit tasks 9-11 of 12):
 //! `POST /api/v1/records`, `GET /api/v1/records`,
-//! `GET /api/v1/records/{id}` and the five writes
+//! `GET /api/v1/records/{id}`, the five writes
 //! `PATCH /api/v1/records/{id}`,
 //! `POST /api/v1/records/{id}/archive|restore|
-//! transfer-ownership|assign`, exactly per
+//! transfer-ownership|assign` and the record history
+//! `GET /api/v1/records/{id}/history`, exactly per
 //! `contracts/openapi.yaml` (`createRecord`, `listRecords`,
 //! `getRecord`, `updateRecord`, `archiveRecord`,
-//! `restoreRecord`, `transferRecordOwnership`, `assignRecord`;
-//! records-and-data-ownership v1.1, audit v1.3). History
-//! (task 11) does not exist yet and still answers the
-//! unknown-route 404 envelope; PLANNED drops 9 -> 6 -> 1.
+//! `restoreRecord`, `transferRecordOwnership`, `assignRecord`,
+//! `listRecordHistory`; records-and-data-ownership v1.1,
+//! audit v1.3). History (task 11) is the last PLANNED
+//! operation: PLANNED drops 9 -> 6 -> 1 -> 0.
 //!
 //! Gates are the contract's, mounted in `src/routes/api.rs`
 //! inside the auth -> rate limit -> must-change order: reads
@@ -57,9 +58,9 @@
 //! 8-128 characters, kept 24 hours per (user, route, key);
 //! same key and body replays the stored 201 (with its `ETag`),
 //! a different body is `409 CONFLICT`, and only the canonical
-//! body's SHA-256 hash is stored, never the raw body. Reads
-//! write no audit event (the spec asks for none here;
-//! `audit.read` belongs to the audit reads).
+//! body's SHA-256 hash is stored, never the raw body. The
+//! record list/show reads write no audit event (the spec
+//! asks for none there); the history read does (below).
 //!
 //! Writes (task 10): every operation judges visibility on the
 //! fresh row locked `FOR UPDATE` inside its transaction
@@ -85,6 +86,32 @@
 //! Audit `changes` carry envelope ids/status/version and
 //! presence/changed booleans only, never title, description
 //! or reason content, a secret, or a national code.
+//!
+//! History (task 11): `GET /api/v1/records/{id}/history`
+//! answers the audit events whose subject is the record —
+//! the one source, never merged with the ownership/
+//! assignment history tables — newest first in the one v1
+//! pagination shape, behind the read gate (`records:read` +
+//! fresh `manage_records`, no separate `view_audit`). The
+//! record's own visibility is judged first (out of scope,
+//! missing and non-numeric ids are the identical
+//! `404 RECORD_NOT_FOUND`, no event leaks), then each event
+//! must pass the general audit visibility on its own: the
+//! write-time snapshot is the ceiling, the record's current
+//! (final) unit relations govern, `hidden` events are
+//! invisible and uncounted in `total`, and there is no admin
+//! shortcut — so a unit-less record its owner can see still
+//! answers an empty page, because its events snapshot
+//! `hidden` (the audit trail has no personal-visibility
+//! dimension; recorded, fail-closed). Archiving never breaks
+//! the history. Exactly one `audit.read` row (subject: the
+//! record, authority `manage_records`, `read_kind: history`)
+//! is written per successful read before answering, so it
+//! joins the history on the next read and is counted there
+//! explicitly; a refused read (403/404/422) writes none, and
+//! a failed write answers 500 `SERVER_ERROR` with no data,
+//! like the general audit read. No update or delete route
+//! exists for the history or the audit trail.
 
 use std::collections::BTreeMap;
 
@@ -101,7 +128,8 @@ use crate::http::handlers::api::{
     query_params,
 };
 use crate::models::{IdempotencyKey, Record, RecordAssignmentHistory, RecordOwnershipHistory, User};
-use crate::support::api_error::ApiError;
+use crate::support::api_error::{ApiError, ApiErrorCode};
+use crate::support::audit_events;
 use crate::support::audit_writer::{
     self, AuditAction, AuditActor, AuditEvent, AuditOutcome, AuditSubject, AuthorityContext,
 };
@@ -513,6 +541,148 @@ pub async fn records_show(
 
     let etag = record_etag(record.version);
     Ok(Response::new(Json(json!({ "data": ApiRecord::from(record) }))).with_header("etag", etag))
+}
+
+// ---------------------------------------------------------------------
+// History (task 11 of 12).
+// ---------------------------------------------------------------------
+
+/// The documented query parameters of
+/// `GET /api/v1/records/{id}/history` — pagination only; the
+/// contract documents no filter for this operation.
+const RECORD_HISTORY_PARAMS: [&str; 2] = ["page", "per_page"];
+
+/// The strict pagination query of the history read: an
+/// invalid `page`/`per_page` (default 20, cap 100), an
+/// unknown parameter or a duplicated parameter is a 422
+/// `VALIDATION_FAILED` naming the field, never a silent
+/// clamp or fallback (the records/audit list strictness
+/// pattern, so a typo cannot silently widen the read).
+fn parse_record_history_query(request: &Request) -> Result<u64, ApiError> {
+    let params = query_params(request);
+    let mut errors: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+    if let Some(query) = request.uri().query() {
+        let mut seen: Vec<String> = Vec::new();
+        for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+            let key = pair.split_once('=').map_or(pair, |(key, _)| key).to_string();
+            if seen.contains(&key) {
+                push_invalid(&mut errors, &key);
+            } else {
+                seen.push(key);
+            }
+        }
+    }
+    for key in params.keys() {
+        if !RECORD_HISTORY_PARAMS.contains(&key.as_str()) {
+            push_invalid(&mut errors, key);
+        }
+    }
+
+    if let Some(page) = params.get("page")
+        && page
+            .parse::<u64>()
+            .map_or(true, |page| page == 0 || page > u64::from(u32::MAX))
+    {
+        push_invalid(&mut errors, "page");
+    }
+    let per_page = match params.get("per_page") {
+        None => 20,
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(value) if (1..=100).contains(&value) => value,
+            _ => {
+                push_invalid(&mut errors, "per_page");
+                20
+            }
+        },
+    };
+
+    if errors.is_empty() {
+        Ok(per_page)
+    } else {
+        Err(ApiError::validation(errors))
+    }
+}
+
+/// `GET /api/v1/records/{id}/history` — one page of the
+/// record's audit events, newest first, behind the read gate
+/// (`records:read` + fresh `manage_records`; the route
+/// middleware, inside auth -> rate limit -> must-change ->
+/// gate) with no separate `view_audit`. The record's
+/// visibility is judged first: out of scope, missing,
+/// non-numeric, zero and negative ids are the identical
+/// `404 RECORD_NOT_FOUND` and no event is returned. Each
+/// event must then pass the general audit visibility on its
+/// own (snapshot ceiling + current/final owner, `hidden`
+/// invisible and uncounted — `support::audit_events`), so a
+/// record in scope with no visible event answers an empty
+/// page in the one v1 pagination shape, archived or not. A
+/// successful read writes exactly one `audit.read` row
+/// (subject: the record) before answering; a refused read
+/// writes none, and a failed write is 500 `SERVER_ERROR`
+/// with no data. Read-only: no update or delete route
+/// exists for the history.
+pub async fn records_history(
+    Params(id): Params<String>,
+    Authenticated(user): Authenticated<User>,
+    request: Request,
+) -> laravel::Result<Json<serde_json::Value>> {
+    // Scope first: an out-of-scope or missing record answers
+    // the identical 404 before the query is even judged, so
+    // a malformed pagination value cannot distinguish them
+    // (the `If-Match` ordering of the writes).
+    let Ok(id) = id.parse::<i64>() else {
+        return Err(ApiError::record_not_found().into_error());
+    };
+    if id <= 0 {
+        return Err(ApiError::record_not_found().into_error());
+    }
+
+    let accessible_ids = access::accessible_unit_ids(&user).await?;
+    let record = Record::query()
+        .filter(Record::id.eq(id))
+        .filter(visibility_condition(user.id, &accessible_ids))
+        .first()
+        .await?;
+    if record.is_none() {
+        return Err(ApiError::record_not_found().into_error());
+    }
+
+    let per_page = match parse_record_history_query(&request) {
+        Ok(per_page) => per_page,
+        Err(error) => return Err(error.into_error()),
+    };
+
+    let page = audit_events::record_history_page(&user, id, per_page).await?;
+    let body = json!({
+        "data": page.items(),
+        "meta": {
+            "current_page": page.current_page(),
+            "per_page": page.per_page(),
+            "total": page.total(),
+            "last_page": page.last_page(),
+        },
+        "links": {
+            "first": page.url(1),
+            "last": page.url(page.last_page()),
+            "prev": page.previous_page_url(),
+            "next": page.next_page_url(),
+        },
+    });
+    let context = audit_context(&request);
+    if let Err(error) = audit_events::record_history_read(
+        &user,
+        id,
+        page.items().len() as u64,
+        context.ip_address,
+        context.user_agent,
+    )
+    .await
+    {
+        laravel::report(error);
+        return Err(ApiError::new(ApiErrorCode::ServerError).into_error());
+    }
+    Ok(Json(body))
 }
 
 // ---------------------------------------------------------------------

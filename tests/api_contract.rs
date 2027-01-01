@@ -32,10 +32,10 @@ use serde_yaml_ng::Value;
 // (audit-events read, the general record envelope and its
 // history), each naming the task that implements it (6/12,
 // 9/12, 10/12, 11/12). Task 6 of 12 implements the audit
-// read pair, task 9 of 12 the records create/list/show trio
-// and task 10 of 12 the five record writes, leaving exactly
-// 1 planned record operation (history), still answering the
-// unknown-route 404 envelope.
+// read pair, task 9 of 12 the records create/list/show trio,
+// task 10 of 12 the five record writes and task 11 of 12 the
+// record history, so PLANNED is back to exactly 0: every
+// documented operation is routed.
 // Except for the planned-404 probe, no database is needed: the
 // route table comes from the built application, the mapping from
 // `ABILITY_PERMISSIONS` (the table `api_token_abilities` reads),
@@ -58,13 +58,13 @@ const TESTING_ONLY_ROUTES: [(&str, &str); 0] = [];
 /// task 2 of 12 and removed them all by task 11 of 12 (the
 /// activity log was last, PLANNED back to 0). Records + Audit
 /// task 1 of 12 reopens the list with exactly its 11
-/// operations; task 6 of 12 removes the audit-events pair
-/// task 9 of 12 the records create/list/show trio and task
-/// 10 of 12 the five record writes as their handlers land,
-/// leaving exactly the record history operation. Audit export
-/// and retention are
+/// operations; task 6 of 12 removes the audit-events pair,
+/// task 9 of 12 the records create/list/show trio, task 10 of
+/// 12 the five record writes and task 11 of 12 the record
+/// history as their handlers land, so the list is empty
+/// again (PLANNED = 0). Audit export and retention are
 /// deferred (plan gap 9) and deliberately not planned.
-const PLANNED: [(&str, &str); 1] = [("get", "/api/v1/records/{id}/history")];
+const PLANNED: [(&str, &str); 0] = [];
 
 fn planned_set() -> BTreeSet<(String, String)> {
     PLANNED
@@ -272,8 +272,11 @@ fn the_spec_covers_exactly_the_production_v1_routes() {
 
 #[laravel::test]
 async fn planned_operations_still_answer_the_unknown_route_404(app: Application) {
-    // No handler exists for a PLANNED operation yet, so every one
-    // answers with the ADR-2 `RESOURCE_NOT_FOUND` envelope and
+    // PLANNED is empty since Records + Audit task 11 of 12, so
+    // this probe iterates zero operations; it stays as the
+    // guard for the next contracts-first phase. A PLANNED
+    // operation answers with the ADR-2 `RESOURCE_NOT_FOUND`
+    // envelope and
     // no extra keys: 404 like any unknown v1 path, or 405 when
     // the path itself is already routed for another method.
     // The implementation task for each entry replaces this
@@ -1325,87 +1328,38 @@ fn the_spec_carries_no_examples() {
 }
 
 #[test]
-fn records_audit_planned_contract_is_exact() {
+fn records_audit_contract_has_no_planned_operations_left() {
     // Records + Audit task 1 of 12 documented exactly 11
     // planned operations; task 6 of 12 implemented the
     // audit-events pair, task 9 of 12 the records
-    // create/list/show trio and task 10 of 12 the five record
-    // writes (all pinned separately below), so exactly the
-    // record history operation remains planned, naming its
-    // implementation task and its exact gate, and nothing
-    // else is planned. Audit export
-    // and retention are deferred (plan gap 9), so no export
-    // path may appear even as PLANNED.
+    // create/list/show trio, task 10 of 12 the five record
+    // writes and task 11 of 12 the record history (all pinned
+    // separately), so no operation carries `x-planned` or
+    // `x-implementation-task` any more and PLANNED is exactly
+    // 0 (the accounting test above pins documented =
+    // implemented). Audit export and retention are deferred
+    // (plan gap 9), so no export path may appear even as
+    // PLANNED.
     let spec = spec();
-    type PlannedGate = (
-        &'static str,
-        &'static str,
-        &'static str,
-        &'static [&'static str],
-        &'static [&'static str],
-    );
-    let expected: [PlannedGate; 1] = [(
-        "get",
-        "/api/v1/records/{id}/history",
-        "11/12",
-        &["records:read"],
-        &["manage_records"],
-    )];
-    let mut seen = 0;
     for (method, path, operation) in operations(&spec) {
         assert!(
             !path.contains("audit-export") && !path.contains("retention"),
             "{method} {path}: audit export/retention is deferred, not planned"
         );
-        if get(&operation, "x-planned").and_then(Value::as_bool) != Some(true) {
-            continue;
-        }
-        seen += 1;
-        let (_, _, task, abilities, permissions) = expected
-            .iter()
-            .find(|(m, p, ..)| *m == method && *p == path)
-            .unwrap_or_else(|| panic!("{method} {path} is planned but not in the Records + Audit list"));
-        assert_eq!(
-            get(&operation, "x-implementation-task").and_then(Value::as_str),
-            Some(*task),
-            "{method} {path} implementation task"
-        );
-        assert_eq!(
-            string_list(required(&operation, "x-required-abilities")),
-            abilities.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
-            "{method} {path} abilities"
-        );
-        assert_eq!(
-            string_list(required(&operation, "x-required-permissions")),
-            permissions.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
-            "{method} {path} permissions"
-        );
-        // Every planned operation documents its reachable
-        // refusals; the record/audit-specific codes appear in
-        // the descriptions of the operations that can answer
-        // them.
-        let responses = required(&operation, "responses");
-        let descriptions: String = responses
-            .as_mapping()
-            .expect("responses is a mapping")
-            .values()
-            .filter_map(|response| get(response, "description").and_then(Value::as_str))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let operation_description = get(&operation, "description")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let text = format!("{operation_description} {descriptions}");
         assert!(
-            text.contains("RECORD_NOT_FOUND"),
-            "{method} {path} documents RECORD_NOT_FOUND"
+            get(&operation, "x-planned").is_none() && get(&operation, "x-implementation-task").is_none(),
+            "{method} {path} carries no planned markers (PLANNED = 0)"
         );
+        // No path may carry a national code (the accounting
+        // tests pin this too; history included).
+        assert!(!path.contains("n_code"), "{method} {path} carries no n_code");
     }
-    assert_eq!(seen, 1, "exactly the record history operation remains planned");
+    assert!(PLANNED.is_empty(), "PLANNED is exactly 0");
 
-    // The planned DTOs carry no secret-shaped field at all: no
-    // password, token or national code property on Record or
-    // AuditEvent, and the create request cannot name a creator.
+    // The record/audit DTOs carry no secret-shaped field at
+    // all: no password, token or national code property on
+    // Record or AuditEvent, and the create request cannot
+    // name a creator.
     for name in ["Record", "AuditEvent", "CreateRecordRequest"] {
         let properties = required(schema(&spec, name), "properties")
             .as_mapping()
@@ -1495,7 +1449,7 @@ fn legacy_activity_log_contract_is_unchanged_but_reconciled() {
     // never `audit:read`/`view_audit`), its DTO and its
     // read-only shape, and now documents the reconciled
     // visibility, the `audit.read` recording and its
-    // fail-closed 500. PLANNED is exactly 1 since task 10 (pinned by
+    // fail-closed 500. PLANNED is exactly 0 since task 11 (pinned by
     // the accounting test above); no update/delete operation
     // for activity-log entries exists on any surface.
     let spec = spec();
@@ -1572,8 +1526,8 @@ fn records_create_list_show_contract_is_implemented_exactly() {
     // operation keeps its exact gate (`records:read` or
     // `records:write` + fresh `manage_records`), documents its
     // reachable refusals with the record codes, and carries no
-    // planned markers; the write operations are pinned below
-    // and history stays planned (pinned above).
+    // planned markers; the write operations and the history
+    // are pinned below.
     let spec = spec();
     let mut seen = 0;
     for (method, path, operation) in operations(&spec) {
@@ -1640,7 +1594,7 @@ fn records_create_list_show_contract_is_implemented_exactly() {
 #[test]
 fn records_writes_contract_is_implemented_exactly() {
     // Records + Audit task 10 of 12: the five record writes
-    // left PLANNED (6 -> 1, only history remains) with their
+    // left PLANNED (6 -> 1; history followed in task 11) with their
     // handlers. Each keeps its exact gate — transfer the dual
     // gate with `x-required-permissions-mode: all` — documents
     // its reachable refusals with the record codes, answers
@@ -1771,4 +1725,96 @@ fn records_writes_contract_is_implemented_exactly() {
         }
     }
     assert_eq!(seen, 5, "exactly the five record write operations");
+}
+
+#[test]
+fn records_history_contract_is_implemented_exactly() {
+    // Records + Audit task 11 of 12: the record history left
+    // PLANNED (1 -> 0, the last planned operation) with its
+    // handler. It keeps its exact gate (`records:read` +
+    // fresh `manage_records`, no separate `view_audit`),
+    // documents its reachable refusals including the
+    // fail-closed `audit.read` 500, answers the one v1
+    // pagination shape over `AuditEvent`, and carries no
+    // planned markers. No update/delete operation exists for
+    // the history or the audit trail (append-only, audit v1.3
+    // section 7; AUD-08).
+    let spec = spec();
+    let mut seen = 0;
+    for (method, path, operation) in operations(&spec) {
+        if path == "/api/v1/records/{id}/history"
+            || path == "/api/v1/audit-events"
+            || path == "/api/v1/audit-events/{id}"
+            || path == "/api/v1/activity-log"
+        {
+            assert_eq!(method, "get", "{path} is read-only");
+        }
+        if path != "/api/v1/records/{id}/history" {
+            continue;
+        }
+        seen += 1;
+        assert!(
+            get(&operation, "x-planned").is_none() && get(&operation, "x-implementation-task").is_none(),
+            "{method} {path} carries no planned markers"
+        );
+        assert_eq!(
+            string_list(required(&operation, "x-required-abilities")),
+            ["records:read".to_string()],
+            "{method} {path} abilities"
+        );
+        assert_eq!(
+            string_list(required(&operation, "x-required-permissions")),
+            ["manage_records".to_string()],
+            "{method} {path} permissions (no view_audit)"
+        );
+        assert!(
+            get(&operation, "x-required-permissions-mode").is_none(),
+            "{method} {path} is a single gate, not a dual gate"
+        );
+        let responses = required(&operation, "responses");
+        for status in ["200", "401", "403", "404", "422", "429", "500"] {
+            assert!(get(responses, status).is_some(), "{method} {path} documents {status}");
+        }
+        assert!(get(responses, "409").is_none(), "{method} {path} documents no 409");
+        let descriptions: String = responses
+            .as_mapping()
+            .expect("responses is a mapping")
+            .values()
+            .filter_map(|response| get(response, "description").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let text = format!(
+            "{} {descriptions}",
+            get(&operation, "description")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+        );
+        for code in [
+            "AUTH_FORBIDDEN",
+            "PASSWORD_CHANGE_REQUIRED",
+            "RECORD_NOT_FOUND",
+            "VALIDATION_FAILED",
+            "SERVER_ERROR",
+            "audit.read",
+            "no update or delete",
+        ] {
+            assert!(text.contains(code), "{method} {path} documents {code}");
+        }
+        // Pagination only: exactly the path id plus page and
+        // per_page (and the shared request-id header), no
+        // filter parameter is documented for this operation.
+        let mut params = parameter_names(&spec, &operation);
+        params.sort();
+        assert_eq!(
+            params,
+            [
+                ("X-Request-Id".to_string(), "header".to_string()),
+                ("id".to_string(), "path".to_string()),
+                ("page".to_string(), "query".to_string()),
+                ("per_page".to_string(), "query".to_string()),
+            ],
+            "{method} {path} parameters"
+        );
+    }
+    assert_eq!(seen, 1, "exactly the record history operation");
 }

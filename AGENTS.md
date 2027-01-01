@@ -2129,7 +2129,7 @@ on local Postgres (35 tables). Freeze on 0.7 until Records +
 Audit planning ends; any move to 1.0 needs Hiroshi's separate
 decision.
 
-## Records + Audit section (tasks 1-10 of 12 done; tickets paused)
+## Records + Audit section (tasks 1-11 of 12 done; tickets paused)
 
 Task 1 of 12 done 2026-12-30: contracts-first OpenAPI + vocabulary,
 no handler and no external behavior change beyond minting the new
@@ -3108,3 +3108,69 @@ clippy/fmt/frontend clean, PLANNED exactly 1, Laravel
 Rust frozen at 0.7. Next: 11/12 history + conformance
 (PLANNED back to 0), 12/12 phase close. Tickets stay
 paused; no ticket files.
+
+Task 11 of 12 done 2027-01-01: record history +
+conformance. `GET /api/v1/records/{id}/history`
+(`records_history` in `src/http/handlers/api_records.rs`,
+query + read recording in `src/support/audit_events.rs`
+`record_history_page`/`record_history_read`) behind
+`records:read` + fresh `manage_records` (no separate
+`view_audit`), attenuation-only, fail-closed without a
+current token, inside auth -> rate limit -> must-change
+-> gate. Record scope judged FIRST (task-9 visibility;
+out-of-scope/missing/non-numeric/zero/negative =
+identical `404 RECORD_NOT_FOUND`, no event; an invalid
+query on a missing record is that 404, never a
+distinguishing 422 — the If-Match ordering), then
+pagination (exactly documented `page`/`per_page`,
+default 20 cap 100, invalid/unknown/duplicated = 422
+`VALIDATION_FAILED` naming the field, no clamp). Source
+is audit events with subject Record only, never merged
+with the ownership/assignment history tables; consistency
+proven by the AUD-04 reconstruction test (before/after
+owner+assignee chain from the returned history = current
+record + both history tables; creator never changes).
+Per-event visibility is the shared task-6 condition
+(snapshot ceiling, current/final owner governs per
+#2473/#2474, `hidden` invisible AND uncounted in total,
+no admin shortcut): a unit-less record its owner sees
+answers an empty page (its events snapshot `hidden`;
+audit has no personal-visibility dimension — recorded
+fail-closed), a snapshot that never named the caller's
+unit stays hidden even when the record is in scope via
+another relation, and the history leaves with the record
+on transfer out of scope. Order is the spec's newest
+first (`occurred_at` desc, id desc) — spec over the
+task-note ascending default, recorded. DTO is the exact
+15-key `AuditEvent`, changes/authority re-masked on read.
+Exactly one `audit.read` per successful read via the
+single writer, subject = the record, authority
+`manage_records`, `read_kind: history`, changes only
+surface/read_kind/result_count, snapshot from the
+record's current unit relations — so it joins the
+history on the NEXT read and counting tests account for
+it explicitly (never silently filtered); none on
+403/404/422/405; write failure fail-closed 500
+`SERVER_ERROR` no data (500 now documented for the op).
+No update/delete route for history/audit (405s; grep:
+only `create!(ActivityLog` in `src/` is the single
+writer). OpenAPI: x-planned removed from the last op,
+PLANNED 1 -> 0 (contract test requires zero; documented
+= implemented, zero n_code in paths, ability<->permission
+invariant), `info.version` 1.6.0 -> 1.7.0, history
+description + documented 500 only — no schema shape
+change. REC-01..10 + AUD-01..10 except AUD-05
+(Workflow) matrix recorded in the task output with
+existing/new test names; only missing coverage added
+(5 new integration tests in `tests/api_records.rs`:
+gate/scope/identical-404 incl. creator/assignee/personal
+owner/admin/after-transfer, event visibility ceiling +
+total + unit-less empty page + archived readable,
+pagination/order/DTO/masking/strict 422, audit.read
+exactly-once + AUD-07 request-id correlation +
+fail-closed + 405s, AUD-04 reconstruction; 1 new contract
+test; the task-9 history-unrouted test now pins the
+routed history). 450 tests green, clippy/fmt/frontend
+clean, PLANNED exactly 0, Laravel Rust frozen at 0.7.
+Next: 12/12 phase close-out (final README/AGENTS).
+Tickets stay paused; no ticket files.

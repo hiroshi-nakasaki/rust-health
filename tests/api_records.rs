@@ -5,20 +5,23 @@ use app::models::{
     UserUnit,
 };
 use app::support::api_tokens::{self, AUDIT_READ, RECORDS_READ, RECORDS_TRANSFER, RECORDS_WRITE, USERS_READ};
+use app::support::audit_writer::AuditAction;
 use app::support::national_code;
-use laravel::db::{self, col, values};
+use laravel::db::{self, Json, col, values};
 use laravel::model::{create, joined};
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
+use laravel::time::Timestamp;
 use serde_json::json;
 use spatie_permission::PermissionRegistrar;
 
-// Records + Audit tasks 9-10 of 12: `POST /api/v1/records`,
-// `GET /api/v1/records`, `GET /api/v1/records/{id}` and the
+// Records + Audit tasks 9-11 of 12: `POST /api/v1/records`,
+// `GET /api/v1/records`, `GET /api/v1/records/{id}`, the
 // five writes `PATCH /api/v1/records/{id}`,
 // `POST /api/v1/records/{id}/archive|restore|
-// transfer-ownership|assign` (PLANNED 9 -> 6 -> 1; history
-// stays 404), exactly per `contracts/openapi.yaml`.
+// transfer-ownership|assign` and the record history
+// `GET /api/v1/records/{id}/history` (PLANNED 9 -> 6 -> 1
+// -> 0), exactly per `contracts/openapi.yaml`.
 // Gates `records:read|write` + fresh `manage_records`,
 // attenuation-only, fail-closed without a current token,
 // inside auth -> rate limit -> must-change -> gate.
@@ -198,6 +201,75 @@ async fn record_audits() -> laravel::Result<Vec<ActivityLog>> {
     }
     rows.sort_by_key(|row| row.id);
     Ok(rows)
+}
+
+/// Every `audit.read` row, oldest first.
+async fn audit_read_rows() -> laravel::Result<Vec<ActivityLog>> {
+    audits_of("audit.read").await
+}
+
+/// The event ids of a history page, in response order.
+fn history_ids(response: &TestResponse) -> Vec<i64> {
+    response.assert_ok();
+    response.json()["data"]
+        .as_array()
+        .expect("data is a list")
+        .iter()
+        .map(|row| row["id"].as_i64().expect("event id"))
+        .collect()
+}
+
+/// The actions of a history page, in response order.
+fn history_actions(response: &TestResponse) -> Vec<String> {
+    response.assert_ok();
+    response.json()["data"]
+        .as_array()
+        .expect("data is a list")
+        .iter()
+        .map(|row| row["action"].as_str().expect("action").to_string())
+        .collect()
+}
+
+/// One directly seeded audit event about a record (the
+/// writer's output shape, plus deliberately inconsistent
+/// snapshots the history read must fail closed on).
+struct EventSeed {
+    actor: i64,
+    action: &'static str,
+    record_id: i64,
+    visibility: &'static str,
+    units: Vec<i64>,
+    occurred: &'static str,
+    changes: serde_json::Value,
+    authority: Option<serde_json::Value>,
+}
+
+async fn insert_record_event(seed: EventSeed) -> laravel::Result<ActivityLog> {
+    let occurred_at: Timestamp = seed.occurred.parse().expect("seed instant parses");
+    create!(ActivityLog {
+        user_id: Some(seed.actor),
+        actor_type: "user".to_string(),
+        activity_type: seed.action.to_string(),
+        subject_type: Some("Record".to_string()),
+        subject_id: Some(seed.record_id),
+        outcome: "SUCCESS".to_string(),
+        description: AuditAction::from_code(seed.action)
+            .expect("seed action is registered")
+            .description()
+            .to_string(),
+        old_values: Some(json!({})),
+        new_values: Some(json!({})),
+        changes: seed.changes,
+        request_id: Some("req-seed".to_string()),
+        authority_context: seed.authority,
+        ip_address: Some("127.0.0.1".to_string()),
+        user_agent: Some("test".to_string()),
+        visibility: seed.visibility.to_string(),
+        visibility_unit_ids: Json(seed.units),
+        occurred_at,
+        recorded_at: occurred_at,
+    })
+    .await
 }
 
 async fn fresh_record(id: i64) -> laravel::Result<Record> {
@@ -1168,7 +1240,7 @@ async fn create_is_atomic_when_audit_or_history_fails(app: Application) -> larav
 }
 
 #[laravel::test]
-async fn history_stays_unrouted_and_audit_read_follows_the_record(app: Application) -> laravel::Result<()> {
+async fn history_is_routed_and_audit_read_follows_the_record(app: Application) -> laravel::Result<()> {
     let unit = make_unit("unit-a", None).await?;
     let outside = make_unit("unit-outside", None).await?;
     let caller = make_user(Some(unit.id)).await?;
@@ -1189,21 +1261,22 @@ async fn history_stays_unrouted_and_audit_read_follows_the_record(app: Applicati
     created.assert_status(201);
     let record_id = created.json()["data"]["id"].as_i64().expect("record id");
 
-    // The task-11 history operation does not exist yet: the
-    // unknown-route 404 envelope, authenticated or not. (The
-    // task-10 writes are routed; their tests are below.)
-    assert_envelope(
-        &app.get(format!("/api/v1/records/{record_id}/history"))
-            .token(&token)
-            .await,
-        404,
-        "RESOURCE_NOT_FOUND",
-    );
+    // The task-11 history operation is routed behind the
+    // read gate: a guest answers the identical 401, and the
+    // caller in scope sees the creation event (newest first,
+    // one page). Its own `audit.read` row is not in its own
+    // response.
     assert_envelope(
         &app.get(format!("/api/v1/records/{record_id}/history")).await,
-        404,
-        "RESOURCE_NOT_FOUND",
+        401,
+        "AUTH_UNAUTHENTICATED",
     );
+    let history = app
+        .get(format!("/api/v1/records/{record_id}/history"))
+        .token(&token)
+        .await;
+    assert_eq!(history_actions(&history), ["record.created"]);
+    assert_eq!(history.json()["meta"]["total"], 1);
 
     // The record.created event is readable through the audit
     // API while the record's units are in scope (snapshot
@@ -1231,6 +1304,15 @@ async fn history_stays_unrouted_and_audit_read_follows_the_record(app: Applicati
         .await?;
     assert_envelope(
         &app.get(format!("/api/v1/records/{record_id}")).token(&token).await,
+        404,
+        "RECORD_NOT_FOUND",
+    );
+    // The history leaves with the record too: the identical
+    // 404, no event returned.
+    assert_envelope(
+        &app.get(format!("/api/v1/records/{record_id}/history"))
+            .token(&token)
+            .await,
         404,
         "RECORD_NOT_FOUND",
     );
@@ -2554,5 +2636,831 @@ async fn writes_are_atomic_when_audit_or_history_fails(app: Application) -> lara
         .assert_ok();
     assert_eq!(fresh_record(id).await?.version, 3);
     assert_eq!(audits_of("record.archived").await?.len(), 1);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------
+// Task 11 of 12: the record history + REC/AUD compliance.
+// ---------------------------------------------------------------------
+
+const EVENT_KEYS: [&str; 15] = [
+    "action",
+    "actor_name",
+    "actor_type",
+    "actor_user_id",
+    "authority_context",
+    "changes",
+    "description",
+    "id",
+    "ip_address",
+    "occurred_at",
+    "outcome",
+    "recorded_at",
+    "request_id",
+    "subject_id",
+    "subject_type",
+];
+
+#[laravel::test]
+async fn history_gate_scope_and_identical_404(app: Application) -> laravel::Result<()> {
+    // REC-06 + AUD-09 (plan numbering): the history gate is
+    // `records:read` + fresh `manage_records` (no separate
+    // `view_audit`), attenuation-only and fail-closed without
+    // a current token, must-change before the gate; the
+    // record scope is judged first and every out-of-scope
+    // shape is the identical 404 with no event returned.
+    let unit_a = make_unit("unit-a", None).await?;
+    let unit_b = make_unit("unit-b", None).await?;
+    let caller = make_user(Some(unit_a.id)).await?;
+    attach_to(&caller, unit_a.id).await?;
+    let token = records_token(&caller).await?;
+    let created = app
+        .post("/api/v1/records")
+        .token(&token)
+        .json(json!({
+            "title": "Unit record",
+            "owner_type": "unit",
+            "owner_id": unit_a.id,
+            "recording_unit_id": unit_a.id,
+        }))
+        .await;
+    created.assert_status(201);
+    let record_id = created.json()["data"]["id"].as_i64().expect("record id");
+    let history = format!("/api/v1/records/{record_id}/history");
+
+    // Gate refusals write no audit.read.
+    assert_envelope(&app.get(&history).await, 401, "AUTH_UNAUTHENTICATED");
+    assert_envelope(&app.get(&history).acting_as(&caller).await, 403, "AUTH_FORBIDDEN");
+    let ability_only = make_user(Some(unit_a.id)).await?;
+    attach_to(&ability_only, unit_a.id).await?;
+    let ability_token = token_for(&ability_only, &[RECORDS_READ]).await?;
+    assert_envelope(&app.get(&history).token(&ability_token).await, 403, "AUTH_FORBIDDEN");
+    let wrong_ability = token_for(&caller, &[USERS_READ]).await?;
+    assert_envelope(&app.get(&history).token(&wrong_ability).await, 403, "AUTH_FORBIDDEN");
+    let write_only = token_for(&caller, &[RECORDS_WRITE]).await?;
+    assert_envelope(&app.get(&history).token(&write_only).await, 403, "AUTH_FORBIDDEN");
+    // Must-change before the gate, even with a token that
+    // would also fail the gate.
+    db::table("users")
+        .filter(col("id").eq(caller.id))
+        .update(values! { must_change_password: true })
+        .await?;
+    assert_envelope(
+        &app.get(&history).token(&wrong_ability).await,
+        403,
+        "PASSWORD_CHANGE_REQUIRED",
+    );
+    assert_envelope(&app.get(&history).token(&token).await, 403, "PASSWORD_CHANGE_REQUIRED");
+    db::table("users")
+        .filter(col("id").eq(caller.id))
+        .update(values! { must_change_password: false })
+        .await?;
+    assert_eq!(audit_read_rows().await?.len(), 0, "a refused read writes none");
+
+    // In scope: the creation event, exactly once audited.
+    let ok = app.get(&history).token(&token).await;
+    assert_eq!(history_actions(&ok), ["record.created"]);
+    assert_eq!(audit_read_rows().await?.len(), 1);
+
+    // Scope refusals: another unit's caller, the creator and
+    // assignee of a unit record without unit scope, a
+    // personal owner of a unit record, and an admin with no
+    // memberships (no shortcut) — all the identical 404
+    // body as a missing, non-numeric, zero or negative id.
+    let outsider = make_user(Some(unit_b.id)).await?;
+    attach_to(&outsider, unit_b.id).await?;
+    let outsider_token = records_token(&outsider).await?;
+    let creator = make_user(None).await?;
+    let assignee = make_user(None).await?;
+    let personal_owner = make_user(None).await?;
+    let seeded = seed_record(Seed {
+        title: "seeded unit record",
+        creator: creator.id,
+        owner_type: "user",
+        owner_id: personal_owner.id,
+        recording: Some(unit_a.id),
+        subject: None,
+        assignee: Some(assignee.id),
+        archived: false,
+    })
+    .await?;
+    let admin = make_user(None).await?;
+    assign_role(&admin, "admin").await?;
+    let admin_token = token_for(&admin, &[RECORDS_READ]).await?;
+
+    let missing = app.get("/api/v1/records/999999/history").token(&token).await;
+    assert_envelope(&missing, 404, "RECORD_NOT_FOUND");
+    let missing_body = missing.json();
+    for (path, bearer) in [
+        (history.clone(), outsider_token.as_str()),
+        (history.clone(), admin_token.as_str()),
+        (
+            format!("/api/v1/records/{}/history", seeded.id),
+            records_token(&creator).await?.as_str(),
+        ),
+        (
+            format!("/api/v1/records/{}/history", seeded.id),
+            records_token(&assignee).await?.as_str(),
+        ),
+        (
+            format!("/api/v1/records/{}/history", seeded.id),
+            records_token(&personal_owner).await?.as_str(),
+        ),
+        ("/api/v1/records/abc/history".to_string(), token.as_str()),
+        ("/api/v1/records/0/history".to_string(), token.as_str()),
+        ("/api/v1/records/-1/history".to_string(), token.as_str()),
+    ] {
+        let response = app.get(&path).token(bearer).await;
+        assert_envelope(&response, 404, "RECORD_NOT_FOUND");
+        assert_eq!(response.json(), missing_body, "identical 404 body: {path}");
+        assert!(response.json().get("data").is_none(), "no event leaks: {path}");
+    }
+    assert_eq!(audit_read_rows().await?.len(), 1, "a 404 writes no audit.read");
+
+    // After a transfer out of scope the former creator's
+    // history is the same 404 (the current/final owner
+    // governs, never the creation snapshot).
+    let mover = make_user(Some(unit_a.id)).await?;
+    attach_to(&mover, unit_a.id).await?;
+    attach_to(&mover, unit_b.id).await?;
+    let mover_token = transfer_token(&mover).await?;
+    let movable = app
+        .post("/api/v1/records")
+        .token(&mover_token)
+        .json(json!({
+            "title": "Movable",
+            "owner_type": "unit",
+            "owner_id": unit_a.id,
+        }))
+        .await;
+    movable.assert_status(201);
+    let movable_id = movable.json()["data"]["id"].as_i64().expect("record id");
+    let before = app
+        .get(format!("/api/v1/records/{movable_id}/history"))
+        .token(&token)
+        .await;
+    assert_eq!(history_actions(&before), ["record.created"]);
+    app.post(format!("/api/v1/records/{movable_id}/transfer-ownership"))
+        .token(&mover_token)
+        .json(json!({ "owner_type": "unit", "owner_id": unit_b.id, "reason": "move" }))
+        .await
+        .assert_ok();
+    let after = app
+        .get(format!("/api/v1/records/{movable_id}/history"))
+        .token(&token)
+        .await;
+    assert_envelope(&after, 404, "RECORD_NOT_FOUND");
+    assert_eq!(after.json(), missing_body, "identical 404 after transfer");
+    Ok(())
+}
+
+#[laravel::test]
+async fn history_event_visibility_snapshot_ceiling_and_total(app: Application) -> laravel::Result<()> {
+    // AUD-09/AUD-10 (plan numbering): each event must pass
+    // the general audit visibility on its own — snapshot
+    // ceiling, current/final owner, `hidden` invisible and
+    // uncounted in `total`; a record in scope with no visible
+    // event is an empty page, never an error.
+    let unit_a = make_unit("unit-a", None).await?;
+    let unit_b = make_unit("unit-b", None).await?;
+    let caller = make_user(Some(unit_a.id)).await?;
+    attach_to(&caller, unit_a.id).await?;
+    let token = records_token(&caller).await?;
+    let record = seed_record(Seed {
+        title: "history visibility",
+        creator: caller.id,
+        owner_type: "unit",
+        owner_id: unit_a.id,
+        recording: Some(unit_a.id),
+        subject: Some(unit_b.id),
+        assignee: None,
+        archived: false,
+    })
+    .await?;
+    let other = seed_record(Seed {
+        title: "other record",
+        creator: caller.id,
+        owner_type: "unit",
+        owner_id: unit_a.id,
+        recording: Some(unit_a.id),
+        subject: None,
+        assignee: None,
+        archived: false,
+    })
+    .await?;
+
+    let visible = insert_record_event(EventSeed {
+        actor: caller.id,
+        action: "record.created",
+        record_id: record.id,
+        visibility: "units",
+        units: vec![unit_a.id],
+        occurred: "2026-01-03T00:00:00Z",
+        changes: json!([]),
+        authority: None,
+    })
+    .await?;
+    let visible_both = insert_record_event(EventSeed {
+        actor: caller.id,
+        action: "record.updated",
+        record_id: record.id,
+        visibility: "units",
+        units: vec![unit_a.id, unit_b.id],
+        occurred: "2026-01-04T00:00:00Z",
+        changes: json!([]),
+        authority: None,
+    })
+    .await?;
+    // Snapshot never named the caller's unit: hidden even
+    // though the record is in scope now (ceiling, no widening).
+    insert_record_event(EventSeed {
+        actor: caller.id,
+        action: "record.assigned",
+        record_id: record.id,
+        visibility: "units",
+        units: vec![unit_b.id],
+        occurred: "2026-01-05T00:00:00Z",
+        changes: json!([]),
+        authority: None,
+    })
+    .await?;
+    for (action, visibility, units, occurred) in [
+        ("record.archived", "hidden", Vec::new(), "2026-01-06T00:00:00Z"),
+        ("record.restored", "global", Vec::new(), "2026-01-07T00:00:00Z"),
+        ("record.updated", "units", Vec::new(), "2026-01-08T00:00:00Z"),
+    ] {
+        insert_record_event(EventSeed {
+            actor: caller.id,
+            action,
+            record_id: record.id,
+            visibility,
+            units,
+            occurred,
+            changes: json!([]),
+            authority: None,
+        })
+        .await?;
+    }
+    // Another record's event never joins this history.
+    insert_record_event(EventSeed {
+        actor: caller.id,
+        action: "record.created",
+        record_id: other.id,
+        visibility: "units",
+        units: vec![unit_a.id],
+        occurred: "2026-01-09T00:00:00Z",
+        changes: json!([]),
+        authority: None,
+    })
+    .await?;
+
+    let page = app
+        .get(format!("/api/v1/records/{}/history", record.id))
+        .token(&token)
+        .await;
+    assert_eq!(
+        history_ids(&page),
+        vec![visible_both.id, visible.id],
+        "only snapshot-visible events of this record, newest first"
+    );
+    assert_eq!(page.json()["meta"]["total"], 2, "invisible events are not counted");
+
+    // A caller in the subject unit only: the record is in
+    // scope, the [A]-snapshot event stays hidden (not
+    // counted), the [B]- and [A,B]-snapshot events are
+    // visible — plus the previous read's audit.read, whose
+    // snapshot carries the record's current relations [A,B].
+    let subject_caller = make_user(Some(unit_b.id)).await?;
+    attach_to(&subject_caller, unit_b.id).await?;
+    let subject_token = records_token(&subject_caller).await?;
+    let page = app
+        .get(format!("/api/v1/records/{}/history", record.id))
+        .token(&subject_token)
+        .await;
+    let actions = history_actions(&page);
+    assert_eq!(actions.first().map(String::as_str), Some("audit.read"));
+    assert!(actions.contains(&"record.updated".to_string()));
+    assert!(actions.contains(&"record.assigned".to_string()));
+    assert!(!actions.contains(&"record.created".to_string()));
+    assert_eq!(page.json()["meta"]["total"], 3);
+
+    // A unit-less record its owner can see: its events
+    // snapshot `hidden`, so the history is an empty page in
+    // the one pagination shape — including a directly seeded
+    // `units` event, whose current owner is unprovable.
+    let personal = app
+        .post("/api/v1/records")
+        .token(&token)
+        .json(json!({ "title": "Personal" }))
+        .await;
+    personal.assert_status(201);
+    let personal_id = personal.json()["data"]["id"].as_i64().expect("record id");
+    insert_record_event(EventSeed {
+        actor: caller.id,
+        action: "record.updated",
+        record_id: personal_id,
+        visibility: "units",
+        units: vec![unit_a.id],
+        occurred: "2026-01-10T00:00:00Z",
+        changes: json!([]),
+        authority: None,
+    })
+    .await?;
+    let empty = app
+        .get(format!("/api/v1/records/{personal_id}/history"))
+        .token(&token)
+        .await;
+    empty.assert_ok();
+    assert_eq!(empty.json()["data"], json!([]));
+    assert_eq!(empty.json()["meta"]["total"], 0);
+    assert_eq!(empty.json()["meta"]["current_page"], 1);
+    assert_eq!(empty.json()["meta"]["per_page"], 20);
+    assert_eq!(empty.json()["meta"]["last_page"], 1);
+    assert_eq!(empty.json()["links"]["prev"], serde_json::Value::Null);
+    assert_eq!(empty.json()["links"]["next"], serde_json::Value::Null);
+
+    // An archived record's history stays readable (REC-08).
+    let archived = seed_record(Seed {
+        title: "archived",
+        creator: caller.id,
+        owner_type: "unit",
+        owner_id: unit_a.id,
+        recording: Some(unit_a.id),
+        subject: None,
+        assignee: None,
+        archived: true,
+    })
+    .await?;
+    let event = insert_record_event(EventSeed {
+        actor: caller.id,
+        action: "record.archived",
+        record_id: archived.id,
+        visibility: "units",
+        units: vec![unit_a.id],
+        occurred: "2026-01-11T00:00:00Z",
+        changes: json!([]),
+        authority: None,
+    })
+    .await?;
+    let page = app
+        .get(format!("/api/v1/records/{}/history", archived.id))
+        .token(&token)
+        .await;
+    assert_eq!(history_ids(&page), vec![event.id]);
+    Ok(())
+}
+
+#[laravel::test]
+async fn history_pagination_order_dto_masking_and_strict_422(app: Application) -> laravel::Result<()> {
+    // AUD-10 (plan numbering): the one v1 pagination shape,
+    // newest first with a stable id tie-break, strict 422s
+    // with no silent clamp, the exact AuditEvent DTO and
+    // `changes` re-masked on read.
+    let unit = make_unit("unit-a", None).await?;
+    let caller = make_user(Some(unit.id)).await?;
+    attach_to(&caller, unit.id).await?;
+    let token = records_token(&caller).await?;
+    let record = seed_record(Seed {
+        title: "paged history",
+        creator: caller.id,
+        owner_type: "unit",
+        owner_id: unit.id,
+        recording: Some(unit.id),
+        subject: None,
+        assignee: None,
+        archived: false,
+    })
+    .await?;
+    // Seeded in the future so each read's own audit.read
+    // (occurred now) sorts after them: the pages below then
+    // show its effect on `total` explicitly, at the tail.
+    let mut seeded = Vec::new();
+    for _ in 0..5 {
+        seeded.push(
+            insert_record_event(EventSeed {
+                actor: caller.id,
+                action: "record.updated",
+                record_id: record.id,
+                visibility: "units",
+                units: vec![unit.id],
+                occurred: "2099-01-01T00:00:00Z",
+                changes: json!([]),
+                authority: None,
+            })
+            .await?,
+        );
+    }
+    let newest = insert_record_event(EventSeed {
+        actor: caller.id,
+        action: "record.archived",
+        record_id: record.id,
+        visibility: "units",
+        units: vec![unit.id],
+        occurred: "2099-01-02T00:00:00Z",
+        changes: json!([
+            { "field": "owner_id", "before": 1, "after": 2 },
+            { "field": "password", "before": null, "after": "hunter2-secret" },
+            { "field": "n_code", "before": null, "after": caller.n_code },
+            { "field": "token", "before": null, "after": "tok-secret" },
+            { "field": "email", "before": null, "after": "a@example.com" },
+            { "field": "phone", "before": null, "after": "09120000000" },
+        ]),
+        authority: Some(json!({
+            "type": "permission",
+            "reference": "manage_records",
+            "secret": "authority-secret",
+        })),
+    })
+    .await?;
+
+    let page_one = app
+        .get(format!("/api/v1/records/{}/history?per_page=2", record.id))
+        .token(&token)
+        .await;
+    assert_eq!(
+        history_ids(&page_one),
+        vec![newest.id, seeded[4].id],
+        "newest first, id-descending tie-break"
+    );
+    assert_eq!(page_one.json()["meta"]["current_page"], 1);
+    assert_eq!(page_one.json()["meta"]["per_page"], 2);
+    assert_eq!(page_one.json()["meta"]["total"], 6);
+    assert_eq!(page_one.json()["meta"]["last_page"], 3);
+    assert_eq!(page_one.json()["links"]["prev"], serde_json::Value::Null);
+    assert!(
+        page_one.json()["links"]["next"]
+            .as_str()
+            .is_some_and(|link| link.contains("page=2")),
+        "next link: {}",
+        page_one.json()["links"]
+    );
+
+    // Exact DTO keys; changes re-masked (only the allowlisted
+    // owner_id survives), malformed authority reads as null,
+    // and no secret or full national code leaves.
+    let row = &page_one.json()["data"][0];
+    let mut keys: Vec<&str> = row
+        .as_object()
+        .expect("event is an object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, EVENT_KEYS);
+    assert_eq!(row["subject_type"], "Record");
+    assert_eq!(row["subject_id"], record.id);
+    assert_eq!(row["actor_user_id"], caller.id);
+    assert_eq!(row["actor_name"], "test user");
+    assert_eq!(
+        row["changes"],
+        json!([{ "field": "owner_id", "before": 1, "after": 2 }])
+    );
+    assert_eq!(row["authority_context"], serde_json::Value::Null);
+    let body = page_one.json().to_string();
+    for secret in [
+        "hunter2-secret",
+        "tok-secret",
+        "a@example.com",
+        "09120000000",
+        "authority-secret",
+        caller.n_code.as_str(),
+    ] {
+        assert!(!body.contains(secret), "history leaks {secret}");
+    }
+
+    // Page 2: the first read's audit.read has joined the
+    // history (total 6 -> 7, at the tail by occurred_at).
+    let page_two = app
+        .get(format!("/api/v1/records/{}/history?per_page=2&page=2", record.id))
+        .token(&token)
+        .await;
+    assert_eq!(history_ids(&page_two), vec![seeded[3].id, seeded[2].id]);
+    assert_eq!(page_two.json()["meta"]["total"], 7);
+    assert_eq!(page_two.json()["meta"]["last_page"], 4);
+
+    // Strict 422s, naming the field, no silent clamp; an
+    // unknown or duplicated parameter is named too. None of
+    // them writes an audit.read.
+    let reads_before = audit_read_rows().await?.len();
+    for (query, field) in [
+        ("per_page=0", "per_page"),
+        ("per_page=101", "per_page"),
+        ("per_page=abc", "per_page"),
+        ("page=0", "page"),
+        ("page=-1", "page"),
+        ("page=abc", "page"),
+        ("page=4294967296", "page"),
+        ("action=record.created", "action"),
+        ("per_page=2&per_page=3", "per_page"),
+    ] {
+        let response = app
+            .get(format!("/api/v1/records/{}/history?{query}", record.id))
+            .token(&token)
+            .await;
+        assert_validation(&response, field);
+    }
+    // Scope first: the same invalid query on a missing
+    // record is the identical 404, never a distinguishing 422.
+    assert_envelope(
+        &app.get("/api/v1/records/999999/history?per_page=0").token(&token).await,
+        404,
+        "RECORD_NOT_FOUND",
+    );
+    assert_eq!(audit_read_rows().await?.len(), reads_before, "a 422 writes none");
+    Ok(())
+}
+
+#[laravel::test]
+async fn history_audit_read_exactly_once_and_fail_closed(app: Application) -> laravel::Result<()> {
+    // AUD-07 + AUD-08 (plan numbering): exactly one
+    // `audit.read` per successful history read (subject: the
+    // record, authority `manage_records`), none on
+    // 403/404/422/405, fail-closed on a failed write; the
+    // request id correlates the causing request, the event
+    // and the read row. No update/delete route exists.
+    let unit = make_unit("unit-a", None).await?;
+    let caller = make_user(Some(unit.id)).await?;
+    attach_to(&caller, unit.id).await?;
+    let token = records_token(&caller).await?;
+    let created = app
+        .post("/api/v1/records")
+        .token(&token)
+        .header("X-Request-Id", "req-history-create-1")
+        .json(json!({
+            "title": "Unit record",
+            "owner_type": "unit",
+            "owner_id": unit.id,
+            "recording_unit_id": unit.id,
+        }))
+        .await;
+    created.assert_status(201);
+    let record_id = created.json()["data"]["id"].as_i64().expect("record id");
+    let history = format!("/api/v1/records/{record_id}/history");
+
+    let first = app
+        .get(&history)
+        .token(&token)
+        .header("X-Request-Id", "req-history-read-1")
+        .await;
+    assert_eq!(history_actions(&first), ["record.created"]);
+    assert_eq!(first.json()["meta"]["total"], 1);
+    assert_eq!(
+        first.json()["data"][0]["request_id"],
+        "req-history-create-1",
+        "the event carries its causing request id (AUD-07)"
+    );
+    let reads = audit_read_rows().await?;
+    assert_eq!(reads.len(), 1, "exactly one audit.read");
+    let read = &reads[0];
+    assert_eq!(read.user_id, Some(caller.id));
+    assert_eq!(read.subject_type.as_deref(), Some("Record"));
+    assert_eq!(read.subject_id, Some(record_id));
+    assert_eq!(read.request_id.as_deref(), Some("req-history-read-1"));
+    assert_eq!(
+        read.authority_context,
+        Some(json!({ "type": "permission", "reference": "manage_records" }))
+    );
+    assert_eq!(read.visibility, "units");
+    assert_eq!(read.visibility_unit_ids.0, vec![unit.id]);
+    assert_eq!(
+        read.new_values,
+        Some(json!({ "surface": "api", "read_kind": "history", "result_count": 1 }))
+    );
+
+    // The next read counts that row explicitly: it heads the
+    // history (newest first) and total grows by exactly one.
+    let second = app.get(&history).token(&token).await;
+    assert_eq!(history_actions(&second), ["audit.read", "record.created"]);
+    assert_eq!(second.json()["meta"]["total"], 2);
+    assert_eq!(second.json()["data"][0]["subject_type"], "Record");
+    assert_eq!(audit_read_rows().await?.len(), 2);
+
+    // Refused reads write none: 403, 404, 422 and the
+    // read-only 405s (AUD-08: no update/delete path).
+    let wrong_ability = token_for(&caller, &[USERS_READ]).await?;
+    assert_envelope(&app.get(&history).token(&wrong_ability).await, 403, "AUTH_FORBIDDEN");
+    assert_envelope(
+        &app.get("/api/v1/records/999999/history").token(&token).await,
+        404,
+        "RECORD_NOT_FOUND",
+    );
+    assert_validation(
+        &app.get(format!("{history}?per_page=0")).token(&token).await,
+        "per_page",
+    );
+    for response in [
+        app.post(&history).token(&token).await,
+        app.put(&history).token(&token).await,
+        app.patch(&history).token(&token).await,
+        app.delete(&history).token(&token).await,
+    ] {
+        response.assert_status(405);
+    }
+    assert_eq!(audit_read_rows().await?.len(), 2, "a refused read writes none");
+
+    // A failed audit.read write fails the read closed: 500
+    // SERVER_ERROR, no data; then recovery writes exactly one.
+    raw_sql(
+        "CREATE FUNCTION fail_history_read() RETURNS trigger AS $$ \
+         BEGIN RAISE EXCEPTION 'audit unavailable'; END; $$ LANGUAGE plpgsql",
+    )
+    .await?;
+    raw_sql(
+        "CREATE TRIGGER fail_history_read BEFORE INSERT ON activity_logs \
+         FOR EACH ROW WHEN (NEW.type = 'audit.read') \
+         EXECUTE FUNCTION fail_history_read()",
+    )
+    .await?;
+    let failed = app.get(&history).token(&token).await;
+    assert_envelope(&failed, 500, "SERVER_ERROR");
+    assert!(failed.json().get("data").is_none(), "no data on a failed audit.read");
+    assert_eq!(audit_read_rows().await?.len(), 2);
+    raw_sql("DROP TRIGGER fail_history_read ON activity_logs").await?;
+    raw_sql("DROP FUNCTION fail_history_read()").await?;
+    app.get(&history).token(&token).await.assert_ok();
+    assert_eq!(audit_read_rows().await?.len(), 3);
+    Ok(())
+}
+
+#[laravel::test]
+async fn history_reconstructs_owner_and_assignee_aud04(app: Application) -> laravel::Result<()> {
+    // AUD-04 + REC-04/05/08/09 (plan numbering): the
+    // before/after Owner and Assignee chain is reconstructed
+    // from the returned history alone (newest first, read in
+    // reverse), matches the record's current state and the
+    // ownership/assignment history rows, and archiving keeps
+    // the history readable until restore.
+    let unit_a = make_unit("unit-a", None).await?;
+    let unit_b = make_unit("unit-b", None).await?;
+    let caller = make_user(Some(unit_a.id)).await?;
+    attach_to(&caller, unit_a.id).await?;
+    attach_to(&caller, unit_b.id).await?;
+    let token = transfer_token(&caller).await?;
+    let assignee_one = make_user(None).await?;
+    let assignee_two = make_user(None).await?;
+
+    let created = app
+        .post("/api/v1/records")
+        .token(&token)
+        .json(json!({
+            "title": "SecretTitleXYZ",
+            "owner_type": "unit",
+            "owner_id": unit_a.id,
+            "recording_unit_id": unit_a.id,
+            "assignee_user_id": assignee_one.id,
+        }))
+        .await;
+    created.assert_status(201);
+    let record_id = created.json()["data"]["id"].as_i64().expect("record id");
+    app.post(format!("/api/v1/records/{record_id}/assign"))
+        .token(&token)
+        .json(json!({ "assignee_user_id": assignee_two.id }))
+        .await
+        .assert_ok();
+    app.post(format!("/api/v1/records/{record_id}/transfer-ownership"))
+        .token(&token)
+        .json(json!({ "owner_type": "unit", "owner_id": unit_b.id, "reason": "ReasonXYZ" }))
+        .await
+        .assert_ok();
+    app.patch(format!("/api/v1/records/{record_id}"))
+        .token(&token)
+        .header("if-match", "\"3\"")
+        .json(json!({ "title": "NewTitleXYZ" }))
+        .await
+        .assert_ok();
+    app.post(format!("/api/v1/records/{record_id}/archive"))
+        .token(&token)
+        .await
+        .assert_ok();
+
+    // History of the archived record (REC-08), newest first.
+    let page = app
+        .get(format!("/api/v1/records/{record_id}/history?per_page=100"))
+        .token(&token)
+        .await;
+    page.assert_ok();
+    assert_eq!(
+        history_actions(&page),
+        [
+            "record.archived",
+            "record.updated",
+            "record.ownership_transferred",
+            "record.assigned",
+            "record.created",
+        ]
+    );
+    assert_eq!(page.json()["meta"]["total"], 5);
+    let body = page.json().to_string();
+    for content in ["SecretTitleXYZ", "NewTitleXYZ", "ReasonXYZ"] {
+        assert!(!body.contains(content), "history leaks content {content}");
+    }
+
+    // Reconstruct in chronological order from the returned
+    // changes alone: each step's before is the previous
+    // step's after, for owner and assignee alike, and the
+    // creator never changes (REC-04).
+    let mut events = page.json()["data"].as_array().expect("data is a list").clone();
+    events.reverse();
+    let change = |event: &serde_json::Value, field: &str| {
+        event["changes"]
+            .as_array()
+            .expect("changes is a list")
+            .iter()
+            .find(|entry| entry["field"] == field)
+            .unwrap_or_else(|| panic!("no {field} change in {event}"))
+            .clone()
+    };
+    let mut owner = (
+        change(&events[0], "owner_type")["after"].clone(),
+        change(&events[0], "owner_id")["after"].clone(),
+    );
+    assert_eq!(owner, (json!("unit"), json!(unit_a.id)));
+    let mut assignee = change(&events[0], "assignee_user_id")["after"].clone();
+    assert_eq!(assignee, json!(assignee_one.id));
+    for event in &events {
+        assert_eq!(
+            change(event, "creator_user_id")["after"],
+            json!(caller.id),
+            "creator is historical and never changes"
+        );
+        if event["action"] == "record.ownership_transferred" {
+            assert_eq!(change(event, "owner_type")["before"], owner.0);
+            assert_eq!(change(event, "owner_id")["before"], owner.1);
+            owner = (
+                change(event, "owner_type")["after"].clone(),
+                change(event, "owner_id")["after"].clone(),
+            );
+        }
+        if event["action"] == "record.assigned" {
+            assert_eq!(change(event, "assignee_user_id")["before"], assignee);
+            assignee = change(event, "assignee_user_id")["after"].clone();
+        }
+    }
+    let fresh = fresh_record(record_id).await?;
+    assert_eq!(owner, (json!(fresh.owner_type), json!(fresh.owner_id)));
+    assert_eq!(assignee, json!(fresh.assignee_user_id));
+    assert_eq!(fresh.status, "archived");
+
+    // The two history tables tell the same story (one audit
+    // source, proven consistent — never merged).
+    let mut ownership = RecordOwnershipHistory::query()
+        .filter(RecordOwnershipHistory::record_id.eq(record_id))
+        .get()
+        .await?;
+    ownership.sort_by_key(|row| row.id);
+    assert_eq!(ownership.len(), 2);
+    assert_eq!(ownership[0].from_owner_type, None);
+    assert_eq!(
+        (ownership[0].to_owner_type.as_str(), ownership[0].to_owner_id),
+        ("unit", unit_a.id)
+    );
+    assert_eq!(
+        (
+            ownership[1].from_owner_type.as_deref(),
+            ownership[1].from_owner_id,
+            ownership[1].to_owner_type.as_str(),
+            ownership[1].to_owner_id,
+        ),
+        (Some("unit"), Some(unit_a.id), "unit", unit_b.id)
+    );
+    let mut assignments = RecordAssignmentHistory::query()
+        .filter(RecordAssignmentHistory::record_id.eq(record_id))
+        .get()
+        .await?;
+    assignments.sort_by_key(|row| row.id);
+    assert_eq!(assignments.len(), 2);
+    assert_eq!(
+        (assignments[0].from_assignee_user_id, assignments[0].to_assignee_user_id),
+        (None, Some(assignee_one.id))
+    );
+    assert_eq!(
+        (assignments[1].from_assignee_user_id, assignments[1].to_assignee_user_id),
+        (Some(assignee_one.id), Some(assignee_two.id))
+    );
+
+    // Restore with the write gate (REC-09); the next history
+    // counts the previous read's audit.read explicitly.
+    app.post(format!("/api/v1/records/{record_id}/restore"))
+        .token(&token)
+        .await
+        .assert_ok();
+    assert_eq!(fresh_record(record_id).await?.status, "active");
+    let page = app
+        .get(format!("/api/v1/records/{record_id}/history?per_page=100"))
+        .token(&token)
+        .await;
+    assert_eq!(
+        history_actions(&page),
+        [
+            "record.restored",
+            "audit.read",
+            "record.archived",
+            "record.updated",
+            "record.ownership_transferred",
+            "record.assigned",
+            "record.created",
+        ]
+    );
+    assert_eq!(page.json()["meta"]["total"], 7);
     Ok(())
 }

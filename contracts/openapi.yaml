@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
     title: rust-health API
-    version: 1.6.0
+    version: 1.7.0
     description:
         "The versioned `/api/v1` contract of rust-health (API-first phase, task 9 of 12, persons added in task 11,
         ticket meta/target-units in tickets task 2, user/role management operations planned in that section's task 2 of 12 and implemented through task 11 of 12).
@@ -11,8 +11,8 @@ info:
         documented contracts-first (records v1.1, audit v1.3); task 6 of 12 implements the audit read pair
         (`GET /api/v1/audit-events` and `/{id}`) and task 9 of 12 the records create/list/show trio
         (`GET`/`POST /api/v1/records`, `GET /api/v1/records/{id}`) and task 10 of 12 the five record writes
-        (`PATCH /api/v1/records/{id}`, `POST /api/v1/records/{id}/archive|restore|transfer-ownership|assign`),
-        leaving exactly 1 PLANNED record operation (`GET /api/v1/records/{id}/history`) with no handler yet. Audit export and retention are
+        (`PATCH /api/v1/records/{id}`, `POST /api/v1/records/{id}/archive|restore|transfer-ownership|assign`) and task 11 of 12
+        the record history (`GET /api/v1/records/{id}/history`), so no operation is PLANNED any more (PLANNED = 0). Audit export and retention are
         deferred and deliberately not planned (plan gap 9), so no `AUDIT_EXPORT_NOT_ALLOWED` or
         `AUDIT_RETENTION_RESTRICTS_ACCESS` code is issued.
         The contract test (`tests/api_contract.rs`) accounts exactly: documented operations = implemented routes + the explicit
@@ -56,7 +56,7 @@ info:
         `CSRF_TOKEN_MISMATCH` (419, the logout cookie branch) is likewise a local addition; the shared contract's
         `ACCESS_DENIED` maps to `AUTH_FORBIDDEN` here and its delegation codes are deferred with general delegation.
         Records + Audit adds the shared contracts' own codes reachable from its operations (the audit codes
-        implemented in task 6 of 12, the record codes in tasks 9-10 of 12):
+        implemented in task 6 of 12, the record codes in tasks 9-11 of 12):
         `RECORD_NOT_FOUND` 404 (missing or out of scope, identical), `RECORD_VERSION_CONFLICT` 409,
         `RECORD_ARCHIVED` 409, `RECORD_SCOPE_REQUIRED` 422, `RELATED_UNIT_OUT_OF_SCOPE` 403,
         `AUDIT_EVENT_NOT_FOUND` 404 (identical out of scope), `AUDIT_ACCESS_DENIED` 403 (the audit gate, instead of
@@ -102,13 +102,12 @@ info:
 
         "
 x-planned-contract:
-    status: planned
+    status: implemented
     section: records-audit
-    note: 'Records + Audit task 9 of 12 implemented the records create/list/show trio and task 10 of 12 the
-        five record writes, leaving exactly 1 operation x-planned (records history task 11/12) and the
-        contract test PLANNED list names exactly it. Each
-        implementation task removes its entries as its handler lands, back to PLANNED=0 at task 11/12. Audit
-        export and retention are deferred and not planned (plan gap 9).'
+    note: 'Records + Audit task 9 of 12 implemented the records create/list/show trio, task 10 of 12 the
+        five record writes and task 11 of 12 the record history, so no operation carries x-planned any
+        more and the contract test PLANNED list is empty (PLANNED=0): every documented operation is
+        routed. Audit export and retention are deferred and not planned (plan gap 9).'
 servers:
     - url: /
       description: Same origin as the web application; paths are absolute.
@@ -134,7 +133,7 @@ tags:
     - name: audit-events
       description: General append-only audit events, scoped to the caller (Records + Audit task 6 of 12).
     - name: records
-      description: General record envelope with ownership and assignment (Records + Audit tasks 9-11 of 12; create/list/show implemented in task 9, the five writes in task 10, history still planned).
+      description: General record envelope with ownership and assignment (Records + Audit tasks 9-11 of 12; create/list/show implemented in task 9, the five writes in task 10, history in task 11).
 paths:
     /api/v1/health:
         get:
@@ -4884,14 +4883,20 @@ paths:
             operationId: listRecordHistory
             summary: List a record's audit history
             description:
-                'PLANNED (Records + Audit task 11 of 12): documented contracts-first, no handler yet, clients must not
-                call it. Requires `records:read` + `manage_records` and the same visibility as the record itself — no
-                separate `view_audit` is needed for the history of a record the caller can already see, and a record
-                outside scope answers the identical 404. The entries are the general audit events whose subject is this
-                record (creation, edits, archive/restore, ownership and assignment changes with before/after), newest
-                first, in the one pagination shape. Archiving never breaks this history (records v1.1 section 8).'
-            x-planned: true
-            x-implementation-task: '11/12'
+                'Records + Audit task 11 of 12. Requires `records:read` + `manage_records` and the same visibility as
+                the record itself — no separate `view_audit` is needed for the history of a record the caller can
+                already see, and a record outside scope answers the identical 404 `RECORD_NOT_FOUND` before the query
+                is judged, with no event returned. The entries are the general audit events whose subject is this
+                record (creation, edits, archive/restore, ownership and assignment changes with before/after) — the
+                one source, never merged with the ownership/assignment history tables — newest first, in the one
+                pagination shape. Each event must also pass the general audit visibility on its own: the write-time
+                snapshot is a ceiling, the record current (final) unit relations govern, `hidden` events are
+                invisible and are not counted in `total`, and there is no admin shortcut, so a record in scope with
+                no visible event answers an empty page. Archiving never breaks this history (records v1.1 section 8).
+                Exactly one `audit.read` event (subject: this record, authority `manage_records`, `read_kind:
+                history`) is recorded per successful read, so it appears in this history on the next read; a refused
+                read (403/404/422) records none, and a failed recording answers 500 `SERVER_ERROR` with no data. There
+                is no update or delete operation for the history or the audit trail.'
             x-required-abilities:
                 - records:read
             x-required-permissions:
@@ -4988,6 +4993,17 @@ paths:
                             $ref: '#/components/headers/RequestId'
                         Retry-After:
                             $ref: '#/components/headers/RetryAfter'
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ApiError'
+                '500':
+                    description:
+                        'Recording the `audit.read` event failed (`SERVER_ERROR`): the read fails closed and returns no
+                        data, like the general audit read.'
+                    headers:
+                        X-Request-Id:
+                            $ref: '#/components/headers/RequestId'
                     content:
                         application/json:
                             schema:
@@ -7008,7 +7024,7 @@ components:
         Record:
             type: object
             additionalProperties: false
-            description: 'Records + Audit tasks 9-10 of 12: the general record envelope, exactly these keys.
+            description: 'Records + Audit tasks 9-11 of 12: the general record envelope, exactly these keys.
                 `type` is the one reference type of this phase (`general`, title + description); owner, creator,
                 recording unit, subject unit and assignee are independent relations and never merged (records v1.1
                 section 3). `version` starts at 1 and increments on every effective mutation; it is the `If-Match`

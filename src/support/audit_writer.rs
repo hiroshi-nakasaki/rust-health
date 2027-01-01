@@ -504,14 +504,16 @@ const ALLOWED_FIELDS: &[&str] = &[
     // `surface` is `web` or `api`.
     "reason_category",
     "surface",
-    // Audit read (tasks 6-7): which read surface answered
+    // Audit read (tasks 6-7, 11): which read surface answered
     // (`surface` is `api` or `web`; `read_kind` is `list` |
-    // `detail`), how many events it returned, and for a
-    // detail read the event id that was read. Never the
+    // `detail` | `history`), how many events it returned, and
+    // for a detail read the event id that was read. Never the
     // filter values or the returned content. The legacy
     // activity-log read is told apart from the general
     // audit-events read by its authority (`manage_users`
-    // vs `view_audit`), not by a new field.
+    // vs `view_audit`), and a record-history read by its
+    // `manage_records` authority plus the record subject, not
+    // by a new field.
     "read_kind",
     "result_count",
     "audit_event_id",
