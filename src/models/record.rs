@@ -5,11 +5,11 @@ use crate::models::{Unit, User};
 
 /// One business record (رکورد) — Records + Audit task 8 of 12
 /// (migration `000015`), the core schema of the records contract
-/// (records-and-data-ownership v1.1 sections 2, 3, 6, 8). Data
-/// layer only: no handler, route or DTO exists yet (create /
-/// list / show are task 9, the write operations task 10,
-/// history task 11), so the records routes still answer 404 and
-/// PLANNED stays exactly 9.
+/// (records-and-data-ownership v1.1 sections 2, 3, 6, 8).
+/// Task 9 of 12 adds the create/list/show API
+/// (`src/http/handlers/api_records.rs`, PLANNED 9 -> 6); the
+/// write operations (task 10) and history (task 11) are still
+/// unrouted.
 ///
 /// The section-3 concepts are independent columns and must never
 /// be merged: Owner (`owner_type` + `owner_id`, polymorphic —

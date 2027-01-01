@@ -24,6 +24,8 @@
 //! a legacy or directly-inserted row can never leak a secret
 //! through the DTO even though every production write is
 //! already sanitized here. PLANNED drops from 11 to 9.
+//! Task 9 of 12 gives `Record` subjects their snapshot rule
+//! (below) as `record.created` becomes the first record event.
 //!
 //! Atomicity and fail-closed behavior (audit contract section
 //! 7): [`write`] opens no transaction and no separate
@@ -432,12 +434,11 @@ impl AuditActor {
 
 /// What the event is about. The stored `subject_type` values
 /// are the existing vocabulary (`User`, `Role`, `Permission`)
-/// plus `Record`, the typed extension point for tasks 8-11:
-/// a record subject's visibility rule does not exist yet, so
-/// it snapshots `hidden` (fail-closed) until those tasks
-/// define it — no record logic lives here. [`Self::Other`]
-/// covers a future subject type before its visibility rule
-/// lands and is likewise always `hidden`.
+/// plus `Record` (task 9 of 12: its snapshot is the record's
+/// recording/subject/unit-owner units at write time, and a
+/// unit-less or missing record snapshots `hidden`).
+/// [`Self::Other`] covers a future subject type before its
+/// visibility rule lands and is always `hidden`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuditSubject {
     User(i64),
@@ -509,7 +510,10 @@ const ALLOWED_FIELDS: &[&str] = &[
     "read_kind",
     "result_count",
     "audit_event_id",
-    // Record envelope (tasks 9-11): ids, status, version only.
+    // Record envelope (tasks 9-11): ids, status, version and
+    // free-text presence booleans only, never the content.
+    "title_present",
+    "description_present",
     "status",
     "version",
     "owner_type",
@@ -528,6 +532,8 @@ const ALLOWED_FIELDS: &[&str] = &[
 /// `*_present` flags follow the same shape so content can
 /// never be smuggled under a presence key.
 const BOOLEAN_FIELDS: &[&str] = &[
+    "title_present",
+    "description_present",
     "must_change_password",
     "settings_present",
     "label_present",
@@ -815,17 +821,51 @@ async fn user_unit_ids(user_id: i64) -> laravel::Result<Vec<i64>> {
     Ok(ids)
 }
 
+/// The unit ids a record belongs to right now, inside the
+/// caller's transaction (task 9 of 12): its recording unit,
+/// subject unit and unit owner, deduplicated and sorted —
+/// the same unit relations record visibility judges (plan
+/// gap 12). A missing record, or a completely unit-less one
+/// (personal owner, no recording/subject unit), yields no
+/// units and therefore snapshots `hidden`: the audit trail
+/// has no personal-visibility dimension, so a unit-less
+/// record's events stay invisible through the audit reads,
+/// fail-closed, even to its owner/creator/assignee.
+async fn record_unit_ids(record_id: i64) -> laravel::Result<Vec<i64>> {
+    let rows = db::query!(
+        "SELECT recording_unit_id AS unit_id FROM records \
+         WHERE id = {record_id} AND recording_unit_id IS NOT NULL \
+         UNION \
+         SELECT subject_unit_id AS unit_id FROM records \
+         WHERE id = {record_id} AND subject_unit_id IS NOT NULL \
+         UNION \
+         SELECT owner_id AS unit_id FROM records \
+         WHERE id = {record_id} AND owner_type = 'unit'"
+    )
+    .select()
+    .await?;
+    let mut ids: Vec<i64> = Vec::with_capacity(rows.len());
+    for row in rows {
+        ids.push(row.try_get::<i64>("unit_id")?);
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(ids)
+}
+
 /// The write-time visibility snapshot (`visibility` +
 /// `visibility_unit_ids`), with the same rules as
 /// `scoped_page` and the `000014` backfill: a Role/Permission
 /// subject is `global`; a User subject is `units` from that
-/// user's units; no subject is `units` from the actor's
-/// units (login/logout); an unknown subject, a Record
-/// subject (rule not defined until tasks 8-11), a user/actor
-/// with no unit, or a system/service actor with no subject
-/// is `hidden` with no units — fail-closed. The snapshot is
-/// stored on the row and never recomputed when the subject
-/// later changes units.
+/// user's units; a Record subject (task 9 of 12) is `units`
+/// from the record's recording/subject/unit-owner units; no
+/// subject is `units` from the actor's units (login/logout);
+/// an unknown subject, a unit-less or missing record, a
+/// user/actor with no unit, or a system/service actor with
+/// no subject is `hidden` with no units — fail-closed. The
+/// snapshot is stored on the row and never recomputed when
+/// the subject later changes units; the read side narrows it
+/// by the subject's current (final) owner, never widens it.
 async fn visibility_snapshot(
     actor: &AuditActor,
     subject: Option<AuditSubject>,
@@ -835,7 +875,8 @@ async fn visibility_snapshot(
             return Ok(("global", Vec::new()));
         }
         Some(AuditSubject::User(user_id)) => user_unit_ids(user_id).await?,
-        Some(AuditSubject::Record(_)) | Some(AuditSubject::Other(_, _)) => Vec::new(),
+        Some(AuditSubject::Record(record_id)) => record_unit_ids(record_id).await?,
+        Some(AuditSubject::Other(_, _)) => Vec::new(),
         None => match actor.user_id() {
             Some(actor_id) => user_unit_ids(actor_id).await?,
             None => Vec::new(),

@@ -4,13 +4,14 @@ use laravel::prelude::*;
 use laravel::session::StartSession;
 use serde_json::json;
 
-use crate::http::handlers::{api, api_roles};
+use crate::http::handlers::{api, api_records, api_roles};
 use crate::http::middleware::{
     audit_denied_admin_mutations, authenticate_api_logout, require_api_access, require_api_logout_csrf,
     require_api_rate_limit, require_audit_access, require_password_changed,
 };
 use crate::support::api_tokens::{
-    ApiTokenGuard, PERSONS_READ, ROLES_READ, ROLES_WRITE, TICKETS_WRITE, UNITS_READ, USERS_READ, USERS_WRITE,
+    ApiTokenGuard, PERSONS_READ, RECORDS_READ, RECORDS_WRITE, ROLES_READ, ROLES_WRITE, TICKETS_WRITE, UNITS_READ,
+    USERS_READ, USERS_WRITE,
 };
 
 pub fn routes(route: &mut Router) {
@@ -247,6 +248,21 @@ pub fn routes(route: &mut Router) {
                         route
                             .get("/audit-events/{id}", api_roles::audit_events_show)
                             .middleware(require_audit_access);
+                        // Records + Audit task 9 of 12: the
+                        // records create/list/show trio behind
+                        // `records:read|write` + fresh
+                        // `manage_records`, in the same order.
+                        // The task-10 writes and task-11
+                        // history stay unrouted (404/405).
+                        route
+                            .get("/records", api_records::records_index)
+                            .middleware(require_api_access(RECORDS_READ, &["manage_records"]));
+                        route
+                            .post("/records", api_records::records_create)
+                            .middleware(require_api_access(RECORDS_WRITE, &["manage_records"]));
+                        route
+                            .get("/records/{id}", api_records::records_show)
+                            .middleware(require_api_access(RECORDS_READ, &["manage_records"]));
                         route
                             .get("/tickets/meta", api::tickets_meta)
                             .middleware(require_api_access(TICKETS_WRITE, &["create_ticket"]));

@@ -32,8 +32,15 @@
 //! event whose subject later moved INTO the caller's scope
 //! stays invisible because the snapshot never named the
 //! caller's units. Role/permission events have no unit owner
-//! and stay `global`; unknown subject types (including
-//! `Record`, whose rule lands in tasks 8-11) are hidden.
+//! and stay `global`; unknown subject types are hidden.
+//! Record subjects (task 9 of 12) follow the same shape: the
+//! write-time snapshot (the record's recording/subject/
+//! unit-owner units then) is the ceiling, narrowed by the
+//! record's CURRENT unit relations — a record transferred
+//! out of the caller's scope takes its earlier events with
+//! it, a unit-less or missing record has no provable current
+//! unit owner and fails closed, and nothing is ever widened
+//! beyond the snapshot.
 //!
 //! The DTO is exactly the contract's `AuditEvent` (15 keys);
 //! the visibility snapshot itself is not exposed. `changes`
@@ -78,7 +85,7 @@ use laravel::time::Timestamp;
 use serde::Serialize;
 use serde_json::json;
 
-use crate::models::{Person, Unit, User};
+use crate::models::{Person, Record, Unit, User};
 use crate::support::access;
 use crate::support::audit_writer::{self, AuditAction, AuditActor, AuditEvent, AuditOutcome, AuthorityContext};
 
@@ -162,6 +169,28 @@ async fn current_scoped_user_ids(accessible_ids: &[i64]) -> laravel::Result<Vec<
     Ok(ids)
 }
 
+/// The record ids whose CURRENT unit relations (recording
+/// unit, subject unit or unit owner — plan gap 12) intersect
+/// the viewer's accessible units: the final-owner half for a
+/// `Record` subject (task 9 of 12). A unit-less record is in
+/// no one's set, exactly like a unit-less user.
+async fn current_scoped_record_ids(accessible_ids: &[i64]) -> laravel::Result<Vec<i64>> {
+    if accessible_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut ids: Vec<i64> = Record::query()
+        .filter(
+            Record::recording_unit_id.is_in(accessible_ids.to_vec())
+                | Record::subject_unit_id.is_in(accessible_ids.to_vec())
+                | (Record::owner_type.eq(Record::OWNER_UNIT) & Record::owner_id.is_in(accessible_ids.to_vec())),
+        )
+        .pluck(Record::id)
+        .await?;
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(ids)
+}
+
 /// The visibility condition (module docs): the snapshot is
 /// the ceiling and the current/final owner must also be in
 /// scope for a unit-scoped event; `hidden` and unknown
@@ -170,6 +199,7 @@ async fn current_scoped_user_ids(accessible_ids: &[i64]) -> laravel::Result<Vec<
 pub(crate) async fn visibility_condition(viewer: &User) -> laravel::Result<db::Condition> {
     let accessible_ids = access::accessible_unit_ids(viewer).await?;
     let current_user_ids = current_scoped_user_ids(&accessible_ids).await?;
+    let current_record_ids = current_scoped_record_ids(&accessible_ids).await?;
 
     // Snapshot half: `visibility_unit_ids` intersects the
     // accessible units (one `json_contains` per unit).
@@ -180,9 +210,12 @@ pub(crate) async fn visibility_condition(viewer: &User) -> laravel::Result<db::C
     );
     // Final-owner half for a `units` event: a user subject
     // (or the actor of a subject-less event) currently in
-    // scope; role/permission subjects have no unit owner.
+    // scope, or a record subject whose current unit relations
+    // are in scope (task 9 of 12); role/permission subjects
+    // have no unit owner.
     let current_owner_in_scope = (col("subject_type").eq("User") & col("subject_id").is_in(current_user_ids.clone()))
         | (col("subject_type").is_null() & col("user_id").is_in(current_user_ids))
+        | (col("subject_type").eq("Record") & col("subject_id").is_in(current_record_ids))
         | col("subject_type").is_in(["Role", "Permission"]);
 
     Ok(

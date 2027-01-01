@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
     title: rust-health API
-    version: 1.4.1
+    version: 1.5.0
     description:
         "The versioned `/api/v1` contract of rust-health (API-first phase, task 9 of 12, persons added in task 11,
         ticket meta/target-units in tickets task 2, user/role management operations planned in that section's task 2 of 12 and implemented through task 11 of 12).
@@ -9,9 +9,10 @@ info:
         user/role management operation, marked `x-planned: true` with its implementation task in `x-implementation-task`.
         Records + Audit task 1 of 12 adds the next planned surface the same way: exactly 11 PLANNED operations
         documented contracts-first (records v1.1, audit v1.3); task 6 of 12 implements the audit read pair
-        (`GET /api/v1/audit-events` and `/{id}`), leaving exactly 9 PLANNED record operations
-        (`GET`/`POST /api/v1/records`, `GET`/`PATCH /api/v1/records/{id}`,
-        `GET /api/v1/records/{id}/history`, `POST /api/v1/records/{id}/archive|restore|transfer-ownership|assign`)
+        (`GET /api/v1/audit-events` and `/{id}`) and task 9 of 12 the records create/list/show trio
+        (`GET`/`POST /api/v1/records`, `GET /api/v1/records/{id}`), leaving exactly 6 PLANNED record operations
+        (`PATCH /api/v1/records/{id}`, `GET /api/v1/records/{id}/history`,
+        `POST /api/v1/records/{id}/archive|restore|transfer-ownership|assign`)
         with no handler yet. Audit export and retention are
         deferred and deliberately not planned (plan gap 9), so no `AUDIT_EXPORT_NOT_ALLOWED` or
         `AUDIT_RETENTION_RESTRICTS_ACCESS` code is issued.
@@ -68,7 +69,7 @@ info:
 
 
         `Idempotency-Key` (8-128 characters, kept 24 hours; same key and body replays the same 201, a different body is 409
-        `CONFLICT`) is honoured on `POST /api/v1/users`, `POST /api/v1/roles` and (PLANNED) `POST /api/v1/records`, and `If-Match`
+        `CONFLICT`) is honoured on `POST /api/v1/users`, `POST /api/v1/roles` and `POST /api/v1/records`, and `If-Match`
         (an `ETag` from `updated_at`; a stale value is 412 `PRECONDITION_FAILED`) is honoured on
         `PUT /api/v1/users/{id}`, `PATCH /api/v1/roles/{role_id}` and `PUT /api/v1/roles/{role_id}/permissions`.
         The planned record edit is the deliberate exception (plan gap 11): its `If-Match` is required, carries the
@@ -104,8 +105,8 @@ info:
 x-planned-contract:
     status: planned
     section: records-audit
-    note: 'Records + Audit task 6 of 12 implemented the audit-events list/show pair, leaving exactly 9
-        operations x-planned (records list/create/show task 9/12; records patch/archive/restore/transfer-ownership/assign
+    note: 'Records + Audit task 9 of 12 implemented the records create/list/show trio, leaving exactly 6
+        operations x-planned (records patch/archive/restore/transfer-ownership/assign
         task 10/12; records history task 11/12) and the contract test PLANNED list names exactly them. Each
         implementation task removes its entries as its handler lands, back to PLANNED=0 at task 11/12. Audit
         export and retention are deferred and not planned (plan gap 9).'
@@ -134,7 +135,7 @@ tags:
     - name: audit-events
       description: General append-only audit events, scoped to the caller (Records + Audit task 6 of 12).
     - name: records
-      description: General record envelope with ownership and assignment (PLANNED, Records + Audit tasks 9-11 of 12).
+      description: General record envelope with ownership and assignment (Records + Audit tasks 9-11 of 12; create/list/show implemented in task 9, writes and history still planned).
 paths:
     /api/v1/health:
         get:
@@ -4385,16 +4386,13 @@ paths:
             operationId: listRecords
             summary: List records visible to the caller
             description:
-                "PLANNED (Records + Audit task 9 of 12): documented contracts-first, no handler yet, clients must not
-                call it. Requires `records:read` + `manage_records`. Visibility (plan gap 12): the caller needs
-                `manage_records` and one of the record's recording unit, subject unit or unit owner inside their
-                accessible units; a completely unit-less record is visible only to its personal owner, its creator or
-                its assignee. Assignee status alone never opens a unit record outside scope, and there is no admin
-                shortcut. Archived records are excluded by default (records v1.1 section 8); `status=archived` lists the
+                "Records + Audit task 9 of 12. Requires `records:read` + `manage_records`. Visibility (plan gap 12):
+                the caller needs `manage_records` and one of the record's recording unit, subject unit or unit owner
+                inside their accessible units; a completely unit-less record is visible only to its personal owner,
+                its creator or its assignee. Assignee status alone never opens a unit record outside scope, and there
+                is no admin shortcut. Archived records are excluded by default (records v1.1 section 8); `status=archived` lists the
                 archived ones the caller can see. Search and filters only narrow the visible set. Invalid pagination,
                 filter, sort or direction values are 422 naming the field, never a silent clamp or fallback."
-            x-planned: true
-            x-implementation-task: '9/12'
             x-required-abilities:
                 - records:read
             x-required-permissions:
@@ -4577,8 +4575,8 @@ paths:
             operationId: createRecord
             summary: Create a general record
             description:
-                "PLANNED (Records + Audit task 9 of 12): documented contracts-first, no handler yet, clients must not
-                call it. Requires `records:write` + `manage_records`. The creator is taken from the authenticated
+                "Records + Audit task 9 of 12. Requires `records:write` + `manage_records`. The creator is taken from
+                the authenticated
                 account and can never be supplied by the client (records v1.1 section 5); unknown fields, including any
                 creator field, are named in the 422. Owner, recording unit, subject unit and assignee are independent
                 relations (section 3): the owner defaults to the creator personally when omitted, and
@@ -4588,8 +4586,6 @@ paths:
                 `RECORD_SCOPE_REQUIRED` naming `scope` (plan gap 12). Creation and its initial relations are atomic and
                 audited (`record.created`). `Idempotency-Key` is honoured like on `POST /users`: same key and body
                 replays the same 201, a different body is 409 `CONFLICT`."
-            x-planned: true
-            x-implementation-task: '9/12'
             x-required-abilities:
                 - records:write
             x-required-permissions:
@@ -4681,16 +4677,13 @@ paths:
             operationId: getRecord
             summary: Show one record
             description:
-                "PLANNED (Records + Audit task 9 of 12): documented contracts-first, no handler yet, clients must not
-                call it. Requires `records:read` + `manage_records`. Visibility (plan gap 12): the caller needs
-                `manage_records` and one of the record's recording unit, subject unit or unit owner inside their
-                accessible units; a completely unit-less record is visible only to its personal owner, its creator or
-                its assignee. Assignee status alone never opens a unit record outside scope, and there is no admin
-                shortcut. An archived record the caller can see is still shown (archiving removes it from the default
+                "Records + Audit task 9 of 12. Requires `records:read` + `manage_records`. Visibility (plan gap 12):
+                the caller needs `manage_records` and one of the record's recording unit, subject unit or unit owner
+                inside their accessible units; a completely unit-less record is visible only to its personal owner,
+                its creator or its assignee. Assignee status alone never opens a unit record outside scope, and there
+                is no admin shortcut. An archived record the caller can see is still shown (archiving removes it from the default
                 list, not from its history). The `ETag` header carries the record `version` for the `If-Match`
                 precondition of the edit operation."
-            x-planned: true
-            x-implementation-task: '9/12'
             x-required-abilities:
                 - records:read
             x-required-permissions:
@@ -5466,7 +5459,7 @@ components:
             schema:
                 type: string
         RecordETag:
-            description: 'PLANNED (Records + Audit tasks 9-10 of 12): the record `version` as a quoted ETag (for example
+            description: 'Records + Audit task 9 of 12: the record `version` as a quoted ETag (for example
                 `"3"`), to send back as `If-Match` on the record edit. Unlike the user/role `ETag` it is the
                 version number itself, and a stale value answers 409 `RECORD_VERSION_CONFLICT`.'
             schema:
@@ -5512,7 +5505,7 @@ components:
             description:
                 '8-128 characters, kept 24 hours. Replaying the same key with the same body returns the same 201; the
                 same key with a different body is 409 `CONFLICT`. Honoured on `POST /users`, `POST /roles` and
-                (PLANNED) `POST /records`.'
+                `POST /records`.'
             schema:
                 type: string
                 minLength: 8
@@ -7029,7 +7022,7 @@ components:
         Record:
             type: object
             additionalProperties: false
-            description: 'PLANNED (Records + Audit tasks 9-10 of 12): the general record envelope, exactly these keys.
+            description: 'Records + Audit task 9 of 12: the general record envelope, exactly these keys.
                 `type` is the one reference type of this phase (`general`, title + description); owner, creator,
                 recording unit, subject unit and assignee are independent relations and never merged (records v1.1
                 section 3). `version` starts at 1 and increments on every effective mutation; it is the `If-Match`
@@ -7156,7 +7149,7 @@ components:
         CreateRecordRequest:
             type: object
             additionalProperties: false
-            description: 'PLANNED (Records + Audit task 9 of 12). The creator is never accepted from the client. `type`
+            description: 'Records + Audit task 9 of 12. The creator is never accepted from the client. `type`
                 defaults to `general`, the only type of this phase. `owner_type` and `owner_id` are given together
                 or not at all (omitted owner = the creator personally). A referenced unit outside the accessible
                 units is 403 `RELATED_UNIT_OUT_OF_SCOPE`; a unit-less record owned by another user without a

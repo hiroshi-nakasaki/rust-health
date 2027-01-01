@@ -15,8 +15,9 @@
 //! h-dashboard #2473/#2474; the shared contracts are silent,
 //! recorded as an explicit gap), `global` role/permission
 //! events are visible to every gate holder, `hidden` and
-//! unknown-subject events (including `Record`, whose rule
-//! lands in tasks 8-11) are never visible, there is no admin
+//! unknown-subject events are never visible, `Record`
+//! subjects follow the shared snapshot-ceiling + current-
+//! unit-relations rule (task 9 of 12), there is no admin
 //! shortcut, and an empty unit scope sees no unit-scoped
 //! entries (the global role/permission entries only, exactly
 //! like task 6 and like this query before). The legacy gate

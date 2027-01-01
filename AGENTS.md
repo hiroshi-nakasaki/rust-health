@@ -2129,7 +2129,7 @@ on local Postgres (35 tables). Freeze on 0.7 until Records +
 Audit planning ends; any move to 1.0 needs Hiroshi's separate
 decision.
 
-## Records + Audit section (tasks 1-8 of 12 done; tickets paused)
+## Records + Audit section (tasks 1-9 of 12 done; tickets paused)
 
 Task 1 of 12 done 2026-12-30: contracts-first OpenAPI + vocabulary,
 no handler and no external behavior change beyond minting the new
@@ -2896,3 +2896,108 @@ clippy/fmt/frontend clean, PLANNED exactly 9, Laravel Rust
 frozen at 0.7. Next: 9/12 records create/list/show, 10-11
 records writes/history, 12 phase close. Tickets stay paused;
 no tickets files.
+
+Task 9 of 12 done 2027-01-01: records create/list/show API
+(`POST /api/v1/records`, `GET /api/v1/records`,
+`GET /api/v1/records/{id}` in
+`src/http/handlers/api_records.rs`, routes in
+`src/routes/api.rs` inside the auth -> rate limit ->
+must-change -> gate order), exactly per
+`contracts/openapi.yaml` (`x-planned` /
+`x-implementation-task` removed from these three operations
+only, PLANNED 9 -> 6, `info.version` 1.4.1 -> 1.5.0;
+contracts still f4a3254, records v1.1, audit v1.3). The
+task-10 writes (PATCH/archive/restore/transfer/assign) and
+task-11 history stay unrouted (404, or 405 on the routed
+show path). Gates: reads `records:read` + fresh
+`manage_records`, creation `records:write` +
+`manage_records`, attenuation-only, fail-closed without a
+current token (`acting_as` included), must-change judged
+first. Spec-over-task-defaults decisions, recorded
+explicitly: visibility is plan gap 12 as documented — a
+record is visible when its recording unit, subject unit or
+unit owner is inside `accessible_unit_ids`, or when it is
+completely unit-less (no recording/subject unit, personal
+owner) and the caller is that owner, its creator or its
+assignee; creator/assignee status alone never opens a unit
+record outside scope (the transferred-away shape), an
+empty unit scope still sees its unit-less personal records
+(not an empty list), and there is no admin shortcut.
+Creation defaults follow the spec too: an omitted owner is
+the creator personally, `owner_type`/`owner_id` together or
+not at all, and recording/subject units are never defaulted
+(not to the caller's primary unit — the spec defines no
+such default and defines `RECORD_SCOPE_REQUIRED` in
+unit-less terms). Creator only from the authenticated
+account; unknown fields (client-supplied creator, version,
+status, archived_*, id, timestamps) are 422 naming each;
+`type` only `general` (default), title trimmed 1-255,
+description optional up to 20000 stored as submitted. A
+referenced unit (unit owner, recording, subject) outside
+the accessible units or nonexistent is the identical
+`403 RELATED_UNIT_OUT_OF_SCOPE`; a unit-less record owned
+by someone other than the creator without a recording or
+subject unit is `422 RECORD_SCOPE_REQUIRED` naming `scope`;
+a personal owner or assignee must be an existing active
+account (`deleted_at IS NULL`), else 422 naming the field —
+the field combination is judged together on locked rows
+(records v1.1 section 5), not id by id. List: archived
+excluded by default (`status=archived` lists them, show
+still answers them), default sort `created_at` desc with
+the `id`/`created_at`/`updated_at`/`title` allowlist and a
+same-direction id tie-break, every-word title search,
+documented filters ANDed with scope, one pagination shape
+(`per_page` 20/100), strict 422 naming the field including
+unknown/duplicated parameters and `owner_id` without
+`owner_type` (audit-list strictness pattern). Show:
+out-of-scope, missing, non-numeric, zero and negative are
+the identical `404 RECORD_NOT_FOUND` body; the `ETag` is
+the quoted `version`. `Idempotency-Key` like users/roles
+(optional, 8-128 chars with control characters also 422,
+24h per user+route+key on the existing `idempotency_keys`
+table — no new migration; only the canonical-body SHA-256
+hash and the stored 201 response are kept, never the raw
+body; replay carries the same `ETag`, a different body is
+`409 CONFLICT`, a refused creation never burns the key).
+Creation is one fail-closed transaction on locked rows
+(involved user rows in id order, then the scope locks):
+the record, the initial ownership-history row (from null,
+no reason), the initial assignment-history row only when
+an assignee is given, exactly one `record.created` through
+the single Audit writer (authority `manage_records`, subject
+`Record`, changes = envelope ids/status/version plus
+`title_present`/`description_present` booleans — two
+allowlist additions in the writer — never content, secret
+or national code), and the idempotency record; any failure
+rolls all of it back (trigger-tested for both the audit
+and the history write). The writer now snapshots `Record`
+subjects from the record's recording/subject/unit-owner
+units at write time (unit-less or missing record = `hidden`
+— the audit trail has no personal-visibility dimension, so
+a unit-less record's events stay invisible through the
+audit reads, fail-closed), and the shared audit-read
+visibility condition narrows `Record` subjects by the
+record's current unit relations (snapshot ceiling + final
+owner, never wider; a record transferred out of scope
+takes its earlier events with it). List/show write no
+audit event (the spec asks for none; `audit.read` belongs
+to the audit reads). Explicit gap: the DTO's
+`updated_by_user_id` is always null — the task-8 schema has
+no such column and no edit operation exists yet; the
+column lands with the task-10 writes rather than being
+invented here. Tests: 8 new integration tests in
+`tests/api_records.rs` (real tokens; gate four states +
+must-change ordering, create defaults/DTO/history/audit
+incl. snapshot and secret scan, validation + scope refusal
+matrix with identical related-unit 403s, visibility
+list/show matrix incl. descendant, transferred-away
+creator/assignee, archived, empty scope and admin, strict
+list filters/sort/pagination, idempotency
+replay/conflict/other-user/expiry/key-not-burned, atomicity
+under failing audit and history writes, planned writes
+still 404/405 and audit-read following the record), 1 new
+contract test pinning the implemented trio; 436 tests
+green, clippy/fmt/frontend clean, PLANNED exactly 6,
+Laravel Rust frozen at 0.7. Next: 10/12 record write
+operations, 11/12 history + conformance (PLANNED back to
+0), 12 phase close. Tickets stay paused; no ticket files.
