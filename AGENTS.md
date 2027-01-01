@@ -2129,7 +2129,7 @@ on local Postgres (35 tables). Freeze on 0.7 until Records +
 Audit planning ends; any move to 1.0 needs Hiroshi's separate
 decision.
 
-## Records + Audit section (tasks 1-11 of 12 done; tickets paused)
+## Records + Audit section (tasks 1-12 of 12 done — phase complete; tickets paused)
 
 Task 1 of 12 done 2026-12-30: contracts-first OpenAPI + vocabulary,
 no handler and no external behavior change beyond minting the new
@@ -3174,3 +3174,45 @@ routed history). 450 tests green, clippy/fmt/frontend
 clean, PLANNED exactly 0, Laravel Rust frozen at 0.7.
 Next: 12/12 phase close-out (final README/AGENTS).
 Tickets stay paused; no ticket files.
+
+Task 12 of 12 done 2027-01-02: phase close-out, no new endpoint,
+feature, schema or test (the coverage audit found no genuinely
+missing coverage; docs only — this entry, the section heading
+above, and the README fa+en task-12 lines). Exit criteria
+re-verified with evidence: PLANNED = 0 (contract test
+`records_audit_contract_has_no_planned_operations_left` green,
+documented = implemented routes, 100% of the v1 contract,
+OpenAPI `info.version` 1.7.0, zero `n_code` in paths,
+ability<->permission invariant; the only `x-planned: true`
+string left in the spec is the historical mention in the info
+description, 0 operations); the REC-01..REC-10 + AUD-01..AUD-10
+matrix from task 11 re-checked criterion by criterion, every
+named test grep-verified to exist in its file. AUD-05 is the
+Workflow transition, excluded per the plan and deferred to the
+Workflow phase (decision matrix v4.2 stage 5); audit export
+(`/audit-exports`) + retention automation are a SEPARATE
+explicit deferral (plan gap 9 — not built, not even PLANNED, no
+automatic deletion, `AUDIT_EXPORT_NOT_ALLOWED` /
+`AUDIT_RETENTION_RESTRICTS_ACCESS` not issued); the task notes
+conflate the two, both are recorded here correctly. Fixed
+contracts of the phase: single append-only Audit writer
+(`src/support/audit_writer.rs`, the only `create!(ActivityLog`
+in `src/`, database trigger, zero update/delete routes in API
+and web); write-time visibility snapshot as ceiling +
+current/final-owner rule (upstream #2473/#2474; contracts
+silent, explicit gap); record envelope type `general` (only
+record type); required version-based `If-Match`, stale =
+`409 RECORD_VERSION_CONFLICT`; exactly one `audit.read` per
+successful Audit/history read through the single writer, none
+on a refused read. Deliberate deviations/deferrals, explicit:
+hash chain deferred (contract-optional); no Collaborator
+table (until Workflow/Files); owner polymorphic without FK
+(service-layer referential integrity); visibility vocabulary
+`global|units|hidden` (contract silent; unit-less record =
+empty history, no personal-visibility dimension, fail-closed);
+Laravel Rust frozen at 0.7, the 1.0 upgrade a separate later
+decision. 450 tests green (above the 360 exit baseline),
+clippy/fmt/frontend clean, tickets still paused, no ticket
+files touched. Proposed next phase per decision matrix v4.2
+order: Workflow (stage 5, incl. AUD-05) — proposal only,
+nothing queued without Hiroshi's word.
